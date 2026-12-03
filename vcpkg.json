@@ -5,9 +5,16 @@
   "dependencies": [
     "sdl3",
     "freetype",
-    "libpng",
-    "shaderc",
-    "vulkan-headers",
-    "vulkan-loader"
-  ]
+    "libpng"
+  ],
+  "features": {
+    "bundled-shaderc": {
+      "description": "Build shaderc and Vulkan loader via vcpkg instead of using the LunarG Vulkan SDK",
+      "dependencies": [
+        "shaderc",
+        "vulkan-headers",
+        "vulkan-loader"
+      ]
+    }
+  }
 }

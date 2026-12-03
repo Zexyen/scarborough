@@ -28,9 +28,10 @@ A native 64-bit **Linux & Windows** static recompilation of **Bayonetta 1 PC** (
 
 ### Prerequisites
 - [Visual Studio 2022](https://visualstudio.microsoft.com/) (or Build Tools) with **Desktop development with C++**
+- [LunarG Vulkan SDK](https://vulkan.lunarg.com/sdk/home#windows) (provides Vulkan headers, loader, and prebuilt `shaderc`)
 - [Rust](https://rustup.rs/) (`cargo`)
 - [CMake](https://cmake.org/) 3.22+
-- [vcpkg](https://github.com/microsoft/vcpkg) (set `VCPKG_ROOT` — `vcpkg.json` installs `sdl3`, `freetype`, `libpng`, `shaderc`, `vulkan-headers`, and `vulkan-loader` automatically)
+- [vcpkg](https://github.com/microsoft/vcpkg) (set `VCPKG_ROOT` — `vcpkg.json` installs `sdl3`, `freetype`, and `libpng` automatically; or pass `-DVCPKG_MANIFEST_FEATURES=bundled-shaderc` to build without the Vulkan SDK)
 
 ### Build & Patch via the Native Launcher
 ```powershell
