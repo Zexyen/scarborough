@@ -6,6 +6,10 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(SCARBOROUGH_CHECK_RUNTIME "Compile runtime library even before generated/sources.cmake exists (used for CI)" OFF)
+# Release packaging (Linux): the runtime is prebuilt and linked against this game.so, and the player's PC builds the real
+# one with `scarborough-recomp compile`. Takes precedence over generated/.
+set(SCARBOROUGH_GAME_SO "" CACHE FILEPATH "Link scarborough against this game.so instead of the lifted code in generated/")
+set(SCARBOROUGH_SHADERC_PKG "shaderc" CACHE STRING "pkg-config module for shaderc (shaderc_combined links it statically)")
 
 find_package(Threads REQUIRED)
 
@@ -45,7 +49,7 @@ else()
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(SDL3 REQUIRED IMPORTED_TARGET sdl3)
     pkg_check_modules(VULKAN REQUIRED IMPORTED_TARGET vulkan)
-    pkg_check_modules(SHADERC REQUIRED IMPORTED_TARGET shaderc)
+    pkg_check_modules(SHADERC REQUIRED IMPORTED_TARGET ${SCARBOROUGH_SHADERC_PKG})
     pkg_check_modules(FREETYPE REQUIRED IMPORTED_TARGET freetype2)
     pkg_check_modules(PNG REQUIRED IMPORTED_TARGET libpng)
 
@@ -118,7 +122,7 @@ set(SCARBOROUGH_RUNTIME_SOURCES
     runtime/src/mods/mods.cpp
 )
 
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/generated/sources.cmake" OR SCARBOROUGH_CHECK_RUNTIME)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/generated/sources.cmake" OR SCARBOROUGH_CHECK_RUNTIME OR SCARBOROUGH_GAME_SO)
     add_library(scarborough_runtime OBJECT ${SCARBOROUGH_RUNTIME_SOURCES})
     target_include_directories(scarborough_runtime PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime/include"
@@ -134,7 +138,13 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/generated/sources.cmake" OR SCARBOROUGH_C
     )
 endif()
 
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/generated/sources.cmake")
+if(SCARBOROUGH_GAME_SO)
+    add_executable(scarborough runtime/src/main.cpp)
+    scarborough_apply_host_flags(scarborough)
+    # ENABLE_EXPORTS: game.so calls back into the runtime (dispatch_call, register_guest_function)
+    set_target_properties(scarborough PROPERTIES ENABLE_EXPORTS ON BUILD_RPATH "\$ORIGIN")
+    target_link_libraries(scarborough PRIVATE scarborough_runtime "${SCARBOROUGH_GAME_SO}")
+elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/generated/sources.cmake")
     include("${CMAKE_CURRENT_SOURCE_DIR}/generated/sources.cmake")
 
     # Recompiled Bayonetta 1 PC game code (separate static library for fast incremental runtime builds)
@@ -180,16 +190,9 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/generated/sources.cmake")
     )
 else()
     if(SCARBOROUGH_CHECK_RUNTIME)
-        file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/ci_guest_stub.cpp"
-            "#include \"scarborough/dispatch.h\"\n"
-            "#include \"scarborough/memory.h\"\n"
-            "namespace scarborough {\n"
-            "void register_all_guest_functions() {}\n"
-            "const IatSlotInfo* get_iat_slots(size_t* out_count) { if (out_count) *out_count = 0; return nullptr; }\n"
-            "}\n")
         add_executable(scarborough-runtime-check
             runtime/src/main.cpp
-            "${CMAKE_CURRENT_BINARY_DIR}/ci_guest_stub.cpp"
+            runtime/src/game_stub.cpp
             ${SCARBOROUGH_WIN32_RC}
         )
         scarborough_apply_host_flags(scarborough-runtime-check)

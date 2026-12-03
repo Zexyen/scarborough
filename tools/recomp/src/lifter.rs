@@ -1694,7 +1694,7 @@ pub fn lift_all(pe: &PeImage, analysis: &AnalysisResult, out_dir: &Path, num_sha
 
     // 5. Emit iat_table.cpp
     let mut it = String::with_capacity(pe.iat.len() * 80);
-    it.push_str("#include \"scarborough/memory.h\"\n\nnamespace scarborough {\n\n");
+    it.push_str("#include \"scarborough/iat.h\"\n\nnamespace scarborough {\n\n");
     it.push_str("static const IatSlotInfo kIatSlots[] = {\n");
     for imp in pe.iat.values() {
         let name_lit = match &imp.name {

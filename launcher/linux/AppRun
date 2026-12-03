@@ -1,0 +1,29 @@
+#!/bin/sh
+# AppRun of the Scarborough AppImage (.github/workflows/release.yml): starts this folder's launcher. Scarborough builds
+# the game from the player's copy into its own folder, which an AppImage run as one file (mounted read-only) cannot write
+# to, so run as one file it copies itself once into a Scarborough folder beside the AppImage (or in ~/.local/share when
+# that folder is read-only) and plays from there.
+here="$(dirname "$(readlink -f "$0")")"
+if [ -n "$APPIMAGE" ]; then
+	# shortcut: a folder made by an older AppImage is used as it is, move it aside to start over with a newer release
+	dir="$(dirname "$APPIMAGE")/Scarborough"
+	[ -w "$(dirname "$APPIMAGE")" ] || dir="${XDG_DATA_HOME:-$HOME/.local/share}/Scarborough"
+	if [ ! -x "$dir/build/scarborough-launcher" ]; then
+		if [ -e "$dir" ]; then
+			msg="Scarborough plays from a folder beside the AppImage, and $dir is already there without it. Move that folder aside and start the AppImage again."
+		else
+			rm -rf "$dir.part"
+			mkdir -p "$(dirname "$dir")" && cp -a "$here/." "$dir.part" && mv "$dir.part" "$dir" ||
+				msg="Scarborough could not copy itself into $dir, the folder it builds the game in. Check the free space there, or use this release's .tar.gz."
+		fi
+		if [ -n "$msg" ]; then
+			rm -rf "$dir.part"
+			echo "scarborough: $msg" >&2
+			zenity --error --title="Scarborough" --text="$msg" 2>/dev/null || kdialog --title "Scarborough" --error "$msg" 2>/dev/null ||
+				notify-send "Scarborough" "$msg" 2>/dev/null
+			exit 1
+		fi
+	fi
+	here="$dir"
+fi
+exec "$here/build/scarborough-launcher" "$@"

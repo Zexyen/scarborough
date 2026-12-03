@@ -1,3 +1,4 @@
+mod build;
 mod cfg;
 mod lifter;
 mod pe;
@@ -13,10 +14,18 @@ fn main() {
         eprintln!("Usage:");
         eprintln!("  {} analyze <path/to/Bayonetta.exe>", args[0]);
         eprintln!("  {} lift <path/to/Bayonetta.exe> <out_dir> [num_shards]", args[0]);
+        eprintln!("  {} compile <root>    (<root>/generated -> <root>/build/game.so)", args[0]);
         std::process::exit(1);
     }
 
     let cmd = &args[1];
+    if cmd == "compile" {
+        if let Err(e) = build::compile_game(Path::new(&args[2])) {
+            eprintln!("Compile failed: {}", e);
+            std::process::exit(1);
+        }
+        return;
+    }
     let exe_path = Path::new(&args[2]);
     let t0 = Instant::now();
     let raw = fs::read(exe_path).unwrap_or_else(|e| {

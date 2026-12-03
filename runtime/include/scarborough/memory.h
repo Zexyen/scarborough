@@ -4,15 +4,9 @@
 #include <cstddef>
 #include <string>
 #include <vector>
+#include "scarborough/iat.h"
 
 namespace scarborough {
-
-struct IatSlotInfo {
-    uint32_t    iat_va;
-    const char* dll;
-    const char* name;     // nullptr if ordinal import
-    uint16_t    ordinal;
-};
 
 struct GuestMemory {
     uint8_t* base = nullptr;
@@ -50,8 +44,5 @@ struct GuestMemory {
 };
 
 GuestMemory& get_memory();
-
-// Generated table of all IAT slots from Bayonetta.exe
-const IatSlotInfo* get_iat_slots(size_t* out_count);
 
 } // namespace scarborough

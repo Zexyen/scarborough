@@ -626,8 +626,17 @@ bool cmd_exists(const char* name) {
     return std::system(cmd.c_str()) == 0;
 }
 
+// A release folder ships the lifter and a clang (deps/llvm), so the player installs no build tools: its prebuilt
+// build/scarborough loads the build/game.so that `scarborough-recomp compile` makes from the lifted code.
+bool has_bundled_tools(const fs::path& root) {
+    std::error_code ec;
+    return fs::exists(root / "build" / "scarborough-recomp", ec) && fs::exists(root / "deps" / "llvm" / "bin" / "clang++", ec);
+}
+
 fs::path find_game_binary(const fs::path& root) {
     std::error_code ec;
+    // the prebuilt runtime alone is not a built game: report the missing game.so
+    if (has_bundled_tools(root) && !fs::exists(root / "build" / "game.so", ec)) return root / "build" / "game.so";
 #ifdef _WIN32
     std::vector<fs::path> locs = {
         root / "build" / "Release" / "scarborough.exe",
@@ -739,8 +748,10 @@ ValidationResult validate_setup(const std::string& game_dir, const fs::path& pro
     }
 #else
     bool has_cxx = cmd_exists("clang++") || cmd_exists("g++");
-    r.tools_ok = has_cargo && has_cmake && has_cxx;
-    if (r.tools_ok) {
+    r.tools_ok = has_bundled_tools(project_root) || (has_cargo && has_cmake && has_cxx);
+    if (has_bundled_tools(project_root)) {
+        r.tools_msg = "Bundled build tools ready (lifter, clang)";
+    } else if (r.tools_ok) {
         r.tools_msg = "Build toolchain ready (cargo, cmake, C++20 compiler)";
     } else {
         r.tools_msg = "Missing build tools (need cargo, cmake, clang++ or g++)";
@@ -775,7 +786,7 @@ fs::path find_project_root(const char* argv0) {
     p = fs::weakly_canonical(fs::path(argv0 ? argv0 : "."), ec).parent_path();
 #endif
     for (int i = 0; i < 6; ++i) {
-        if (fs::exists(p / "CMakeLists.txt", ec) && fs::exists(p / "tools/recomp/Cargo.toml", ec)) {
+        if ((fs::exists(p / "CMakeLists.txt", ec) && fs::exists(p / "tools/recomp/Cargo.toml", ec)) || has_bundled_tools(p)) {
             return p;
         }
         fs::path next = p.parent_path();
@@ -950,7 +961,8 @@ void run_patch_pipeline(const fs::path& root, const std::string& game_dir, Build
 #else
     std::string cmd_recomp = "cd '" + (root / "tools/recomp").string() + "' && cargo build --release";
 #endif
-    if (!run_shell_command_streamed(cmd_recomp, st, [&](const std::string&) {
+    const bool bundled = has_bundled_tools(root);
+    if (!bundled && !run_shell_command_streamed(cmd_recomp, st, [&](const std::string&) {
         std::lock_guard<std::mutex> lk(st.mtx);
         st.progress = std::min(0.24f, st.progress + 0.006f);
     })) {
@@ -968,7 +980,7 @@ void run_patch_pipeline(const fs::path& root, const std::string& game_dir, Build
     fs::path recomp_bin = root / "tools" / "recomp" / "target" / "release" / "scarborough-recomp.exe";
     std::string cmd_lift = "\"" + recomp_bin.string() + "\" lift \"" + exe_path.string() + "\" \"" + gen_dir.string() + "\" 128";
 #else
-    fs::path recomp_bin = root / "tools/recomp/target/release/scarborough-recomp";
+    fs::path recomp_bin = bundled ? root / "build/scarborough-recomp" : root / "tools/recomp/target/release/scarborough-recomp";
     std::string cmd_lift = "'" + recomp_bin.string() + "' lift '" + exe_path.string() + "' '" + gen_dir.string() + "' 128";
 #endif
     if (!run_shell_command_streamed(cmd_lift, st, [&](const std::string& line) {
@@ -1008,6 +1020,7 @@ void run_patch_pipeline(const fs::path& root, const std::string& game_dir, Build
     std::string cxx_flag = cmd_exists("clang++") ? "-DCMAKE_CXX_COMPILER=clang++ " : "";
     std::string cmd_build = "cd '" + root.string() + "' && cmake -B build " + gen_flag + cxx_flag +
                             "&& cmake --build build --target scarborough -j$(nproc)";
+    if (bundled) cmd_build = "'" + recomp_bin.string() + "' compile '" + root.string() + "'";
 #endif
     if (!run_shell_command_streamed(cmd_build, st, [&](const std::string& line) {
         // Parse Ninja "[41/145] ..." progress lines
