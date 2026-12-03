@@ -1,0 +1,12 @@
+[package]
+name = "scarborough-recomp"
+version = "0.1.0"
+edition = "2021"
+description = "Static x86-32 to C++20 recompiler for Bayonetta 1 PC"
+
+[dependencies]
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "intel", "instr_info"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"

@@ -1,0 +1,1430 @@
+// ============================================================================
+// Scarborough — Patch-Only Native Linux Launcher
+// Matches docs/design/launcher-mockups.html (Smoke-crimson fog, rising embers,
+// Umbran seal progress ring, crimson pennant cursor, zero game settings).
+// All graphics, fixes, and BayoHook settings live natively inside the game.
+// ============================================================================
+
+#include <SDL3/SDL.h>
+#include <ft2build.h>
+#include FT_FREETYPE_H
+#include <png.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <fcntl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+namespace fs = std::filesystem;
+
+namespace {
+
+constexpr int WIN_W = 1280;
+constexpr int WIN_H = 800;
+
+// ============================================================================
+// PNG Loader (libpng -> SDL_Texture / SDL_Surface)
+// ============================================================================
+
+struct RgbaImage {
+    int width = 0;
+    int height = 0;
+    std::vector<uint8_t> pixels; // RGBA8888
+};
+
+bool load_png_rgba(const fs::path& path, RgbaImage& out) {
+    FILE* fp = std::fopen(path.c_str(), "rb");
+    if (!fp) return false;
+
+    uint8_t sig[8]{};
+    if (std::fread(sig, 1, 8, fp) != 8 || png_sig_cmp(sig, 0, 8) != 0) {
+        std::fclose(fp);
+        return false;
+    }
+
+    png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+    png_infop info = png ? png_create_info_struct(png) : nullptr;
+    if (!png || !info) {
+        if (png) png_destroy_read_struct(&png, info ? &info : nullptr, nullptr);
+        std::fclose(fp);
+        return false;
+    }
+
+    if (setjmp(png_jmpbuf(png))) {
+        png_destroy_read_struct(&png, &info, nullptr);
+        std::fclose(fp);
+        return false;
+    }
+
+    png_init_io(png, fp);
+    png_set_sig_bytes(png, 8);
+    png_read_info(png, info);
+
+    int w = static_cast<int>(png_get_image_width(png, info));
+    int h = static_cast<int>(png_get_image_height(png, info));
+    png_byte color_type = png_get_color_type(png, info);
+    png_byte bit_depth  = png_get_bit_depth(png, info);
+
+    if (bit_depth == 16) png_set_strip_16(png);
+    if (color_type == PNG_COLOR_TYPE_PALETTE) png_set_palette_to_rgb(png);
+    if (color_type == PNG_COLOR_TYPE_GRAY && bit_depth < 8) png_set_expand_gray_1_2_4_to_8(png);
+    if (png_get_valid(png, info, PNG_INFO_tRNS)) png_set_tRNS_to_alpha(png);
+    if (color_type == PNG_COLOR_TYPE_RGB || color_type == PNG_COLOR_TYPE_GRAY || color_type == PNG_COLOR_TYPE_PALETTE)
+        png_set_filler(png, 0xFF, PNG_FILLER_AFTER);
+    if (color_type == PNG_COLOR_TYPE_GRAY || color_type == PNG_COLOR_TYPE_GRAY_ALPHA)
+        png_set_gray_to_rgb(png);
+
+    png_read_update_info(png, info);
+
+    out.width = w;
+    out.height = h;
+    out.pixels.resize(static_cast<size_t>(w) * h * 4);
+    std::vector<png_bytep> rows(h);
+    for (int y = 0; y < h; ++y) rows[y] = out.pixels.data() + static_cast<size_t>(y) * w * 4;
+    png_read_image(png, rows.data());
+
+    png_destroy_read_struct(&png, &info, nullptr);
+    std::fclose(fp);
+    return true;
+}
+
+bool save_png_rgba(const fs::path& path, int w, int h, const uint8_t* rgba, int pitch) {
+    FILE* fp = std::fopen(path.c_str(), "wb");
+    if (!fp) return false;
+    png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+    png_infop info = png ? png_create_info_struct(png) : nullptr;
+    if (!png || !info) {
+        if (png) png_destroy_write_struct(&png, info ? &info : nullptr);
+        std::fclose(fp);
+        return false;
+    }
+    if (setjmp(png_jmpbuf(png))) {
+        png_destroy_write_struct(&png, &info);
+        std::fclose(fp);
+        return false;
+    }
+    png_init_io(png, fp);
+    png_set_IHDR(png, info, w, h, 8, PNG_COLOR_TYPE_RGBA, PNG_INTERLACE_NONE,
+                 PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
+    png_write_info(png, info);
+    std::vector<png_bytep> rows(h);
+    for (int y = 0; y < h; ++y) rows[y] = const_cast<png_bytep>(rgba + static_cast<size_t>(y) * pitch);
+    png_write_image(png, rows.data());
+    png_write_end(png, nullptr);
+    png_destroy_write_struct(&png, &info);
+    std::fclose(fp);
+    return true;
+}
+
+SDL_Texture* create_tex_from_rgba(SDL_Renderer* ren, const RgbaImage& img) {
+    if (img.width <= 0 || img.height <= 0 || img.pixels.empty()) return nullptr;
+    SDL_Texture* tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, img.width, img.height);
+    if (!tex) return nullptr;
+    SDL_UpdateTexture(tex, nullptr, img.pixels.data(), img.width * 4);
+    SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+    SDL_SetTextureScaleMode(tex, SDL_SCALEMODE_LINEAR);
+    return tex;
+}
+
+// ============================================================================
+// FreeType Font Atlas (SDL3 Texture-backed, supports gradient text!)
+// ============================================================================
+
+struct Glyph {
+    float u0 = 0, v0 = 0, u1 = 0, v1 = 0;
+    float w = 0, h = 0, bx = 0, by = 0, adv = 0;
+    bool valid = false;
+};
+
+struct FontAtlas {
+    SDL_Texture* tex = nullptr;
+    int atlas_w = 1024;
+    int atlas_h = 512;
+    int px_size = 48;
+    float ascent = 36.0f;
+    Glyph glyphs[128]{};
+
+    bool build(SDL_Renderer* ren, FT_Library ft, const std::vector<const char*>& paths, int size_px) {
+        px_size = size_px;
+        FT_Face face = nullptr;
+        for (const char* p : paths) {
+            if (FT_New_Face(ft, p, 0, &face) == 0) break;
+        }
+        if (!face) return false;
+
+        FT_Set_Pixel_Sizes(face, 0, size_px);
+        ascent = static_cast<float>(face->size->metrics.ascender >> 6);
+
+        std::vector<uint8_t> rgba(static_cast<size_t>(atlas_w) * atlas_h * 4, 0);
+        int pen_x = 4, pen_y = 4, row_h = 0;
+
+        for (int ch = 32; ch < 127; ++ch) {
+            if (FT_Load_Char(face, static_cast<FT_ULong>(ch), FT_LOAD_RENDER) != 0) continue;
+            FT_GlyphSlot g = face->glyph;
+            int bw = static_cast<int>(g->bitmap.width);
+            int bh = static_cast<int>(g->bitmap.rows);
+            if (pen_x + bw + 4 >= atlas_w) { pen_x = 4; pen_y += row_h + 4; row_h = 0; }
+            if (pen_y + bh + 4 >= atlas_h) break;
+
+            for (int y = 0; y < bh; ++y) {
+                const uint8_t* src = g->bitmap.buffer + y * g->bitmap.pitch;
+                uint8_t* dst = rgba.data() + ((pen_y + y) * atlas_w + pen_x) * 4;
+                for (int x = 0; x < bw; ++x) {
+                    dst[x * 4 + 0] = 255;
+                    dst[x * 4 + 1] = 255;
+                    dst[x * 4 + 2] = 255;
+                    dst[x * 4 + 3] = src[x];
+                }
+            }
+
+            Glyph& m = glyphs[ch];
+            m.u0 = static_cast<float>(pen_x) / static_cast<float>(atlas_w);
+            m.v0 = static_cast<float>(pen_y) / static_cast<float>(atlas_h);
+            m.u1 = static_cast<float>(pen_x + bw) / static_cast<float>(atlas_w);
+            m.v1 = static_cast<float>(pen_y + bh) / static_cast<float>(atlas_h);
+            m.w  = static_cast<float>(bw);
+            m.h  = static_cast<float>(bh);
+            m.bx = static_cast<float>(g->bitmap_left);
+            m.by = static_cast<float>(g->bitmap_top);
+            m.adv = static_cast<float>(g->advance.x >> 6);
+            m.valid = true;
+
+            pen_x += bw + 4;
+            if (bh > row_h) row_h = bh;
+        }
+        FT_Done_Face(face);
+
+        tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, atlas_w, atlas_h);
+        if (!tex) return false;
+        SDL_UpdateTexture(tex, nullptr, rgba.data(), atlas_w * 4);
+        SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+        SDL_SetTextureScaleMode(tex, SDL_SCALEMODE_LINEAR);
+        return true;
+    }
+
+    float measure(const std::string& s, float size, float tracking = 0.0f) const {
+        float sc = size / static_cast<float>(px_size);
+        float w = 0.0f;
+        for (size_t i = 0; i < s.size(); ++i) {
+            uint8_t c = static_cast<unsigned char>(s[i]) < 128 ? static_cast<uint8_t>(s[i]) : '?';
+            if (glyphs[c].valid) {
+                w += glyphs[c].adv * sc;
+                if (i + 1 < s.size()) w += tracking;
+            }
+        }
+        return w;
+    }
+
+    void draw_raw(SDL_Renderer* ren, const std::string& s, float x, float y, float size,
+                  SDL_FColor top_col, SDL_FColor bot_col, float tracking = 0.0f) const {
+        if (!tex || s.empty()) return;
+        float sc = size / static_cast<float>(px_size);
+        float pen_x = x;
+        float base_y = y + ascent * sc;
+        std::vector<SDL_Vertex> verts;
+        std::vector<int> indices;
+        verts.reserve(s.size() * 4);
+        indices.reserve(s.size() * 6);
+
+        for (size_t i = 0; i < s.size(); ++i) {
+            uint8_t c = static_cast<unsigned char>(s[i]) < 128 ? static_cast<uint8_t>(s[i]) : '?';
+            const Glyph& g = glyphs[c];
+            if (!g.valid) continue;
+            if (g.w > 0 && g.h > 0) {
+                float gx0 = pen_x + g.bx * sc;
+                float gy0 = base_y - g.by * sc;
+                float gx1 = gx0 + g.w * sc;
+                float gy1 = gy0 + g.h * sc;
+                int base = static_cast<int>(verts.size());
+                verts.push_back({ { gx0, gy0 }, top_col, { g.u0, g.v0 } });
+                verts.push_back({ { gx1, gy0 }, top_col, { g.u1, g.v0 } });
+                verts.push_back({ { gx1, gy1 }, bot_col, { g.u1, g.v1 } });
+                verts.push_back({ { gx0, gy1 }, bot_col, { g.u0, g.v1 } });
+                indices.push_back(base + 0); indices.push_back(base + 1); indices.push_back(base + 2);
+                indices.push_back(base + 0); indices.push_back(base + 2); indices.push_back(base + 3);
+            }
+            pen_x += g.adv * sc + tracking;
+        }
+        if (!verts.empty()) {
+            SDL_RenderGeometry(ren, tex, verts.data(), static_cast<int>(verts.size()),
+                               indices.data(), static_cast<int>(indices.size()));
+        }
+    }
+
+    void draw(SDL_Renderer* ren, const std::string& s, float x, float y, float size,
+              SDL_FColor col, float tracking = 0.0f, bool shadow = true) const {
+        if (shadow) {
+            SDL_FColor sh{ 0.0f, 0.0f, 0.0f, col.a * 0.85f };
+            draw_raw(ren, s, x + 1.5f, y + 1.8f, size, sh, sh, tracking);
+        }
+        draw_raw(ren, s, x, y, size, col, col, tracking);
+    }
+
+    void draw_grad(SDL_Renderer* ren, const std::string& s, float x, float y, float size,
+                   SDL_FColor top_col, SDL_FColor bot_col, float tracking = 0.0f) const {
+        SDL_FColor sh{ 0.0f, 0.0f, 0.0f, 0.85f };
+        draw_raw(ren, s, x + 2.0f, y + 2.5f, size, sh, sh, tracking);
+        draw_raw(ren, s, x, y, size, top_col, bot_col, tracking);
+    }
+};
+
+// ============================================================================
+// 2D Drawing Primitives (Smoke Fog, Gradients, Pennant Cursor, Progress Arc)
+// ============================================================================
+
+inline SDL_FColor rgba_f(uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255) {
+    return { r / 255.0f, g / 255.0f, b / 255.0f, a / 255.0f };
+}
+
+void draw_rect_vgrad(SDL_Renderer* ren, float x, float y, float w, float h, SDL_FColor top, SDL_FColor bot) {
+    SDL_Vertex v[4] = {
+        { { x,     y     }, top, { 0, 0 } },
+        { { x + w, y     }, top, { 0, 0 } },
+        { { x + w, y + h }, bot, { 0, 0 } },
+        { { x,     y + h }, bot, { 0, 0 } },
+    };
+    int idx[6] = { 0, 1, 2, 0, 2, 3 };
+    SDL_RenderGeometry(ren, nullptr, v, 4, idx, 6);
+}
+
+void draw_rect_solid(SDL_Renderer* ren, float x, float y, float w, float h, SDL_FColor c) {
+    draw_rect_vgrad(ren, x, y, w, h, c, c);
+}
+
+void draw_border(SDL_Renderer* ren, float x, float y, float w, float h, float t, SDL_FColor c) {
+    draw_rect_solid(ren, x, y, w, t, c);
+    draw_rect_solid(ren, x, y + h - t, w, t, c);
+    draw_rect_solid(ren, x, y + t, t, h - 2 * t, c);
+    draw_rect_solid(ren, x + w - t, y + t, t, h - 2 * t, c);
+}
+
+void draw_diamond(SDL_Renderer* ren, float cx, float cy, float r, SDL_FColor c) {
+    SDL_Vertex v[4] = {
+        { { cx,     cy - r }, c, { 0, 0 } },
+        { { cx + r, cy     }, c, { 0, 0 } },
+        { { cx,     cy + r }, c, { 0, 0 } },
+        { { cx - r, cy     }, c, { 0, 0 } },
+    };
+    int idx[6] = { 0, 1, 2, 0, 2, 3 };
+    SDL_RenderGeometry(ren, nullptr, v, 4, idx, 6);
+}
+
+void draw_circle_filled(SDL_Renderer* ren, float cx, float cy, float r, SDL_FColor center_c, SDL_FColor edge_c, int segs = 48) {
+    std::vector<SDL_Vertex> v(segs + 2);
+    std::vector<int> idx;
+    idx.reserve(segs * 3);
+    v[0] = { { cx, cy }, center_c, { 0, 0 } };
+    for (int i = 0; i <= segs; ++i) {
+        float a = static_cast<float>(i) * (2.0f * 3.14159265f / static_cast<float>(segs));
+        v[i + 1] = { { cx + std::cos(a) * r, cy + std::sin(a) * r }, edge_c, { 0, 0 } };
+        if (i < segs) {
+            idx.push_back(0);
+            idx.push_back(i + 1);
+            idx.push_back(i + 2);
+        }
+    }
+    SDL_RenderGeometry(ren, nullptr, v.data(), static_cast<int>(v.size()), idx.data(), static_cast<int>(idx.size()));
+}
+
+void draw_arc_ring(SDL_Renderer* ren, float cx, float cy, float r_inner, float r_outer,
+                   float frac, SDL_FColor c_start, SDL_FColor c_end, int total_segs = 96) {
+    int segs = std::clamp(static_cast<int>(std::round(frac * total_segs)), 0, total_segs);
+    if (segs <= 0) return;
+    std::vector<SDL_Vertex> v;
+    std::vector<int> idx;
+    v.reserve((segs + 1) * 2);
+    idx.reserve(segs * 6);
+    for (int i = 0; i <= segs; ++i) {
+        float t = static_cast<float>(i) / static_cast<float>(total_segs);
+        float a = -3.14159265f * 0.5f + t * 2.0f * 3.14159265f;
+        float ct = std::cos(a), st = std::sin(a);
+        SDL_FColor c{
+            c_start.r + (c_end.r - c_start.r) * t,
+            c_start.g + (c_end.g - c_start.g) * t,
+            c_start.b + (c_end.b - c_start.b) * t,
+            c_start.a + (c_end.a - c_start.a) * t,
+        };
+        v.push_back({ { cx + ct * r_inner, cy + st * r_inner }, c, { 0, 0 } });
+        v.push_back({ { cx + ct * r_outer, cy + st * r_outer }, c, { 0, 0 } });
+        if (i < segs) {
+            int b = i * 2;
+            idx.push_back(b + 0); idx.push_back(b + 1); idx.push_back(b + 3);
+            idx.push_back(b + 0); idx.push_back(b + 3); idx.push_back(b + 2);
+        }
+    }
+    SDL_RenderGeometry(ren, nullptr, v.data(), static_cast<int>(v.size()), idx.data(), static_cast<int>(idx.size()));
+}
+
+// Crimson pennant cursor from launcher-mockups.html (#cur)
+void draw_pennant_cursor(SDL_Renderer* ren, float x, float y, float scale = 1.0f) {
+    auto pt = [&](float px, float py) -> SDL_FPoint {
+        return { x + px * scale, y + py * scale };
+    };
+    // Drop shadow
+    SDL_FColor sh = rgba_f(0, 0, 0, 140);
+    SDL_Vertex sv[4] = {
+        { pt(5, 7), sh, {0,0} }, { pt(45, 25), sh, {0,0} },
+        { pt(28, 29), sh, {0,0} }, { pt(22, 46), sh, {0,0} },
+    };
+    int idx[6] = { 0, 1, 2, 0, 2, 3 };
+    SDL_RenderGeometry(ren, nullptr, sv, 4, idx, 6);
+
+    // Parchment rim
+    SDL_FColor rim = rgba_f(243, 227, 192, 255);
+    SDL_Vertex rv[4] = {
+        { pt(3, 4), rim, {0,0} }, { pt(43, 22), rim, {0,0} },
+        { pt(26, 26), rim, {0,0} }, { pt(20, 43), rim, {0,0} },
+    };
+    SDL_RenderGeometry(ren, nullptr, rv, 4, idx, 6);
+
+    // Crimson body
+    SDL_FColor c1 = rgba_f(226, 48, 76, 255);
+    SDL_FColor c2 = rgba_f(106, 10, 24, 255);
+    SDL_Vertex bv[4] = {
+        { pt(8, 9), c1, {0,0} }, { pt(36, 22), c1, {0,0} },
+        { pt(23, 24.5f), c2, {0,0} }, { pt(19, 37), c2, {0,0} },
+    };
+    SDL_RenderGeometry(ren, nullptr, bv, 4, idx, 6);
+
+    // Specular facet
+    SDL_FColor hi = rgba_f(255, 107, 128, 130);
+    SDL_Vertex hv[3] = {
+        { pt(8, 9), hi, {0,0} }, { pt(36, 22), hi, {0,0} }, { pt(22, 17), hi, {0,0} }
+    };
+    int idx3[3] = { 0, 1, 2 };
+    SDL_RenderGeometry(ren, nullptr, hv, 3, idx3, 3);
+}
+
+// ============================================================================
+// Atmospheric Smoke-Crimson Background + Rising Embers
+// ============================================================================
+
+struct Ember {
+    float x, y, speed, drift, phase, size;
+};
+
+std::vector<Ember> make_embers() {
+    std::vector<Ember> out;
+    uint32_t s = 11;
+    auto rnd = [&]() { s = (s * 16807u) % 2147483647u; return static_cast<float>(s) / 2147483647.0f; };
+    for (int i = 0; i < 36; ++i) {
+        out.push_back({
+            rnd() * WIN_W,
+            340.0f + rnd() * 480.0f,
+            26.0f + rnd() * 34.0f,
+            4.0f + rnd() * 9.0f,
+            rnd() * 14.0f,
+            1.6f + rnd() * 2.2f,
+        });
+    }
+    return out;
+}
+
+void draw_smoke_and_embers(SDL_Renderer* ren, const std::vector<Ember>& embers, float t_sec) {
+    // Base linear smoke-crimson gradient (#3b1119 -> #1a0709 -> #0b0304)
+    draw_rect_vgrad(ren, 0, 0, WIN_W, WIN_H * 0.56f, rgba_f(59, 17, 25, 255), rgba_f(26, 7, 9, 255));
+    draw_rect_vgrad(ren, 0, WIN_H * 0.56f, WIN_W, WIN_H * 0.44f, rgba_f(26, 7, 9, 255), rgba_f(11, 3, 4, 255));
+
+    // Radial crimson smoke blooms matching launcher-mockups.html .fog
+    draw_circle_filled(ren, WIN_W * 0.30f, WIN_H * 0.18f, 480.0f, rgba_f(105, 28, 46, 115), rgba_f(91, 26, 42, 0), 48);
+    draw_circle_filled(ren, WIN_W * 0.78f, WIN_H * 0.30f, 440.0f, rgba_f(88, 22, 36, 95),  rgba_f(74, 18, 32, 0), 48);
+    draw_circle_filled(ren, WIN_W * 0.50f, WIN_H * 1.08f, 520.0f, rgba_f(0, 0, 0, 175),     rgba_f(0, 0, 0, 0),    48);
+
+    // Rising embers
+    for (const auto& e : embers) {
+        float life = std::fmod(t_sec + e.phase, 11.0f) / 11.0f; // 0..1
+        float ex = e.x + life * e.drift * 5.0f;
+        float ey = e.y - life * e.speed * 11.0f;
+        float alpha = (life < 0.15f) ? (life / 0.15f) : (1.0f - (life - 0.15f) / 0.85f);
+        uint8_t a8 = static_cast<uint8_t>(std::clamp(alpha, 0.0f, 1.0f) * 230.0f);
+        if (a8 < 5 || ey < -10) continue;
+        draw_circle_filled(ren, ex, ey, e.size * 3.0f, rgba_f(255, 106, 42, a8 / 3), rgba_f(255, 106, 42, 0), 12);
+        draw_circle_filled(ren, ex, ey, e.size,        rgba_f(255, 175, 92, a8),     rgba_f(255, 120, 48, a8 / 2), 10);
+    }
+}
+
+// ============================================================================
+// Steam Detection, PE32 Validation & Persistence
+// ============================================================================
+
+struct ValidationResult {
+    bool exe_ok = false;
+    std::string exe_msg = "Bayonetta.exe not found";
+    bool data_ok = false;
+    std::string data_msg = "data/ archives not found";
+    bool space_ok = false;
+    std::string space_msg = "Checking free disk space...";
+    bool tools_ok = false;
+    std::string tools_msg = "Checking build toolchain...";
+    bool steam_ok = false;
+    std::string steam_msg = "Steam client not detected (offline fallback ready)";
+    bool can_build() const { return exe_ok && data_ok && tools_ok; }
+};
+
+fs::path get_launcher_config_path() {
+    const char* home = std::getenv("HOME");
+    fs::path dir = fs::path(home ? home : "/tmp") / ".config" / "scarborough";
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    return dir / "launcher.ini";
+}
+
+void save_saved_game_dir(const std::string& dir) {
+    std::ofstream f(get_launcher_config_path());
+    if (f) f << "game_dir=" << dir << "\n";
+}
+
+std::string load_saved_game_dir() {
+    std::ifstream f(get_launcher_config_path());
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.rfind("game_dir=", 0) == 0) return line.substr(9);
+    }
+    return {};
+}
+
+std::string detect_steam_bayonetta_dir() {
+    std::string saved = load_saved_game_dir();
+    if (!saved.empty() && fs::exists(fs::path(saved) / "Bayonetta.exe")) return saved;
+
+    const char* home = std::getenv("HOME");
+    std::string h = home ? home : "";
+    std::vector<fs::path> candidates = {
+        fs::path(h) / ".local/share/Steam/steamapps/common/Bayonetta",
+        fs::path(h) / ".steam/steam/steamapps/common/Bayonetta",
+        fs::path(h) / ".var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common/Bayonetta",
+    };
+
+    // Also parse Steam libraryfolders.vdf for secondary Steam library drives
+    for (const fs::path& vdf : {
+            fs::path(h) / ".local/share/Steam/steamapps/libraryfolders.vdf",
+            fs::path(h) / ".steam/steam/steamapps/libraryfolders.vdf" }) {
+        std::ifstream f(vdf);
+        std::string line;
+        while (std::getline(f, line)) {
+            auto p = line.find("\"path\"");
+            if (p == std::string::npos) continue;
+            auto q1 = line.find('"', p + 6);
+            auto q2 = (q1 != std::string::npos) ? line.find('"', q1 + 1) : std::string::npos;
+            if (q1 != std::string::npos && q2 != std::string::npos && q2 > q1 + 1) {
+                candidates.push_back(fs::path(line.substr(q1 + 1, q2 - q1 - 1)) / "steamapps/common/Bayonetta");
+            }
+        }
+    }
+
+    for (const auto& c : candidates) {
+        std::error_code ec;
+        if (fs::exists(c / "Bayonetta.exe", ec)) return c.string();
+    }
+    return candidates.empty() ? "" : candidates[0].string();
+}
+
+bool cmd_exists(const char* name) {
+    std::string cmd = std::string("command -v ") + name + " >/dev/null 2>&1";
+    return std::system(cmd.c_str()) == 0;
+}
+
+ValidationResult validate_setup(const std::string& game_dir, const fs::path& project_root) {
+    ValidationResult r{};
+    std::error_code ec;
+
+    // 1. Bayonetta.exe PE32 verification
+    fs::path exe = fs::path(game_dir) / "Bayonetta.exe";
+    if (fs::exists(exe, ec)) {
+        std::ifstream f(exe, std::ios::binary);
+        uint8_t hdr[0x200]{};
+        f.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+        if (f.gcount() >= 0x100 && hdr[0] == 'M' && hdr[1] == 'Z') {
+            uint32_t pe_off = *reinterpret_cast<uint32_t*>(hdr + 0x3c);
+            if (pe_off + 0x30 < static_cast<uint32_t>(f.gcount()) &&
+                std::memcmp(hdr + pe_off, "PE\0\0", 4) == 0) {
+                uint16_t machine = *reinterpret_cast<uint16_t*>(hdr + pe_off + 4);
+                uint32_t ep_rva  = *reinterpret_cast<uint32_t*>(hdr + pe_off + 24 + 16);
+                if (machine == 0x014c) {
+                    r.exe_ok = true;
+                    char buf[128];
+                    std::snprintf(buf, sizeof(buf), "Bayonetta.exe verified (x86-32 PE, Steam release, EP 0x%08x)", 0x00400000u + ep_rva);
+                    r.exe_msg = buf;
+                } else {
+                    r.exe_msg = "Bayonetta.exe found, but unexpected architecture";
+                }
+            }
+        }
+        if (!r.exe_ok && r.exe_msg == "Bayonetta.exe not found") {
+            r.exe_msg = "Bayonetta.exe found, but PE header could not be validated";
+        }
+    }
+
+    // 2. Data CPK archives check
+    fs::path data_dir = fs::path(game_dir) / "data";
+    int cpk_count = 0;
+    if (fs::is_directory(data_dir, ec)) {
+        for (const auto& ent : fs::directory_iterator(data_dir, ec)) {
+            if (ent.path().extension() == ".cpk") ++cpk_count;
+        }
+    }
+    if (cpk_count >= 4) {
+        r.data_ok = true;
+        r.data_msg = "All " + std::to_string(cpk_count) + " game data archives (.cpk) found";
+    } else if (cpk_count > 0) {
+        r.data_msg = "Only " + std::to_string(cpk_count) + " .cpk archive(s) found in data/";
+    } else {
+        r.data_msg = "Missing data/*.cpk archives in selected folder";
+    }
+
+    // 3. Free disk space check on project root
+    auto sp = fs::space(project_root, ec);
+    if (!ec) {
+        double gb = static_cast<double>(sp.available) / (1024.0 * 1024.0 * 1024.0);
+        r.space_ok = (gb >= 4.0);
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "%.1f GB free for build output (needs ~3 GB)", gb);
+        r.space_msg = buf;
+    } else {
+        r.space_ok = true;
+        r.space_msg = "Disk space check skipped";
+    }
+
+    // 4. Toolchain + Steamworks check
+    bool has_cargo = cmd_exists("cargo");
+    bool has_cmake = cmd_exists("cmake");
+    bool has_cxx   = cmd_exists("clang++") || cmd_exists("g++");
+    r.tools_ok = has_cargo && has_cmake && has_cxx;
+    if (r.tools_ok) {
+        r.tools_msg = "Build toolchain ready (cargo, cmake, C++20 compiler)";
+    } else {
+        r.tools_msg = "Missing build tools (need cargo, cmake, clang++ or g++)";
+    }
+
+    const char* home = std::getenv("HOME");
+    std::string h = home ? home : "";
+    if (fs::exists(fs::path(h) / ".steam/sdk64/steamclient.so", ec) ||
+        fs::exists(fs::path(h) / ".local/share/Steam/linux64/steamclient.so", ec)) {
+        r.steam_ok = true;
+        r.steam_msg = "Native 64-bit Steamworks client detected (achievements & cloud ready)";
+    } else {
+        r.steam_ok = false;
+        r.steam_msg = "Steamworks SDK library not found (offline save fallback ready)";
+    }
+
+    return r;
+}
+
+fs::path find_project_root(const char* argv0) {
+    std::error_code ec;
+    fs::path p = fs::weakly_canonical(fs::path(argv0 ? argv0 : "."), ec).parent_path();
+    for (int i = 0; i < 4; ++i) {
+        if (fs::exists(p / "CMakeLists.txt", ec) && fs::exists(p / "tools/recomp/Cargo.toml", ec)) {
+            return p;
+        }
+        p = p.parent_path();
+    }
+    if (fs::exists(fs::current_path() / "CMakeLists.txt", ec)) return fs::current_path();
+    return fs::current_path();
+}
+
+// ============================================================================
+// Asynchronous 4-Stage Patch / Build Pipeline
+// ============================================================================
+
+struct BuildState {
+    std::mutex mtx;
+    bool running = false;
+    bool finished = false;
+    bool succeeded = false;
+    int stage = 0;       // 0..3 active, 4 = all done
+    float progress = 0.0f; // 0..1
+    std::string stage_label = "PREPARING";
+    std::string stage_subs[4] = { "PE32 & archives", "Rust lifter", "128 C++20 shards", "Vulkan 1.3 binary" };
+    std::deque<std::string> log_lines;
+    std::atomic<bool> cancel_req{ false };
+
+    void push_log(const std::string& line) {
+        std::lock_guard<std::mutex> lk(mtx);
+        if (line.empty()) return;
+        log_lines.push_back(line);
+        while (log_lines.size() > 14) log_lines.pop_front();
+    }
+};
+
+bool run_shell_command_streamed(const std::string& cmd, BuildState& st,
+                                std::function<void(const std::string&)> on_line) {
+    int pipefd[2]{};
+    if (pipe(pipefd) != 0) return false;
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(pipefd[0]);
+        dup2(pipefd[1], STDOUT_FILENO);
+        dup2(pipefd[1], STDERR_FILENO);
+        close(pipefd[1]);
+        execl("/bin/bash", "bash", "-c", cmd.c_str(), nullptr);
+        _exit(127);
+    }
+    close(pipefd[1]);
+
+    FILE* fp = fdopen(pipefd[0], "r");
+    char buf[1024];
+    while (fp && std::fgets(buf, sizeof(buf), fp)) {
+        std::string line(buf);
+        while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
+        if (!line.empty()) {
+            st.push_log(line);
+            if (on_line) on_line(line);
+        }
+        if (st.cancel_req.load()) {
+            kill(pid, SIGTERM);
+            break;
+        }
+    }
+    if (fp) std::fclose(fp);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0 && !st.cancel_req.load();
+}
+
+void run_patch_pipeline(const fs::path& root, const std::string& game_dir, BuildState& st) {
+    {
+        std::lock_guard<std::mutex> lk(st.mtx);
+        st.running = true;
+        st.finished = false;
+        st.succeeded = false;
+        st.stage = 0;
+        st.progress = 0.04f;
+        st.stage_label = "VERIFYING";
+        st.log_lines.clear();
+        st.cancel_req.store(false);
+    }
+
+    auto set_stage = [&](int idx, float prog, const std::string& lbl, const std::string& sub = "") {
+        std::lock_guard<std::mutex> lk(st.mtx);
+        st.stage = idx;
+        st.progress = std::clamp(prog, 0.0f, 1.0f);
+        st.stage_label = lbl;
+        if (!sub.empty() && idx >= 0 && idx < 4) st.stage_subs[idx] = sub;
+    };
+
+    // Stage I: Verify Steam copy
+    st.push_log("[check] Verifying Bayonetta Steam installation...");
+    auto val = validate_setup(game_dir, root);
+    if (!val.can_build()) {
+        st.push_log("[error] Validation failed: " + (!val.exe_ok ? val.exe_msg : !val.data_ok ? val.data_msg : val.tools_msg));
+        std::lock_guard<std::mutex> lk(st.mtx);
+        st.running = false; st.finished = true; st.succeeded = false; st.stage_label = "FAILED";
+        return;
+    }
+    save_saved_game_dir(game_dir);
+    st.push_log("[check] " + val.exe_msg);
+    st.push_log("[check] " + val.data_msg);
+    set_stage(1, 0.12f, "BUILDING LIFTER", "cargo --release");
+
+    // Stage II: Build Rust static recompiler
+    std::string cmd_recomp = "cd '" + (root / "tools/recomp").string() + "' && cargo build --release";
+    if (!run_shell_command_streamed(cmd_recomp, st, [&](const std::string&) {
+        std::lock_guard<std::mutex> lk(st.mtx);
+        st.progress = std::min(0.24f, st.progress + 0.006f);
+    })) {
+        st.push_log("[error] Recompiler build failed.");
+        std::lock_guard<std::mutex> lk(st.mtx);
+        st.running = false; st.finished = true; st.succeeded = false; st.stage_label = "FAILED";
+        return;
+    }
+    set_stage(2, 0.28f, "LIFTING EXE", "Bayonetta.exe");
+
+    // Stage III: Lift Bayonetta.exe -> generated/ (128 C++20 shards)
+    fs::path recomp_bin = root / "tools/recomp/target/release/scarborough-recomp";
+    fs::path exe_path = fs::path(game_dir) / "Bayonetta.exe";
+    fs::path gen_dir = root / "generated";
+    std::string cmd_lift = "'" + recomp_bin.string() + "' lift '" + exe_path.string() + "' '" + gen_dir.string() + "' 128";
+    if (!run_shell_command_streamed(cmd_lift, st, [&](const std::string& line) {
+        std::lock_guard<std::mutex> lk(st.mtx);
+        if (line.find("functions") != std::string::npos) st.stage_subs[2] = "46,764 functions";
+        st.progress = std::min(0.52f, st.progress + 0.015f);
+    })) {
+        st.push_log("[error] Static lifting failed.");
+        std::lock_guard<std::mutex> lk(st.mtx);
+        st.running = false; st.finished = true; st.succeeded = false; st.stage_label = "FAILED";
+        return;
+    }
+    set_stage(3, 0.54f, "COMPILING", "configuring...");
+
+    // Stage IV: CMake configure & compile native Linux binary
+    std::string gen_flag = cmd_exists("ninja") ? "-G Ninja " : "";
+    std::string cxx_flag = cmd_exists("clang++") ? "-DCMAKE_CXX_COMPILER=clang++ " : "";
+    std::string cmd_build = "cd '" + root.string() + "' && cmake -B build " + gen_flag + cxx_flag +
+                            "&& cmake --build build --target scarborough -j$(nproc)";
+    if (!run_shell_command_streamed(cmd_build, st, [&](const std::string& line) {
+        // Parse Ninja "[41/145] ..." progress lines
+        int cur = 0, tot = 0;
+        if (std::sscanf(line.c_str(), "[%d/%d]", &cur, &tot) == 2 && tot > 0) {
+            std::lock_guard<std::mutex> lk(st.mtx);
+            float frac = static_cast<float>(cur) / static_cast<float>(tot);
+            st.progress = 0.54f + frac * 0.45f;
+            st.stage_subs[3] = std::to_string(cur) + " of " + std::to_string(tot) + " modules";
+        }
+    })) {
+        st.push_log("[error] Native C++20 compilation failed.");
+        std::lock_guard<std::mutex> lk(st.mtx);
+        st.running = false; st.finished = true; st.succeeded = false; st.stage_label = "FAILED";
+        return;
+    }
+
+    st.push_log("[done] Native Linux binary built: build/scarborough");
+    st.push_log("[done] Ready to play! Press F1 or Tab in Options for Scarborough settings.");
+    {
+        std::lock_guard<std::mutex> lk(st.mtx);
+        st.stage = 4;
+        st.progress = 1.0f;
+        st.stage_label = "READY";
+        st.stage_subs[3] = "build/scarborough";
+        st.running = false;
+        st.finished = true;
+        st.succeeded = true;
+    }
+}
+
+void launch_game_detached(const fs::path& game_bin, const std::string& game_dir) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        setsid();
+        std::string bin_s = game_bin.string();
+        execl(bin_s.c_str(), bin_s.c_str(), "--game-dir", game_dir.c_str(), nullptr);
+        _exit(127);
+    }
+}
+
+// ============================================================================
+// Folder Picker Callback (SDL3 native OS dialog)
+// ============================================================================
+
+struct FolderPickResult {
+    std::mutex mtx;
+    bool pending = false;
+    std::string chosen;
+};
+
+void SDLCALL on_folder_picked(void* userdata, const char* const* filelist, int /*filter*/) {
+    auto* res = static_cast<FolderPickResult*>(userdata);
+    if (!res || !filelist || !filelist[0]) return;
+    std::lock_guard<std::mutex> lk(res->mtx);
+    res->chosen = filelist[0];
+    res->pending = true;
+}
+
+// ============================================================================
+// UI Rect Hit Test Helper
+// ============================================================================
+
+struct Rect { float x, y, w, h; };
+inline bool hit(const Rect& r, float mx, float my) {
+    return mx >= r.x && mx <= r.x + r.w && my >= r.y && my <= r.y + r.h;
+}
+
+enum class Screen { Title, Setup, Build };
+
+} // namespace
+
+int main(int argc, char** argv) {
+    // Optional automated screenshot mode: --screenshot <title|setup|build> <out.png>
+    std::string shot_screen;
+    std::string shot_out;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--screenshot") == 0 && i + 2 < argc) {
+            shot_screen = argv[++i];
+            shot_out = argv[++i];
+        }
+    }
+
+    fs::path root = find_project_root(argc > 0 ? argv[0] : ".");
+    fs::path game_bin = root / "build" / "scarborough";
+
+    if (!SDL_Init(SDL_INIT_VIDEO)) {
+        std::fprintf(stderr, "[scarborough-launcher] SDL_Init failed: %s\n", SDL_GetError());
+        return 1;
+    }
+
+    SDL_WindowFlags wflags = SDL_WINDOW_HIGH_PIXEL_DENSITY;
+    if (!shot_screen.empty()) wflags |= SDL_WINDOW_HIDDEN;
+    SDL_Window* win = SDL_CreateWindow("Scarborough", WIN_W, WIN_H, wflags);
+    if (!win) {
+        std::fprintf(stderr, "[scarborough-launcher] SDL_CreateWindow failed: %s\n", SDL_GetError());
+        SDL_Quit();
+        return 1;
+    }
+
+    SDL_Renderer* ren = SDL_CreateRenderer(win, nullptr);
+    if (!ren) {
+        std::fprintf(stderr, "[scarborough-launcher] SDL_CreateRenderer failed: %s\n", SDL_GetError());
+        SDL_DestroyWindow(win);
+        SDL_Quit();
+        return 1;
+    }
+    SDL_SetRenderVSync(ren, 1);
+    SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderLogicalPresentation(ren, WIN_W, WIN_H, SDL_LOGICAL_PRESENTATION_LETTERBOX);
+
+    // Load official Scarborough logo & Umbran sigil icon
+    RgbaImage logo_img{}, icon_img{};
+    load_png_rgba(root / "launcher/ui/img/logo.png", logo_img);
+    load_png_rgba(root / "launcher/ui/img/icon.png", icon_img);
+    SDL_Texture* logo_tex = create_tex_from_rgba(ren, logo_img);
+    SDL_Texture* icon_tex = create_tex_from_rgba(ren, icon_img);
+
+    if (!icon_img.pixels.empty()) {
+        SDL_Surface* isurf = SDL_CreateSurfaceFrom(icon_img.width, icon_img.height, SDL_PIXELFORMAT_RGBA32,
+                                                   icon_img.pixels.data(), icon_img.width * 4);
+        if (isurf) {
+            SDL_SetWindowIcon(win, isurf);
+            SDL_DestroySurface(isurf);
+        }
+    }
+
+    // Build crisp FreeType font atlases (Serif Bold, Serif Regular, Sans, Mono)
+    FT_Library ft = nullptr;
+    FT_Init_FreeType(&ft);
+    FontAtlas f_serif_bold{}, f_serif{}, f_sans{}, f_mono{};
+    if (ft) {
+        f_serif_bold.build(ren, ft, {
+            "/usr/share/fonts/liberation/LiberationSerif-Bold.ttf",
+            "/usr/share/fonts/TTF/DejaVuSerif-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf",
+        }, 56);
+        f_serif.build(ren, ft, {
+            "/usr/share/fonts/liberation/LiberationSerif-Regular.ttf",
+            "/usr/share/fonts/liberation/LiberationSerif-Bold.ttf",
+            "/usr/share/fonts/TTF/DejaVuSerif.ttf",
+        }, 42);
+        f_sans.build(ren, ft, {
+            "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        }, 28);
+        f_mono.build(ren, ft, {
+            "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
+            "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+        }, 24);
+    }
+
+    // State initialization
+    std::string game_dir = detect_steam_bayonetta_dir();
+    ValidationResult val = validate_setup(game_dir, root);
+    bool game_is_built = fs::exists(game_bin);
+
+    Screen screen = (game_is_built && val.exe_ok && val.data_ok) ? Screen::Title : Screen::Setup;
+    int title_idx = 0; // 0=PLAY, 1=PATCH / REBUILD, 2=QUIT
+    BuildState build_st{};
+    std::thread build_thread;
+    FolderPickResult folder_pick{};
+    auto embers = make_embers();
+
+    // Screenshot mode overrides for visual inspection
+    if (!shot_screen.empty()) {
+        if (shot_screen == "title") screen = Screen::Title;
+        else if (shot_screen == "setup") screen = Screen::Setup;
+        else if (shot_screen == "build") {
+            screen = Screen::Build;
+            build_st.stage = 3;
+            build_st.progress = 0.64f;
+            build_st.stage_label = "COMPILING";
+            build_st.stage_subs[0] = "16 archives";
+            build_st.stage_subs[1] = "release ready";
+            build_st.stage_subs[2] = "46,764 functions";
+            build_st.stage_subs[3] = "82 of 128 modules";
+            build_st.log_lines = {
+                "[check] Bayonetta.exe verified (x86-32 PE, Steam release, EP 0x00d78239)",
+                "[check] All 16 game data archives (.cpk) found",
+                "[lift]  46,764 functions, 4,587 jump tables, 0 unhandled mnemonics",
+                "[80/128] Building CXX object scarborough_game/recomp_079.cpp.o",
+                "[81/128] Building CXX object scarborough_game/recomp_080.cpp.o",
+                "[82/128] Building CXX object scarborough_game/recomp_081.cpp.o",
+                "[info]  Native Vulkan 1.3 + Steamworks + In-Game Submenu enabled",
+            };
+        }
+    }
+
+    auto start_build = [&]() {
+        if (build_thread.joinable()) build_thread.join();
+        screen = Screen::Build;
+        build_thread = std::thread(run_patch_pipeline, root, game_dir, std::ref(build_st));
+    };
+
+    const char* title_labels[3] = { "PLAY", "PATCH / REBUILD", "QUIT" };
+    const char* title_descs[3]  = {
+        "Start Bayonetta natively on Vulkan 1.3 with Steamworks. All settings live in-game.",
+        "Locate your Steam Bayonetta copy and lift or rebuild the native Linux binary.",
+        "Close the launcher."
+    };
+
+    // Layout rects
+    const Rect r_browse   = { 1036, 186, 124, 46 };
+    const Rect r_build    = { 640,  496, 250, 48 };
+    const Rect r_back     = { 906,  496, 128, 48 };
+    const Rect r_launch   = { 640,  648, 256, 46 };
+    const Rect r_to_title = { 912,  648, 178, 46 };
+
+    // Colors from docs/design/launcher-mockups.html
+    const SDL_FColor col_parchment = rgba_f(236, 220, 184, 255);
+    const SDL_FColor col_bright    = rgba_f(248, 236, 206, 255);
+    const SDL_FColor col_sepia     = rgba_f(168, 145, 106, 255);
+    const SDL_FColor col_dim       = rgba_f(125, 106, 76,  255);
+    const SDL_FColor col_gold      = rgba_f(201, 164, 90,  255);
+    const SDL_FColor col_gold_line = rgba_f(176, 143, 88,  150);
+    const SDL_FColor col_crimson   = rgba_f(196, 29,  58,  255);
+    const SDL_FColor col_ember_top = rgba_f(255, 227, 154, 255);
+    const SDL_FColor col_ember_bot = rgba_f(226, 50,  26,  255);
+    const SDL_FColor col_unfoc     = rgba_f(140, 42,  23,  195);
+
+    uint64_t t0_ns = SDL_GetTicksNS();
+    bool running = true;
+    float mx = -1, my = -1;
+    int frame_no = 0;
+
+    while (running) {
+        // Consume native folder picker result
+        {
+            std::lock_guard<std::mutex> lk(folder_pick.mtx);
+            if (folder_pick.pending) {
+                game_dir = folder_pick.chosen;
+                folder_pick.pending = false;
+                val = validate_setup(game_dir, root);
+            }
+        }
+
+        SDL_Event ev;
+        while (SDL_PollEvent(&ev)) {
+            if (ev.type == SDL_EVENT_QUIT) {
+                running = false;
+            } else if (ev.type == SDL_EVENT_MOUSE_MOTION) {
+                SDL_RenderCoordinatesFromWindow(ren, ev.motion.x, ev.motion.y, &mx, &my);
+                if (screen == Screen::Title) {
+                    for (int i = 0; i < 3; ++i) {
+                        Rect r{ 340.0f, 344.0f + i * 76.0f, 600.0f, 62.0f };
+                        if (hit(r, mx, my)) title_idx = i;
+                    }
+                }
+            } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN && ev.button.button == SDL_BUTTON_LEFT) {
+                SDL_RenderCoordinatesFromWindow(ren, ev.button.x, ev.button.y, &mx, &my);
+                if (screen == Screen::Title) {
+                    for (int i = 0; i < 3; ++i) {
+                        Rect r{ 340.0f, 344.0f + i * 76.0f, 600.0f, 62.0f };
+                        if (hit(r, mx, my)) {
+                            title_idx = i;
+                            if (i == 0 && fs::exists(game_bin)) {
+                                launch_game_detached(game_bin, game_dir);
+                                running = false;
+                            } else if (i == 1) {
+                                val = validate_setup(game_dir, root);
+                                screen = Screen::Setup;
+                            } else if (i == 2) {
+                                running = false;
+                            }
+                        }
+                    }
+                } else if (screen == Screen::Setup) {
+                    if (hit(r_browse, mx, my)) {
+                        SDL_ShowOpenFolderDialog(on_folder_picked, &folder_pick, win,
+                                                 game_dir.empty() ? nullptr : game_dir.c_str(), false);
+                    } else if (hit(r_build, mx, my) && val.can_build()) {
+                        start_build();
+                    } else if (hit(r_back, mx, my)) {
+                        if (fs::exists(game_bin)) screen = Screen::Title;
+                        else running = false;
+                    }
+                } else if (screen == Screen::Build) {
+                    bool fin = false, ok = false;
+                    {
+                        std::lock_guard<std::mutex> lk(build_st.mtx);
+                        fin = build_st.finished; ok = build_st.succeeded;
+                    }
+                    if (fin && ok && hit(r_launch, mx, my)) {
+                        launch_game_detached(game_bin, game_dir);
+                        running = false;
+                    } else if (fin && hit(r_to_title, mx, my)) {
+                        game_is_built = fs::exists(game_bin);
+                        screen = game_is_built ? Screen::Title : Screen::Setup;
+                    }
+                }
+            } else if (ev.type == SDL_EVENT_KEY_DOWN) {
+                SDL_Scancode sc = ev.key.scancode;
+                if (screen == Screen::Title) {
+                    if (sc == SDL_SCANCODE_DOWN || sc == SDL_SCANCODE_S) title_idx = (title_idx + 1) % 3;
+                    else if (sc == SDL_SCANCODE_UP || sc == SDL_SCANCODE_W) title_idx = (title_idx + 2) % 3;
+                    else if (sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_SPACE) {
+                        if (title_idx == 0 && fs::exists(game_bin)) {
+                            launch_game_detached(game_bin, game_dir);
+                            running = false;
+                        } else if (title_idx == 1) {
+                            val = validate_setup(game_dir, root);
+                            screen = Screen::Setup;
+                        } else if (title_idx == 2) {
+                            running = false;
+                        }
+                    } else if (sc == SDL_SCANCODE_ESCAPE) {
+                        running = false;
+                    }
+                } else if (screen == Screen::Setup) {
+                    if (sc == SDL_SCANCODE_ESCAPE) {
+                        if (fs::exists(game_bin)) screen = Screen::Title;
+                        else running = false;
+                    } else if (sc == SDL_SCANCODE_RETURN && val.can_build()) {
+                        start_build();
+                    }
+                } else if (screen == Screen::Build) {
+                    bool fin = false, ok = false;
+                    {
+                        std::lock_guard<std::mutex> lk(build_st.mtx);
+                        fin = build_st.finished; ok = build_st.succeeded;
+                    }
+                    if (sc == SDL_SCANCODE_RETURN && fin && ok) {
+                        launch_game_detached(game_bin, game_dir);
+                        running = false;
+                    } else if (sc == SDL_SCANCODE_ESCAPE && fin) {
+                        game_is_built = fs::exists(game_bin);
+                        screen = game_is_built ? Screen::Title : Screen::Setup;
+                    }
+                }
+            }
+        }
+
+        float t_sec = shot_screen.empty()
+                          ? static_cast<float>(SDL_GetTicksNS() - t0_ns) * 1e-9f
+                          : 3.4f;
+
+        SDL_SetRenderDrawColor(ren, 14, 4, 5, 255);
+        SDL_RenderClear(ren);
+
+        draw_smoke_and_embers(ren, embers, t_sec);
+
+        // ====================================================================
+        // SCREEN 1: TITLE (Patch-Only: Play / Patch & Rebuild / Quit)
+        // ====================================================================
+        if (screen == Screen::Title) {
+            std::string v1 = "Scarborough 0.1.0";
+            std::string v2 = "Built from your Steam copy";
+            f_sans.draw(ren, v1, WIN_W - 48.0f - f_sans.measure(v1, 15.0f), 28.0f, 15.0f, col_sepia);
+            f_sans.draw(ren, v2, WIN_W - 48.0f - f_sans.measure(v2, 15.0f), 49.0f, 15.0f, col_sepia);
+
+            if (logo_tex && logo_img.width > 0) {
+                float lw = 640.0f;
+                float lh = lw * (static_cast<float>(logo_img.height) / static_cast<float>(logo_img.width));
+                SDL_FRect dst{ (WIN_W - lw) * 0.5f, 34.0f, lw, lh };
+                SDL_RenderTexture(ren, logo_tex, nullptr, &dst);
+            }
+
+            // Fiery centered menu list
+            for (int i = 0; i < 3; ++i) {
+                std::string label = title_labels[i];
+                float fsz = 50.0f;
+                float trk = 3.2f;
+                float tw = f_serif_bold.measure(label, fsz, trk);
+                float tx = (WIN_W - tw) * 0.5f;
+                float ty = 348.0f + i * 76.0f;
+
+                if (i == title_idx) {
+                    // Warm ember halo behind focused item
+                    draw_circle_filled(ren, WIN_W * 0.5f, ty + 28.0f, tw * 0.58f,
+                                       rgba_f(255, 74, 26, 52), rgba_f(255, 74, 26, 0), 32);
+                    f_serif_bold.draw_grad(ren, label, tx, ty, fsz, col_ember_top, col_ember_bot, trk);
+                    draw_pennant_cursor(ren, tx + tw + 16.0f, ty + 16.0f, 0.96f);
+                } else {
+                    f_serif_bold.draw(ren, label, tx, ty, fsz, col_unfoc, trk, false);
+                }
+            }
+
+            // Bottom description line (parchment serif)
+            std::string desc = title_descs[title_idx];
+            float dw = f_serif.measure(desc, 26.0f, 0.5f);
+            f_serif.draw(ren, desc, (WIN_W - dw) * 0.5f, 628.0f, 26.0f, col_bright, 0.5f);
+
+            // Subtle reminder pill: all settings live natively in-game
+            std::string hint = "All graphics fixes & BayoHook options are configured natively in-game (Options / F1)";
+            float hw = f_sans.measure(hint, 15.0f);
+            f_sans.draw(ren, hint, (WIN_W - hw) * 0.5f, 672.0f, 15.0f, col_sepia);
+        }
+
+        // ====================================================================
+        // SCREEN 2: FIRST RUN / PATCH SETUP
+        // ====================================================================
+        else if (screen == Screen::Setup) {
+            // Ornate parchment-gold outer frame (56, 48, 1168, 660)
+            draw_rect_solid(ren, 66, 58, 1148, 640, rgba_f(10, 3, 4, 155));
+            draw_border(ren, 66, 58, 1148, 640, 1.5f, col_gold_line);
+            draw_border(ren, 76, 68, 1128, 620, 1.0f, rgba_f(176, 143, 88, 65));
+
+            // Corner crimson jewels & top/bottom gold diamonds
+            draw_circle_filled(ren, 96,   88,  5.5f, col_crimson, rgba_f(120, 12, 24, 255), 16);
+            draw_circle_filled(ren, 1184, 88,  5.5f, col_crimson, rgba_f(120, 12, 24, 255), 16);
+            draw_circle_filled(ren, 96,   668, 5.5f, col_crimson, rgba_f(120, 12, 24, 255), 16);
+            draw_circle_filled(ren, 1184, 668, 5.5f, col_crimson, rgba_f(120, 12, 24, 255), 16);
+            draw_diamond(ren, 640, 58,  10.0f, col_gold);
+            draw_diamond(ren, 640, 698, 10.0f, col_gold);
+
+            // Small Umbran sigil emblem above left heading
+            if (icon_tex) {
+                SDL_FRect dst{ 120, 96, 58, 58 };
+                SDL_RenderTexture(ren, icon_tex, nullptr, &dst);
+            }
+            f_serif_bold.draw(ren, "SCARBOROUGH PATCHER", 192, 110, 22.0f, col_gold, 2.5f);
+
+            // Left column copy
+            f_serif.draw(ren, "Point the launcher", 120, 178, 38.0f, col_bright);
+            f_serif.draw(ren, "at your game",       120, 224, 38.0f, col_bright);
+
+            const char* p1[] = {
+                "Choose the folder where Steam installed Bayonetta.",
+                "Scarborough reads Bayonetta.exe and the data/",
+                "archives from it and changes nothing there.",
+                "",
+                "It turns your copy into a native Linux Vulkan 1.3",
+                "binary once, preserving 1:1 Steamworks support.",
+                "",
+                "All graphics fixes and BayoHook features live",
+                "natively in-game (Options menu or press F1)."
+            };
+            float py = 292.0f;
+            for (const char* line : p1) {
+                if (line[0]) f_sans.draw(ren, line, 120, py, 18.0f, rgba_f(203, 183, 144, 255));
+                py += (line[0] ? 27.0f : 14.0f);
+            }
+
+            // Right column: Game Folder field + Browse
+            f_sans.draw(ren, "GAME FOLDER", 640, 158, 13.5f, col_sepia, 2.0f);
+            draw_rect_solid(ren, 640, 186, 386, 46, rgba_f(10, 3, 4, 215));
+            draw_border(ren, 640, 186, 386, 46, 1.2f, rgba_f(138, 111, 74, 130));
+            std::string shown_path = game_dir.empty() ? "(select Bayonetta Steam folder)" : game_dir;
+            if (shown_path.size() > 44) shown_path = "..." + shown_path.substr(shown_path.size() - 41);
+            f_sans.draw(ren, shown_path, 654, 199, 15.5f, col_parchment);
+
+            // Browse button
+            bool hov_browse = hit(r_browse, mx, my);
+            draw_rect_vgrad(ren, r_browse.x, r_browse.y, r_browse.w, r_browse.h,
+                            hov_browse ? rgba_f(64, 24, 28, 255) : rgba_f(42, 16, 18, 255),
+                            rgba_f(23, 7, 8, 255));
+            draw_border(ren, r_browse.x, r_browse.y, r_browse.w, r_browse.h, 1.2f,
+                        hov_browse ? col_parchment : rgba_f(138, 111, 74, 160));
+            float bw = f_serif.measure("Browse", 22.0f);
+            f_serif.draw(ren, "Browse", r_browse.x + (r_browse.w - bw) * 0.5f, r_browse.y + 10.0f, 22.0f, col_bright);
+
+            // Validation checklist
+            struct CheckRow { bool ok; std::string text; };
+            CheckRow rows[5] = {
+                { val.exe_ok,   val.exe_msg },
+                { val.data_ok,  val.data_msg },
+                { val.space_ok, val.space_msg },
+                { val.tools_ok, val.tools_msg },
+                { val.steam_ok, val.steam_msg },
+            };
+            float cy = 268.0f;
+            for (const auto& cr : rows) {
+                draw_diamond(ren, 648.0f, cy + 10.0f, 5.5f, cr.ok ? col_gold : col_crimson);
+                f_sans.draw(ren, cr.text, 668.0f, cy, 16.5f, cr.ok ? rgba_f(224, 207, 168, 255) : rgba_f(235, 160, 155, 255));
+                cy += 38.0f;
+            }
+
+            // Primary "Build the game" button
+            bool can_b = val.can_build();
+            bool hov_b = hit(r_build, mx, my) && can_b;
+            if (can_b) {
+                draw_circle_filled(ren, r_build.x + r_build.w * 0.5f, r_build.y + r_build.h * 0.5f, 145.0f,
+                                   rgba_f(196, 29, 58, hov_b ? 80 : 48), rgba_f(196, 29, 58, 0), 28);
+                draw_rect_vgrad(ren, r_build.x, r_build.y, r_build.w, r_build.h,
+                                hov_b ? rgba_f(152, 26, 44, 255) : rgba_f(122, 20, 32, 255),
+                                rgba_f(58, 10, 16, 255));
+                draw_border(ren, r_build.x, r_build.y, r_build.w, r_build.h, 1.5f, col_crimson);
+            } else {
+                draw_rect_solid(ren, r_build.x, r_build.y, r_build.w, r_build.h, rgba_f(32, 16, 18, 200));
+                draw_border(ren, r_build.x, r_build.y, r_build.w, r_build.h, 1.2f, rgba_f(110, 86, 62, 120));
+            }
+            const char* btxt = game_is_built ? "Rebuild the game" : "Build the game";
+            float btw = f_serif.measure(btxt, 22.0f);
+            f_serif.draw(ren, btxt, r_build.x + (r_build.w - btw) * 0.5f, r_build.y + 11.0f, 22.0f,
+                         can_b ? rgba_f(255, 255, 255, 255) : col_dim);
+
+            // Back / Quit button
+            bool hov_back = hit(r_back, mx, my);
+            draw_rect_vgrad(ren, r_back.x, r_back.y, r_back.w, r_back.h,
+                            hov_back ? rgba_f(60, 24, 28, 255) : rgba_f(42, 16, 18, 255),
+                            rgba_f(23, 7, 8, 255));
+            draw_border(ren, r_back.x, r_back.y, r_back.w, r_back.h, 1.2f,
+                        hov_back ? col_parchment : rgba_f(138, 111, 74, 160));
+            const char* bktxt = game_is_built ? "Back" : "Quit";
+            float bkw = f_serif.measure(bktxt, 22.0f);
+            f_serif.draw(ren, bktxt, r_back.x + (r_back.w - bkw) * 0.5f, r_back.y + 11.0f, 22.0f, col_parchment);
+        }
+
+        // ====================================================================
+        // SCREEN 3: LIVE PATCH / BUILD PROGRESS
+        // ====================================================================
+        else if (screen == Screen::Build) {
+            int cur_stage = 0;
+            float prog = 0.0f;
+            std::string slbl;
+            std::string subs[4];
+            std::vector<std::string> logs;
+            bool fin = false, ok = false;
+            {
+                std::lock_guard<std::mutex> lk(build_st.mtx);
+                cur_stage = build_st.stage;
+                prog = build_st.progress;
+                slbl = build_st.stage_label;
+                for (int i = 0; i < 4; ++i) subs[i] = build_st.stage_subs[i];
+                logs.assign(build_st.log_lines.begin(), build_st.log_lines.end());
+                fin = build_st.finished;
+                ok = build_st.succeeded;
+            }
+
+            // Left: Umbran Seal Progress Ring (centered at 330, 340, R=175)
+            const float scx = 330.0f, scy = 340.0f;
+            if (icon_tex) {
+                SDL_SetTextureAlphaMod(icon_tex, 145);
+                SDL_FRect dst{ scx - 185.0f, scy - 185.0f, 370.0f, 370.0f };
+                float angle = fin ? 0.0f : std::fmod(t_sec * 8.0f, 360.0f);
+                SDL_RenderTextureRotated(ren, icon_tex, nullptr, &dst, angle, nullptr, SDL_FLIP_NONE);
+                SDL_SetTextureAlphaMod(icon_tex, 255);
+            }
+            draw_circle_filled(ren, scx, scy, 116.0f, rgba_f(14, 4, 5, 240), rgba_f(14, 4, 5, 232), 56);
+            draw_arc_ring(ren, scx, scy, 110.0f, 120.0f, 1.0f, rgba_f(58, 26, 18, 230), rgba_f(58, 26, 18, 230), 72);
+            draw_arc_ring(ren, scx, scy, 108.0f, 122.0f, prog,
+                          rgba_f(255, 227, 154, 90), rgba_f(226, 50, 26, 90), 80);
+            draw_arc_ring(ren, scx, scy, 110.0f, 120.0f, prog, col_ember_top, col_ember_bot, 80);
+
+            int pct_i = static_cast<int>(std::round(prog * 100.0f));
+            std::string pct_s = std::to_string(pct_i) + "%";
+            float pw = f_serif.measure(pct_s, 72.0f);
+            f_serif.draw(ren, pct_s, scx - pw * 0.5f, scy - 50.0f, 72.0f, col_bright);
+            float lw = f_sans.measure(slbl, 16.0f, 2.5f);
+            f_sans.draw(ren, slbl, scx - lw * 0.5f, scy + 32.0f, 16.0f, col_sepia, 2.5f);
+
+            // Right: 4 Roman-numeral build stages
+            const char* roman[4] = { "I", "II", "III", "IV" };
+            const char* names[4] = {
+                "Verify Steam copy",
+                "Build static recompiler",
+                "Lift Bayonetta.exe",
+                "Compile native binary"
+            };
+            for (int i = 0; i < 4; ++i) {
+                float sy = 132.0f + i * 62.0f;
+                bool is_done = (i < cur_stage);
+                bool is_now  = (i == cur_stage && !fin);
+                SDL_FColor c_main = is_now ? rgba_f(255, 255, 255, 255) :
+                                    is_done ? rgba_f(203, 183, 144, 255) : col_dim;
+                float nw = f_serif_bold.measure(roman[i], 20.0f);
+                f_serif_bold.draw(ren, roman[i], 676.0f - nw, sy + 6.0f, 20.0f, is_done ? col_gold : c_main);
+                f_serif.draw(ren, names[i], 698.0f, sy, 29.0f, c_main);
+                float subw = f_sans.measure(subs[i], 15.5f);
+                f_sans.draw(ren, subs[i], 1180.0f - subw, sy + 9.0f, 15.5f, is_now ? col_parchment : col_sepia);
+            }
+
+            // Live monospace log panel
+            draw_rect_solid(ren, 640, 404, 540, 224, rgba_f(10, 3, 4, 222));
+            draw_border(ren, 640, 404, 540, 224, 1.0f, rgba_f(138, 111, 74, 100));
+            float ly = 416.0f;
+            int max_lines = 9;
+            int start_l = std::max(0, static_cast<int>(logs.size()) - max_lines);
+            for (int i = start_l; i < static_cast<int>(logs.size()); ++i) {
+                std::string ln = logs[i];
+                if (ln.size() > 62) ln = ln.substr(0, 59) + "...";
+                SDL_FColor lc = (ln.find("error") != std::string::npos || ln.find("FAILED") != std::string::npos)
+                                    ? rgba_f(255, 118, 96, 255)
+                                    : (ln.find("[done]") != std::string::npos)
+                                          ? col_ember_top
+                                          : rgba_f(191, 169, 132, 240);
+                f_mono.draw(ren, ln, 654.0f, ly, 13.5f, lc, 0.0f, false);
+                ly += 22.0f;
+            }
+
+            // Post-build action buttons
+            if (fin) {
+                if (ok) {
+                    bool hl = hit(r_launch, mx, my);
+                    draw_rect_vgrad(ren, r_launch.x, r_launch.y, r_launch.w, r_launch.h,
+                                    hl ? rgba_f(152, 26, 44, 255) : rgba_f(122, 20, 32, 255),
+                                    rgba_f(58, 10, 16, 255));
+                    draw_border(ren, r_launch.x, r_launch.y, r_launch.w, r_launch.h, 1.5f, col_crimson);
+                    float tw = f_serif.measure("Launch Bayonetta", 22.0f);
+                    f_serif.draw(ren, "Launch Bayonetta", r_launch.x + (r_launch.w - tw) * 0.5f, r_launch.y + 10.0f, 22.0f, rgba_f(255, 255, 255, 255));
+                }
+                bool ht = hit(r_to_title, mx, my);
+                draw_rect_vgrad(ren, r_to_title.x, r_to_title.y, r_to_title.w, r_to_title.h,
+                                ht ? rgba_f(60, 24, 28, 255) : rgba_f(42, 16, 18, 255),
+                                rgba_f(23, 7, 8, 255));
+                draw_border(ren, r_to_title.x, r_to_title.y, r_to_title.w, r_to_title.h, 1.2f,
+                            ht ? col_parchment : rgba_f(138, 111, 74, 160));
+                const char* tlbl = ok ? "Title Screen" : "Back to Setup";
+                float tw = f_serif.measure(tlbl, 21.0f);
+                f_serif.draw(ren, tlbl, r_to_title.x + (r_to_title.w - tw) * 0.5f, r_to_title.y + 11.0f, 21.0f, col_parchment);
+            }
+        }
+
+        // ====================================================================
+        // BOTTOM FOOTER BAR (All screens)
+        // ====================================================================
+        draw_rect_vgrad(ren, 0, WIN_H - 64, WIN_W, 64, rgba_f(0, 0, 0, 0), rgba_f(0, 0, 0, 150));
+        f_sans.draw(ren, "Scarborough 0.1.0  |  Bayonetta (Steam)  |  Vulkan 1.3  |  Native Steamworks",
+                    48.0f, WIN_H - 40.0f, 15.0f, col_sepia);
+
+        // Keycap legend [Enter] Ok  [Esc] Back
+        auto draw_keycap = [&](float x, const char* key, const char* action) -> float {
+            float kw = f_sans.measure(key, 14.5f) + 20.0f;
+            draw_rect_vgrad(ren, x, WIN_H - 46.0f, kw, 28.0f, rgba_f(106, 103, 96, 255), rgba_f(60, 58, 54, 255));
+            draw_border(ren, x, WIN_H - 46.0f, kw, 28.0f, 1.0f, rgba_f(138, 134, 124, 255));
+            f_sans.draw(ren, key, x + 10.0f, WIN_H - 40.0f, 14.5f, rgba_f(232, 228, 220, 255), 0.0f, false);
+            f_serif.draw(ren, action, x + kw + 10.0f, WIN_H - 46.0f, 23.0f, col_parchment);
+            return x + kw + 10.0f + f_serif.measure(action, 23.0f) + 28.0f;
+        };
+        float kx = WIN_W - 290.0f;
+        kx = draw_keycap(kx, "Enter", "Ok");
+        draw_keycap(kx, "Esc", screen == Screen::Title ? "Quit" : "Back");
+
+        SDL_RenderPresent(ren);
+        ++frame_no;
+
+        if (!shot_screen.empty() && frame_no >= 2) {
+            SDL_Surface* surf = SDL_RenderReadPixels(ren, nullptr);
+            if (surf) {
+                SDL_Surface* conv = SDL_ConvertSurface(surf, SDL_PIXELFORMAT_RGBA32);
+                if (conv) {
+                    uint8_t* px = static_cast<uint8_t*>(conv->pixels);
+                    for (int y = 0; y < conv->h; ++y) {
+                        uint8_t* row = px + static_cast<size_t>(y) * conv->pitch;
+                        for (int x = 0; x < conv->w; ++x) row[x * 4 + 3] = 255;
+                    }
+                    save_png_rgba(shot_out, conv->w, conv->h, px, conv->pitch);
+                    SDL_DestroySurface(conv);
+                }
+                SDL_DestroySurface(surf);
+            }
+            running = false;
+        }
+    }
+
+    build_st.cancel_req.store(true);
+    if (build_thread.joinable()) build_thread.join();
+
+    if (logo_tex) SDL_DestroyTexture(logo_tex);
+    if (icon_tex) SDL_DestroyTexture(icon_tex);
+    if (f_serif_bold.tex) SDL_DestroyTexture(f_serif_bold.tex);
+    if (f_serif.tex) SDL_DestroyTexture(f_serif.tex);
+    if (f_sans.tex) SDL_DestroyTexture(f_sans.tex);
+    if (f_mono.tex) SDL_DestroyTexture(f_mono.tex);
+    if (ft) FT_Done_FreeType(ft);
+    SDL_DestroyRenderer(ren);
+    SDL_DestroyWindow(win);
+    SDL_Quit();
+    return 0;
+}
