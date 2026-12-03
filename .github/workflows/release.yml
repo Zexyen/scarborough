@@ -89,3 +89,55 @@ jobs:
         run: |
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --verify-tag --generate-notes
           gh release upload "$TAG" "/tmp/$NAME.tar.gz" "/tmp/$NAME.AppImage" --clobber
+
+  launcher-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Install LunarG Vulkan SDK
+        shell: pwsh
+        run: |
+          curl.exe -fsSL -o C:\vulkan-sdk.exe https://sdk.lunarg.com/sdk/download/latest/windows/vulkan-sdk.exe
+          Start-Process -FilePath C:\vulkan-sdk.exe -ArgumentList "--root", "C:\VulkanSDK", "--accept-licenses", "--default-answer", "--confirm-command", "install" -Wait -NoNewWindow
+          "VULKAN_SDK=C:\VulkanSDK" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Build launcher & static recompiler
+        shell: pwsh
+        run: |
+          cmake -B build -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
+          cmake --build build --config Release --target scarborough-launcher --parallel
+          Push-Location tools/recomp
+          cargo build --release
+          Pop-Location
+
+      - name: Stage & zip Windows release
+        shell: pwsh
+        run: |
+          $name = "scarborough-$env:TAG-windows-x86_64"
+          $stage = Join-Path $env:TEMP $name
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          robocopy . $stage /E /XD build .git .github tools\recomp\target | Out-Null
+          if ($LASTEXITCODE -ge 8) { exit $LASTEXITCODE }
+          Copy-Item build\Release\scarborough-launcher.exe $stage\
+          Copy-Item build\Release\*.dll $stage\
+          $recompDest = Join-Path $stage "tools\recomp\target\release"
+          New-Item -ItemType Directory -Force -Path $recompDest | Out-Null
+          Copy-Item tools\recomp\target\release\scarborough-recomp.exe $recompDest\
+          $zip = Join-Path $env:TEMP "$name.zip"
+          Compress-Archive -Path $stage -DestinationPath $zip -Force
+          "WIN_ZIP=$zip" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Publish Windows release asset
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release view "$env:TAG" 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create "$env:TAG" --verify-tag --generate-notes
+          }
+          gh release upload "$env:TAG" "$env:WIN_ZIP" --clobber
