@@ -33,6 +33,7 @@ env:
     launcher/src launcher/win32 launcher/linux runtime/src runtime/freestanding/README.md
   SDL_TAG: release-3.4.18
   LLVM_VERSION: 23.1.4
+  SHADERC_TAG: v2026.5
   VULKAN_HEADERS_TAG: vulkan-sdk-1.4.341.0
   APPIMAGETOOL_TAG: '1.9.1'
   APPIMAGE_RUNTIME_TAG: '20251108'
@@ -55,7 +56,6 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ninja-build patchelf pkg-config libfreetype-dev libpng-dev \
-            libshaderc-dev \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev \
             libxkbcommon-dev libwayland-dev wayland-protocols libdecor-0-dev libegl1-mesa-dev libdrm-dev libgbm-dev \
             libasound2-dev libpulse-dev libpipewire-0.3-dev libudev-dev libdbus-1-dev libibus-1.0-dev \
@@ -93,6 +93,26 @@ jobs:
           cmake --build "$RUNNER_TEMP/sdl-build"
           cmake --install "$RUNNER_TEMP/sdl-build"
 
+      # shaderc, static with glslang and SPIRV-Tools inside (libshaderc_combined.a): Ubuntu 22.04 has no package of it, and
+      # linked into the runtime players need not have it either
+      - name: shaderc cache
+        id: shaderc
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/shaderc
+          key: shaderc-${{ env.SHADERC_TAG }}-ubuntu-22.04-1
+      - name: shaderc
+        if: steps.shaderc.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch "$SHADERC_TAG" https://github.com/google/shaderc.git "$RUNNER_TEMP/shaderc-src"
+          (cd "$RUNNER_TEMP/shaderc-src" && ./utils/git-sync-deps)
+          cmake -S "$RUNNER_TEMP/shaderc-src" -B "$RUNNER_TEMP/shaderc-build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/shaderc" -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DSHADERC_SKIP_TESTS=ON -DSHADERC_SKIP_EXAMPLES=ON -DSHADERC_SKIP_COPYRIGHT_CHECK=ON
+          cmake --build "$RUNNER_TEMP/shaderc-build"
+          cmake --install "$RUNNER_TEMP/shaderc-build"
+          cp "$RUNNER_TEMP/shaderc-src/LICENSE" "$RUNNER_TEMP/shaderc/LICENSE"
+
       # the Vulkan headers the runtime is written against (Ubuntu 22.04's libvulkan-dev is 1.3.204)
       - name: Vulkan-Headers
         run: git clone --depth 1 --branch "$VULKAN_HEADERS_TAG" https://github.com/KhronosGroup/Vulkan-Headers.git "$RUNNER_TEMP/vulkan-headers"
@@ -112,7 +132,7 @@ jobs:
       # in (shaderc_combined) so players need not have it
       - name: Launcher and runtime
         run: |
-          export PKG_CONFIG_PATH="$RUNNER_TEMP/sdl3/lib/pkgconfig"
+          export PKG_CONFIG_PATH="$RUNNER_TEMP/sdl3/lib/pkgconfig:$RUNNER_TEMP/shaderc/lib/pkgconfig"
           export CPATH="$RUNNER_TEMP/vulkan-headers/include"
           cmake -B build -G Ninja -DCMAKE_CXX_COMPILER="$PWD/deps/llvm/bin/clang++" \
             -DSCARBOROUGH_GAME_SO="$PWD/build/game.so" -DSCARBOROUGH_SHADERC_PKG=shaderc_combined
@@ -134,7 +154,7 @@ jobs:
           cp -a deps/llvm "$p/deps/llvm"
           cp "$RUNNER_TEMP/sdl/LICENSE.txt" "$p/licenses/SDL3.txt"
           cp deps/llvm/LICENSE.TXT "$p/licenses/LLVM.txt"
-          cp /usr/share/doc/libshaderc-dev/copyright "$p/licenses/shaderc.txt"
+          cp "$RUNNER_TEMP/shaderc/LICENSE" "$p/licenses/shaderc.txt"
           ln -s build/scarborough-launcher "$p/scarborough-launcher"
           # what makes the folder an AppDir too (the AppImage step), in the tarball as well, so both are the same folder
           cp launcher/linux/AppRun launcher/linux/scarborough.desktop "$p/"
