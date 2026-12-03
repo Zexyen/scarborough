@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Scarborough
+Comment=Native recompilation of Bayonetta (PC), built from your own copy
+Exec=scarborough-launcher
+Icon=scarborough
+Categories=Game;
+Terminal=false

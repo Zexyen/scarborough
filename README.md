@@ -56,6 +56,11 @@ cmake --build build --config Release --parallel
 
 ## Quick Start (Linux x64)
 
+### From a release (no build tools needed)
+Download the `.AppImage` or the `.tar.gz` from [Releases](https://github.com/Zexyen/scarborough/releases) and start it (`./scarborough-launcher` in the unpacked folder). The release ships the lifter, the prebuilt runtime and its own clang, so the launcher lifts your `Bayonetta.exe` and compiles it into `build/game.so` without Rust, CMake or a compiler installed. You still need a Vulkan 1.3 driver, FreeType and libpng, which desktop distributions already have.
+
+The steps below build from a source checkout instead.
+
 ### Dependencies (Arch / CachyOS)
 ```bash
 sudo pacman -S rust clang cmake ninja sdl3 vulkan-icd-loader shaderc freetype2 libpng

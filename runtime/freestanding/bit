@@ -1,0 +1,4 @@
+#pragma once
+namespace std {
+template <class T> constexpr int popcount(T v) { return __builtin_popcountll(static_cast<unsigned long long>(v)); }
+}
