@@ -1,0 +1,355 @@
+<!doctype html>
+<html lang="en">
+<title>Scarborough Launcher Mockups</title>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Cinzel+Decorative:wght@700;900&family=Cinzel:wght@500;600;700&family=Cormorant+Garamond:ital,wght@1,600;1,700&family=Marcellus&family=Source+Sans+3:wght@400;600&display=swap" rel="stylesheet">
+<style>
+/* VOICE occasion, hushed and theatrical: a game launcher pitch
+   IDEA the launcher is a page torn from the game's own pause menus: smoke, embers, parchment type, a red pennant cursor
+   PICTURE the 1280x800 launcher window itself, live, with its four screens
+   COLOUR ground #120607 smoke-crimson, parchment #e8d6ae, ember #f0632a to #ffd27a, cursor crimson #c41d3a
+   TYPE Cinzel (fiery menu caps) + Marcellus (parchment headings) + Source Sans 3 (small UI text, kept from the sister launchers)
+   LAYOUT laptop: title row, then the window full width, then tokens, then four logo cards in two columns; phone: same order, one column */
+:root{color-scheme:dark;--bg:#120607;--bg2:#1c0a0c;--wine:#3a0f16;--ink:#ecdcb8;--mute:#b39d78;--line:#e8d6ae26;--ember:#f0632a;--gold:#ffd27a;--blood:#c41d3a}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "Source Sans 3",system-ui,sans-serif;overflow-x:clip}
+.band{padding-block:clamp(28px,4vw,56px);padding-left:max(5vw,16px,env(safe-area-inset-left,0px));padding-right:max(5vw,16px,env(safe-area-inset-right,0px))}
+.wrap{max-width:1280px;margin:0 auto}
+h1,h2,h3{font-family:"Marcellus",serif;font-weight:400;line-height:1.08;letter-spacing:-.01em;margin:0}
+h1{font-size:clamp(32px,4.4vw,50px)}
+h2{font-size:clamp(26px,3vw,36px);margin-bottom:10px}
+h3{font-size:22px}
+p{margin:0}
+.lede{color:var(--mute);max-width:68ch;margin-top:10px;font-size:17px}
+.top{display:flex;flex-wrap:wrap;align-items:end;justify-content:space-between;gap:16px 32px;margin-bottom:22px}
+.tabs{display:flex;flex-wrap:wrap;gap:6px}
+.tabs button{font:600 15px "Source Sans 3",sans-serif;color:var(--mute);background:transparent;border:1px solid var(--line);padding:10px 16px;min-height:44px;cursor:pointer;border-radius:2px}
+.tabs button:hover{color:var(--ink);border-color:#e8d6ae55}
+.tabs button[aria-pressed=true]{color:#fff;background:var(--wine);border-color:#c41d3a88}
+.stage{position:relative;width:100%;aspect-ratio:1280/800;overflow:hidden;border:1px solid #e8d6ae22;box-shadow:0 0 0 6px #0a0304,0 0 0 7px #e8d6ae14}
+.win{position:absolute;left:0;top:0;width:1280px;height:800px;transform-origin:0 0;overflow:hidden;background:#0e0405;font-family:"Source Sans 3",sans-serif;color:var(--ink)}
+.cap{color:var(--mute);font-size:14px;margin-top:12px}
+/* launcher world */
+.fog{position:absolute;inset:0;background:radial-gradient(60% 50% at 30% 18%,#5b1a2a 0%,#5b1a2a00 70%),radial-gradient(50% 45% at 78% 30%,#4a1220 0%,#4a121200 70%),radial-gradient(80% 60% at 50% 110%,#000 0%,#0000 70%),linear-gradient(#3b1119,#1a0709 55%,#0b0304)}
+.grain{position:absolute;inset:0;opacity:.35;mix-blend-mode:overlay;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='240'%3E%3Cfilter id='n'%3E%3CfeTurbulence baseFrequency='.8' numOctaves='2'/%3E%3C/filter%3E%3Crect width='240' height='240' filter='url(%23n)' opacity='.6'/%3E%3C/svg%3E")}
+.ember{position:absolute;width:3px;height:3px;border-radius:50%;background:#ff8a3a;box-shadow:0 0 6px #ff6a2a;animation:rise linear infinite}
+@keyframes rise{from{transform:translate(0,0);opacity:0}15%{opacity:.9}to{transform:translate(40px,-420px);opacity:0}}
+@media (prefers-reduced-motion:reduce){.ember{animation:none;opacity:.5}}
+.scr{position:absolute;inset:0}
+.scr[hidden]{display:none}
+.foot{position:absolute;left:0;right:0;bottom:0;height:64px;display:flex;align-items:center;gap:26px;padding:0 48px;background:linear-gradient(#0000,#0008 40%);font-family:"Marcellus",serif;font-size:26px;color:var(--ink)}
+.foot .fl{font-family:"Source Sans 3";font-size:15px;color:#a8916a;letter-spacing:.5px}
+.foot .grow{flex:1}
+.kc{display:inline-block;font:600 15px "Source Sans 3";color:#d8d4cc;background:linear-gradient(#6a6760,#3c3a36);border:1px solid #8a867c;border-radius:4px;padding:3px 10px;margin-right:10px;vertical-align:4px}
+.cursor{width:46px;height:46px;display:inline-block;filter:drop-shadow(0 2px 3px #000a)}
+/* title screen */
+.logoT{position:absolute;left:50%;top:34px;width:620px;transform:translateX(-50%)}
+.menu{position:absolute;left:0;right:0;top:330px;display:flex;flex-direction:column;align-items:center;gap:14px}
+.mi{position:relative;font:700 50px/1.05 "Cinzel",serif;letter-spacing:3px;color:#8c2a17;filter:blur(1.4px);opacity:.75;cursor:pointer;transition:filter .15s,opacity .15s}
+.mi.on{filter:drop-shadow(0 0 10px #ff4a1a66);opacity:1;background:linear-gradient(#ffe39a 8%,#ff9a3a 38%,#e2321a 70%,#7a0d0d);-webkit-background-clip:text;background-clip:text;color:transparent}
+.mi.on .cursor{position:absolute;right:-50px;top:26px}
+.mi .cursor{display:none}.mi.on .cursor{display:block}
+.desc{position:absolute;left:0;right:0;top:640px;text-align:center;font:30px "Marcellus",serif;color:#f1e4c4;letter-spacing:1px}
+.ver{position:absolute;right:48px;top:30px;font-size:14px;color:#a8916a;text-align:right;line-height:1.5}
+/* setup */
+.frame{position:absolute;left:56px;top:48px;width:1168px;height:660px}
+.lead{position:absolute;left:120px;top:130px;width:430px}
+.lead h2{font-size:40px;color:#f3e6c6;margin-bottom:14px}
+.lead p{font-size:18px;line-height:1.5;color:#cbb790;margin-bottom:14px}
+.lead em{font-style:normal;color:#fff}
+.col{position:absolute;left:640px;top:140px;width:520px}
+.lab{font:600 13px "Source Sans 3";letter-spacing:2px;color:#a8916a;margin-bottom:8px}
+.field{display:flex;gap:10px;margin-bottom:26px}
+.inp{flex:1;height:46px;line-height:46px;padding:0 14px;background:#0a0304cc;border:1px solid #8a6f4a66;font-size:16px;color:#f1e4c4;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.btn{position:relative;height:46px;line-height:46px;padding:0 24px;font:22px "Marcellus",serif;color:#f1e4c4;border:1px solid #8a6f4a88;background:linear-gradient(#2a1012,#170708)}
+.btn.prim{color:#fff;border-color:#c41d3a;background:linear-gradient(#7a1420,#3a0a10);box-shadow:0 0 18px #c41d3a55}
+.checks{list-style:none;padding:0;margin:0 0 30px;display:grid;gap:10px;font-size:17px;color:#e0cfa8}
+.checks li{display:flex;gap:12px;align-items:center}
+.dia{width:10px;height:10px;transform:rotate(45deg);background:#c9a45a;flex:none}
+.dia.warn{background:#c41d3a}
+.row{display:flex;gap:14px;align-items:center}
+/* build */
+.seal{position:absolute;left:110px;top:120px;width:440px;height:440px}
+.pct{position:absolute;left:110px;top:282px;width:440px;text-align:center;font:84px/1 "Marcellus";color:#f3e6c6}
+.pct small{display:block;font-size:20px;color:#a8916a;letter-spacing:3px;margin-top:8px}
+.stages{position:absolute;left:640px;top:120px;width:540px;display:grid;gap:16px}
+.st{display:flex;align-items:center;gap:16px;font:30px "Marcellus";color:#7d6a4c}
+.st.done{color:#cbb790}.st.now{color:#fff}
+.st .n{font-family:"Cinzel";font-weight:600;font-size:20px;width:36px;text-align:right;color:inherit;opacity:.8}
+.st .sub{font:16px "Source Sans 3";color:#a8916a;margin-left:auto}
+.log{position:absolute;left:640px;top:430px;width:540px;height:200px;padding:12px 16px;background:#0a0304d9;border:1px solid #8a6f4a44;font:14px/21px ui-monospace,Consolas,monospace;color:#bfa984;overflow:hidden}
+/* settings */
+.cats{position:absolute;left:70px;top:90px;width:410px;height:560px;padding:34px 30px;border-radius:26px;background:#0b0304a8;box-shadow:inset 0 0 40px #000}
+.cat{display:flex;align-items:center;gap:20px;font:38px "Marcellus";color:#bba57c;margin-bottom:18px;cursor:pointer}
+.cat svg{width:52px;height:44px;flex:none}
+.cat.on{color:#fff5dc}
+.opts{position:absolute;left:530px;top:96px;width:690px}
+.opt{position:relative;display:flex;align-items:center;height:68px;padding:0 18px;font:31px "Marcellus";color:#d8c59e;cursor:pointer}
+.opt.on{color:#fff8e4;background:linear-gradient(90deg,#00000000,#000a 8%,#000a 70%,#0000)}
+.opt .v{margin-left:auto;display:flex;gap:16px;font-size:28px}
+.opt .v span{padding:0 10px;color:#8f7b58}
+.opt .v span.sel{color:#fff;background:linear-gradient(#8a7450,#4e3f26);box-shadow:inset 0 0 0 1px #d8c08a88}
+.opt .cursor{position:absolute;right:-56px;top:16px;display:none}
+.opt.on .cursor{display:block}
+.help{position:absolute;left:530px;top:640px;width:690px;font:28px/1.35 "Marcellus";color:#f1e4c4;letter-spacing:.5px}
+/* tokens */
+.tok{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-top:20px}
+.sw{border:1px solid var(--line);background:var(--bg2)}
+.sw i{display:block;height:64px}
+.sw div{padding:10px 12px;font-size:14px;color:var(--mute)}
+.sw b{display:block;color:var(--ink);font-weight:600;font-size:15px}
+.notes{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:24px;margin-top:28px}
+.notes p{color:var(--mute);font-size:16px}
+.notes h3{margin-bottom:6px}
+/* logos */
+.logos{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,520px),1fr));gap:18px;margin-top:22px}
+.card{border:1px solid var(--line);background:var(--bg2)}
+.card .art{background:radial-gradient(80% 90% at 50% 40%,#3a0f16,#0e0405 75%);aspect-ratio:16/9;display:grid;place-items:center;padding:18px}
+.card .art svg{width:100%;height:100%;overflow:visible}
+.card.wide{grid-column:1/-1}
+.card.wide .art{aspect-ratio:auto;height:clamp(280px,42vw,460px);display:flex;justify-content:center}
+.card.wide .art svg{width:auto;height:100%;aspect-ratio:1}
+.card .txt{padding:16px 20px 20px}
+.card .txt p{color:var(--mute);font-size:16px;margin-top:6px}
+.pick{display:inline-block;font:600 13px "Source Sans 3";color:#fff;background:var(--blood);padding:2px 10px;margin-left:10px;vertical-align:4px;border-radius:2px}
+.icons{display:flex;align-items:end;justify-content:center;gap:clamp(14px,3vw,36px);flex-wrap:wrap}
+.icons figure{margin:0;text-align:center;font-size:13px;color:var(--mute)}
+.icons svg{display:block;margin:0 auto 6px}
+footer{color:var(--mute);font-size:14px;border-top:1px solid var(--line)}
+@media(max-width:600px){.tabs button{padding:8px 12px;font-size:14px}}
+</style>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+ <defs>
+  <linearGradient id="emberG" x1="0" y1="0" x2="0" y2="1"><stop offset=".08" stop-color="#ffe39a"/><stop offset=".4" stop-color="#ff9a3a"/><stop offset=".72" stop-color="#e2321a"/><stop offset="1" stop-color="#6e0b0b"/></linearGradient>
+  <linearGradient id="goldG" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff1c8"/><stop offset=".5" stop-color="#d9b56a"/><stop offset=".52" stop-color="#a77c36"/><stop offset="1" stop-color="#e8c98a"/></linearGradient>
+  <linearGradient id="bloodG" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#e2304c"/><stop offset="1" stop-color="#6a0a18"/></linearGradient>
+  <filter id="scorch" x="-5%" y="-20%" width="110%" height="140%"><feTurbulence type="fractalNoise" baseFrequency=".055" numOctaves="3" seed="7"/><feDisplacementMap in="SourceGraphic" scale="5"/><feGaussianBlur stdDeviation=".3" result="t"/><feGaussianBlur in="t" stdDeviation="7" result="g"/><feColorMatrix in="g" values="1 0 0 0 .2  0 .3 0 0 0  0 0 0 0 0  0 0 0 .8 0" result="glow"/><feMerge><feMergeNode in="glow"/><feMergeNode in="t"/></feMerge></filter>
+  <filter id="glowS"><feGaussianBlur stdDeviation="4" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+  <symbol id="cur" viewBox="0 0 46 46"><path d="M3 4 L43 22 L26 26 L20 43 Z" fill="#f3e3c0"/><path d="M8 9 L36 22 L23 24.5 L19 37 Z" fill="url(#bloodG)"/><path d="M8 9 L36 22 L22 17 Z" fill="#ff6b80" opacity=".55"/></symbol>
+ </defs>
+</svg>
+
+<section class="band"><div class="wrap">
+ <div class="top">
+  <div>
+   <h1>Scarborough launcher and logo</h1>
+   <p class="lede">The launcher keeps the Witch Time and Moon River shell: one 1280×800 window with the same title, first run, build and settings screens. Only the look changes, toward the PC port's own menus: smoke, embers, parchment serifs and a red pennant cursor. Every mark here is drawn new.</p>
+  </div>
+  <div class="tabs" role="group" aria-label="Launcher screen">
+   <button data-s="title" aria-pressed="true">Title</button>
+   <button data-s="setup" aria-pressed="false">First run</button>
+   <button data-s="build" aria-pressed="false">Build</button>
+   <button data-s="settings" aria-pressed="false">Settings</button>
+  </div>
+ </div>
+ <div class="stage" id="stage"><div class="win" id="win">
+  <div class="fog"></div><div class="grain"></div><div id="embers"></div>
+
+  <div class="scr" id="s-title">
+   <div class="ver">Scarborough 0.1.0<br>Built from your Steam copy</div>
+   <svg class="logoT" viewBox="0 0 760 300" data-logo="seal"></svg>
+   <div class="menu" id="menu"></div>
+   <div class="desc" id="desc"></div>
+  </div>
+
+  <div class="scr" id="s-setup" hidden>
+   <svg class="frame" viewBox="0 0 1168 660" data-logo="frame"></svg>
+   <div class="lead">
+    <h2>Point the launcher at your game</h2>
+    <p>Choose the folder where Steam installed <em>Bayonetta</em>. The launcher reads <em>Bayonetta.exe</em> and the <em>data</em> archives from it and changes nothing there.</p>
+    <p>It turns your copy into a native program on this PC, once. Updates rebuild only what changed.</p>
+   </div>
+   <div class="col">
+    <div class="lab">GAME FOLDER</div>
+    <div class="field"><div class="inp">C:\Program Files (x86)\Steam\steamapps\common\Bayonetta</div><div class="btn">Browse</div></div>
+    <ul class="checks">
+     <li><span class="dia"></span>Bayonetta.exe found, the 1.01 Steam release</li>
+     <li><span class="dia"></span>All 4 data archives match</li>
+     <li><span class="dia"></span>14.8 GB free on C: (the build needs about 6)</li>
+     <li><span class="dia warn"></span>Optional: NVIDIA DLSS not found, FSR 3 will be offered</li>
+    </ul>
+    <div class="row"><div class="btn prim">Build the game</div><div class="btn">Back</div></div>
+   </div>
+  </div>
+
+  <div class="scr" id="s-build" hidden>
+   <svg class="seal" viewBox="0 0 440 440" data-logo="ring"></svg>
+   <div class="pct">62<span style="font-size:40px">%</span><small>COMPILING</small></div>
+   <div class="stages" id="stages"></div>
+   <div class="log">[lift] 18,442 functions, 312 jump tables resolved<br>[cc] chapter 7 modules 41 / 66<br>[cc] battle.c, render_shadow.c<br>[cc] effect_particle.c<br>[cc] ui_menu.c (pause, options, chapter select)<br>[cc] camera.c<span style="color:#ff8a5a"> 2 warnings</span><br>[cc] enemy_affinity.c ...</div>
+  </div>
+
+  <div class="scr" id="s-settings" hidden>
+   <div class="cats" id="cats"></div>
+   <div class="opts" id="opts"></div>
+   <div class="help" id="help"></div>
+  </div>
+
+  <div class="foot"><div class="fl" id="fl">Scarborough 0.1.0 · Bayonetta (Steam 1.01) · Vulkan 1.3</div><div class="grow"></div><div><span class="kc">Enter</span>Ok</div><div><span class="kc">Esc</span>Back</div></div>
+ </div></div>
+ <p class="cap">Click the menu items, setting rows and categories; arrow keys move the cursor on the title screen. Paths, versions and log lines are sample content.</p>
+</div></section>
+
+<section class="band" style="background:#0c0405"><div class="wrap">
+ <h2>What it takes from the sister launchers</h2>
+ <p class="lede">Same RML screens, data model and RCSS structure as <em style="font-style:normal;color:var(--ink)">launcher/ui</em> in Witch Time. A new <em style="font-style:normal;color:var(--ink)">scarborough.rcss</em> swaps the tokens below; Witch Time's clockwork wheel becomes the Umbran seal, its skewed stripe becomes the smoke and ember layer.</p>
+ <div class="tok" id="tok"></div>
+ <div class="notes">
+  <div><h3>Type</h3><p>Cinzel for the fiery menu captions, Marcellus for parchment text (already shipped with Witch Time), Source Sans 3 for paths and small print. All three are OFL and can be bundled as TTF.</p></div>
+  <div><h3>Input</h3><p>The first run asks for a Steam install folder instead of a console dump and keys, so the recomplauncher.json has one folder input and an optional DLSS runtime.</p></div>
+  <div><h3>Settings</h3><p>Left category panel with icons and On/Off pills, after the port's own options screen, read from the same settings list in recomplauncher.json.</p></div>
+ </div>
+</div></section>
+
+<section class="band"><div class="wrap">
+ <h2>Logo directions</h2>
+ <p class="lede">Four directions, with A chosen. Its seal sits in the same family as the Witch Time clock seal, and works alone as the app icon or the build progress ring.</p>
+ <div class="logos">
+  <div class="card wide"><div class="art"><svg viewBox="0 0 300 300" data-logo="sigil"></svg></div><div class="txt"><h3>A. The seal on its own</h3><p>The sigil without the wordmark, for the app icon, the window corner and the build progress ring. The runes are an invented alphabet, so nothing reads as official script.</p></div></div>
+  <div class="card"><div class="art"><svg viewBox="0 0 760 300" data-logo="seal"></svg></div><div class="txt"><h3>A. Umbran seal<span class="pick">Your pick</span></h3><p>A witch's sigil drawn fresh: two rings of invented runes, three moons climbing a crescent sweep, and a blood-red eye at the smallest moon, crossed by the ember wordmark.</p></div></div>
+  <div class="card"><div class="art"><svg viewBox="0 0 760 300" data-logo="ember"></svg></div><div class="txt"><h3>B. Ember wordmark</h3><p>Name only, in decorative capitals with a scorched edge and fire gradient, like the title menu captions. Best for banners and the README header.</p></div></div>
+  <div class="card"><div class="art"><svg viewBox="0 0 760 300" data-logo="cartouche"></svg></div><div class="txt"><h3>C. Gilded cartouche</h3><p>Gold italic script in a filigree plate, after the framed chapter screens. Quieter and more literary; works on parchment as well as dark.</p></div></div>
+  <div class="card"><div class="art"><div class="icons" id="icons"></div></div><div class="txt"><h3>D. Pennant monogram</h3><p>An S on a crimson lozenge with a gold rim, its lower point echoing the menu cursor. Replaces the placeholder pink S in assets/icon.svg; shown at 128, 64, 32 and 16 px.</p></div></div>
+ </div>
+</div></section>
+
+<footer class="band" style="padding-block:22px"><div class="wrap">Mockups only. No official logos, fonts, art or UI assets are used; references were the port's menus for mood. Fonts are from Google Fonts under the SIL Open Font License.</div></footer>
+
+<script>
+{
+const $=s=>document.querySelector(s);
+let seed=11;const rnd=()=>(seed=seed*16807%2147483647)/2147483647;
+
+/* ---------- logos ---------- */
+let uid=0;
+function glyph(rs){
+ // an invented rune: 2-3 strokes from a small stroke set, in a 6x10 box
+ const P=['M0 0V10','M6 0V10','M0 0L6 10','M6 0L0 10','M0 5H6','M0 0H6','M0 10H6','M0 3Q3 -1 6 3','M0 7Q3 11 6 7','M3 0V10','M0 10Q0 4 6 2','M6 8Q6 2 0 0'];
+ let d='';const n=2+(rs()>.6?1:0);for(let i=0;i<n;i++)d+=P[Math.floor(rs()*P.length)]+' ';
+ return d+(rs()>.75?'M2.6 -3h0.8':'');
+}
+function glyphBand(cx,cy,rad,size,seedv,gap=1.0){
+ let s=seedv;const rs=()=>(s=s*16807%2147483647)/2147483647;
+ const step=size*(0.6+gap*0.45),n=Math.floor(2*Math.PI*rad/step);let g='';
+ for(let i=0;i<n;i++){
+  if(i%9==8)continue; // word gaps
+  const a=i*360/n;g+=`<path transform="rotate(${a} ${cx} ${cy}) translate(${cx-size*0.3} ${cy-rad-size*0.5}) scale(${size/10})" d="${glyph(rs)}"/>`;
+ }
+ return `<g fill="none" stroke="#e8c98a" stroke-width="${Math.max(0.9,size*0.11)}" stroke-linecap="round">${g}</g>`;
+}
+function sealRing(cx,cy,r,id){
+ // an original Umbran-style sigil: rune rings, an S sweep of crescents, three moons on the rising diagonal
+ const k=r,X=x=>cx+x*k,Y=y=>cy+y*k,R=v=>v*k;
+ const m='mk'+id;
+ const moons=[[0.34,-0.36,0.25],[0.0,0.02,0.19],[-0.33,0.4,0.14]];
+ return `<defs>
+  <mask id="${m}a"><rect x="${cx-r}" y="${cy-r}" width="${2*r}" height="${2*r}" fill="#fff"/><circle cx="${X(0.27)}" cy="${Y(-0.29)}" r="${R(0.33)}" fill="#000"/></mask>
+  <mask id="${m}b"><rect x="${cx-r}" y="${cy-r}" width="${2*r}" height="${2*r}" fill="#fff"/><circle cx="${X(-0.27)}" cy="${Y(0.34)}" r="${R(0.24)}" fill="#000"/></mask>
+  <mask id="${m}c"><rect x="${cx-r}" y="${cy-r}" width="${2*r}" height="${2*r}" fill="#fff"/><circle cx="${X(0.07)}" cy="${Y(-0.04)}" r="${R(0.13)}" fill="#000"/></mask>
+ </defs>
+ <circle cx="${cx}" cy="${cy}" r="${r}" fill="#160607" stroke="#d9b56a" stroke-width="${R(0.025)}"/>
+ <circle cx="${cx}" cy="${cy}" r="${R(0.955)}" fill="none" stroke="#d9b56a" stroke-width="${R(0.008)}"/>
+ ${glyphBand(cx,cy,R(0.875),R(0.085),31)}
+ <circle cx="${cx}" cy="${cy}" r="${R(0.79)}" fill="none" stroke="#d9b56a" stroke-width="${R(0.014)}"/>
+ ${glyphBand(cx,cy,R(0.745),R(0.045),97,0.6)}
+ <circle cx="${cx}" cy="${cy}" r="${R(0.71)}" fill="none" stroke="#d9b56a" stroke-width="${R(0.006)}" opacity=".7"/>
+ <g fill="#c9a45a" opacity=".85">
+  <circle cx="${X(0.34)}" cy="${Y(-0.36)}" r="${R(0.4)}" mask="url(#${m}a)" clip-path="none" opacity=".55"/>
+  <circle cx="${X(-0.33)}" cy="${Y(0.4)}" r="${R(0.29)}" mask="url(#${m}b)" opacity=".55"/>
+ </g>
+ <path d="M${X(0.62)} ${Y(-0.62)} C${X(0.05)} ${Y(-0.62)} ${X(0.32)} ${Y(0.02)} ${X(0)} ${Y(0.02)} S${X(-0.05)} ${Y(0.66)} ${X(-0.62)} ${Y(0.62)}" fill="none" stroke="#e8c98a" stroke-width="${R(0.018)}"/>
+ <path d="M${X(0.5)} ${Y(-0.72)} C${X(-0.12)} ${Y(-0.6)} ${X(0.2)} ${Y(0.1)} ${X(-0.08)} ${Y(0.1)} S${X(-0.2)} ${Y(0.7)} ${X(-0.7)} ${Y(0.5)}" fill="none" stroke="#e8c98a" stroke-width="${R(0.008)}" opacity=".7"/>
+ ${moons.map(([x,y,rr],i)=>`<circle cx="${X(x)}" cy="${Y(y)}" r="${R(rr)}" fill="#160607" stroke="#e8c98a" stroke-width="${R(0.02)}"/><circle cx="${X(x)}" cy="${Y(y)}" r="${R(rr*0.78)}" fill="none" stroke="#e8c98a" stroke-width="${R(0.007)}"/>`).join('')}
+ <circle cx="${X(0.34)}" cy="${Y(-0.36)}" r="${R(0.15)}" fill="#e8c98a" opacity=".9"/>
+ <circle cx="${X(0)}" cy="${Y(0.02)}" r="${R(0.13)}" fill="#e8c98a" opacity=".9" mask="url(#${m}c)"/>
+ <circle cx="${X(-0.33)}" cy="${Y(0.4)}" r="${R(0.06)}" fill="url(#bloodG)" stroke="#f3e3c0" stroke-width="${R(0.01)}"/>`;
+}
+const L={
+ sigil(){return sealRing(150,150,140,'sg'+uid++)},
+ seal(){const id='rp'+uid++;return `${sealRing(380,138,116,id)}
+  <g filter="url(#scorch)"><text x="380" y="172" text-anchor="middle" font-family="Cinzel Decorative" font-weight="900" font-size="88" textLength="730" lengthAdjust="spacingAndGlyphs" fill="url(#emberG)" stroke="#2a0606" stroke-width="2.5" paint-order="stroke">SCARBOROUGH</text></g>
+  <text x="380" y="296" text-anchor="middle" font-family="Cinzel" font-weight="600" font-size="17" letter-spacing="8" fill="#d9b56a">RECOMPILED FOR PC</text>`},
+ ember(){return `<g filter="url(#scorch)"><text x="380" y="168" text-anchor="middle" font-family="Cinzel Decorative" font-weight="700" font-size="104" textLength="720" lengthAdjust="spacingAndGlyphs" fill="url(#emberG)">SCARBOROUGH</text></g>
+  <g stroke="#d9b56a" stroke-width="1.5"><path d="M120 214 H340 M420 214 H640"/></g><path d="M380 204 l10 10 -10 10 -10 -10z" fill="#c41d3a" stroke="#f3e3c0" stroke-width="1.5"/>
+  <text x="380" y="254" text-anchor="middle" font-family="Cinzel" font-weight="600" font-size="18" letter-spacing="10" fill="#d9b56a">A BAYONETTA RECOMPILATION</text>`},
+ cartouche(){return `<path d="M120 70 Q120 40 150 40 H610 Q640 40 640 70 Q670 70 670 100 V200 Q670 230 640 230 Q640 260 610 260 H150 Q120 260 120 230 Q90 230 90 200 V100 Q90 70 120 70Z" fill="#1a0809" stroke="url(#goldG)" stroke-width="3"/>
+  <path d="M136 82 Q136 56 162 56 H598 Q624 56 624 82 Q652 82 652 108 V192 Q652 218 624 218 Q624 244 598 244 H162 Q136 244 136 218 Q108 218 108 192 V108 Q108 82 136 82Z" fill="none" stroke="#a77c36" stroke-width="1"/>
+  ${[0,1].map(m=>`<g transform="${m?'translate(760 0) scale(-1 1)':''}" fill="none" stroke="url(#goldG)" stroke-width="2.2" stroke-linecap="round"><path d="M90 150 C40 150 30 110 55 100 C75 92 85 115 68 122"/><path d="M90 150 C40 150 30 190 55 200 C75 208 85 185 68 178"/><path d="M20 150 H60"/><circle cx="16" cy="150" r="4" fill="#c41d3a"/></g>`).join('')}
+  <text x="380" y="166" text-anchor="middle" font-family="Cormorant Garamond" font-style="italic" font-weight="700" font-size="92" fill="url(#goldG)" filter="url(#glowS)">Scarborough</text>
+  <text x="380" y="210" text-anchor="middle" font-family="Cinzel" font-weight="600" font-size="15" letter-spacing="7" fill="#c9a45a">A RECOMPILATION</text>`},
+ frame(){const c=(t)=>`<g transform="${t}" fill="none" stroke="#b08f58" stroke-width="2" opacity=".75"><path d="M0 120 V30 Q0 0 30 0 H120"/><path d="M14 90 C14 40 40 14 90 14"/><path d="M40 40 C70 30 80 60 60 66 C44 70 44 52 54 50"/><circle cx="40" cy="40" r="5" fill="#c41d3a" stroke="none"/></g>`;
+  return `<rect x="10" y="10" width="1148" height="640" rx="18" fill="#0a030488" stroke="#b08f5855" stroke-width="1.5"/>${c('translate(0 0)')}${c('translate(1168 0) scale(-1 1)')}${c('translate(0 660) scale(1 -1)')}${c('translate(1168 660) scale(-1 -1)')}
+  <path d="M584 0 l12 12 -12 12 -12 -12z" fill="#b08f58"/><path d="M584 636 l12 12 -12 12 -12 -12z" fill="#b08f58"/>`},
+ ring(){const id='rp'+uid++,R=170,cx=220,cy=220,a=0.62*2*Math.PI,x=cx+Math.sin(a)*(R-54),y=cy-Math.cos(a)*(R-54);
+  return `<g opacity=".55">${sealRing(cx,cy,R,id)}</g><circle cx="${cx}" cy="${cy}" r="${R*0.62}" fill="#0e0405e6"/>
+  <circle cx="${cx}" cy="${cy}" r="${R-54}" fill="none" stroke="#3a1a12" stroke-width="10"/>
+  <path d="M${cx} ${cy-R+54} A${R-54} ${R-54} 0 1 1 ${x} ${y}" fill="none" stroke="url(#emberG)" stroke-width="10" stroke-linecap="round" filter="url(#glowS)"/>`}
+};
+document.querySelectorAll('[data-logo]').forEach(s=>s.innerHTML=L[s.dataset.logo]());
+
+/* monogram icon */
+function mono(px){const id='m'+uid++;return `<svg width="${px}" height="${px}" viewBox="0 0 128 128"><defs><linearGradient id="${id}" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#d0283f"/><stop offset="1" stop-color="#4a0610"/></linearGradient></defs>
+ <path d="M64 4 L120 56 L64 124 L8 56Z" fill="url(#${id})" stroke="url(#goldG)" stroke-width="${px<40?7:5}" stroke-linejoin="round"/>
+ ${px>=48?'<path d="M64 16 L108 56 L64 110 L20 56Z" fill="none" stroke="#f3e3c044" stroke-width="1.5"/>':''}
+ <text x="64" y="${px<40?84:82}" text-anchor="middle" font-family="Cinzel Decorative" font-weight="900" font-size="${px<40?74:64}" fill="url(#goldG)" stroke="#2a0606" stroke-width="2" paint-order="stroke">S</text></svg>`}
+$('#icons').innerHTML=[128,64,32,16].map(p=>`<figure>${mono(p)}${p} px</figure>`).join('');
+
+/* ---------- title menu ---------- */
+const menu=[['Play','Start Bayonetta, rebuilt for this PC.'],['Mods','Turn mods on or off. Code mods need a rebuild.'],['Settings','Display, graphics, controls and sound.'],['Quit','Close the launcher.']];
+let mi=0;
+const cur='<svg class="cursor"><use href="#cur"/></svg>';
+function drawMenu(){$('#menu').innerHTML=menu.map((m,i)=>`<div class="mi${i==mi?' on':''}" data-i="${i}">${m[0].toUpperCase()}${cur}</div>`).join('');$('#desc').textContent=menu[mi][1]}
+$('#menu').addEventListener('click',e=>{const t=e.target.closest('.mi');if(!t)return;const i=+t.dataset.i;if(i==mi&&i==2)show('settings');mi=i;drawMenu()});
+$('#menu').addEventListener('mouseover',e=>{const t=e.target.closest('.mi');if(t&&+t.dataset.i!=mi){mi=+t.dataset.i;drawMenu()}});
+document.addEventListener('keydown',e=>{if($('#s-title').hidden)return;if(e.key=='ArrowDown'){mi=(mi+1)%4;drawMenu();e.preventDefault()}if(e.key=='ArrowUp'){mi=(mi+3)%4;drawMenu();e.preventDefault()}});
+drawMenu();
+
+/* ---------- build stages ---------- */
+const stg=[['Check your copy','done','4 archives'],['Unpack data','done','2.9 GB'],['Lift the program','done','18,442 functions'],['Compile','now','41 of 66 modules'],['Warm the shader cache','','about 2 min']];
+$('#stages').innerHTML=stg.map((s,i)=>`<div class="st ${s[1]}"><span class="n">${['I','II','III','IV','V'][i]}</span>${s[0]}<span class="sub">${s[2]}</span></div>`).join('');
+
+/* ---------- settings ---------- */
+const ic={
+ Display:'<rect x="6" y="6" width="40" height="28" rx="3" fill="none" stroke="currentColor" stroke-width="3"/><path d="M18 40h16M26 34v6" stroke="currentColor" stroke-width="3"/><circle cx="26" cy="20" r="6" fill="currentColor"/>',
+ Graphics:'<circle cx="26" cy="22" r="13" fill="none" stroke="currentColor" stroke-width="3"/><circle cx="26" cy="22" r="5" fill="currentColor"/>'+Array.from({length:8},(_,i)=>`<rect x="24" y="2" width="4" height="7" fill="currentColor" transform="rotate(${i*45} 26 22)"/>`).join(''),
+ Upscaling:'<path d="M8 36 L22 22 M22 22 h-9 M22 22 v9" stroke="currentColor" stroke-width="3" fill="none"/><rect x="26" y="6" width="20" height="16" fill="none" stroke="currentColor" stroke-width="3"/>',
+ Controls:'<path d="M10 14 h32 q8 0 8 12 q0 12 -8 10 l-6 -6 h-20 l-6 6 q-8 2 -8 -10 q0 -12 8 -12z" fill="currentColor"/><circle cx="36" cy="22" r="2.5" fill="#160607"/><path d="M14 22h8M18 18v8" stroke="#160607" stroke-width="3"/>',
+ Sound:'<path d="M8 28 v-6 a18 18 0 0 1 36 0 v6" fill="none" stroke="currentColor" stroke-width="3"/><rect x="6" y="26" width="9" height="14" rx="3" fill="currentColor"/><rect x="37" y="26" width="9" height="14" rx="3" fill="currentColor"/>'
+};
+const S={
+ Display:[['Display mode',['Windowed','Borderless','Fullscreen'],1,'Windowed, or the whole monitor the window is on.'],['Window size',['1600×900','1920×1080','2560×1440'],1,'Window size when in Windowed mode.'],['Vertical sync',['Auto','Off','On'],0,'Auto locks to a 60, 120 or 240 Hz display.'],['Performance overlay',['On','Off'],1,'Frame rate and frame time at the top right.']],
+ Graphics:[['Internal resolution',['1080p','1440p','2160p'],1,'What the game renders at, before upscaling.'],['Frame rate',['60','120','Unlocked'],0,'60 is the game\'s own pace. Above it, gameplay timing is kept at 60.'],['Anti-aliasing',['Off','FXAA','MSAA 4×'],2,'Smooths edges. MSAA 4× costs the most.'],['Film grain',['On','Off'],0,'The moving noise over the picture; the vignette stays.'],['Aspect ratio',['Fixed','Unlocked'],0,'Unlocked takes the window\'s shape, for ultrawide screens.']],
+ Upscaling:[['Upscaler',['Off','FSR 3','DLSS'],1,'FSR 3 works on any card. DLSS needs an NVIDIA RTX card.'],['Quality',['Quality','Balanced','Performance'],0,'How far below the output resolution the game renders.'],['Sharpening',['Off','Low','High'],1,'Restores detail lost to upscaling.']],
+ Controls:[['Vibration',['On','Off'],0,'Rumble on hits, dodges and Witch Time.'],['Button prompts',['Auto','Xbox','PlayStation','Keyboard'],0,'Auto follows the device you used last.'],['Default setting',[],0,'Return in-game controls to their defaults.']],
+ Sound:[['Volume',['50 %','100 %','150 %'],1,'100 % is the game\'s own level.'],['Audio output',['Stereo','5.1'],0,'Surround sends the game\'s own 5.1 mix.'],['Music in menus',['On','Off'],0,'Keeps the menu theme playing in the launcher.']]
+};
+let cat='Graphics',oi=1;
+function drawSet(){
+ $('#cats').innerHTML=Object.keys(S).map(k=>`<div class="cat${k==cat?' on':''}" data-k="${k}"><svg viewBox="0 0 52 44">${ic[k]}</svg>${k}</div>`).join('');
+ $('#opts').innerHTML=S[cat].map((o,i)=>`<div class="opt${i==oi?' on':''}" data-i="${i}">${o[0]}<span class="v">${o[1].map((c,j)=>`<span class="${j==o[2]?'sel':''}">${c}</span>`).join('')}</span>${cur}</div>`).join('');
+ $('#help').textContent=S[cat][oi][3];
+}
+$('#cats').addEventListener('click',e=>{const t=e.target.closest('.cat');if(t){cat=t.dataset.k;oi=0;drawSet()}});
+$('#opts').addEventListener('click',e=>{const t=e.target.closest('.opt');if(!t)return;const i=+t.dataset.i,o=S[cat][i];if(i==oi&&o[1].length)o[2]=(o[2]+1)%o[1].length;oi=i;drawSet()});
+drawSet();
+
+/* ---------- screens and scale ---------- */
+function show(s){['title','setup','build','settings'].forEach(k=>$('#s-'+k).hidden=k!=s);document.querySelectorAll('.tabs button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.s==s))}
+document.querySelector('.tabs').addEventListener('click',e=>{const b=e.target.closest('button');if(b)show(b.dataset.s)});
+const stage=$('#stage'),win=$('#win');
+const fit=()=>{win.style.transform=`scale(${stage.clientWidth/1280})`};
+const ro=new ResizeObserver(fit);ro.observe(stage);fit();
+
+/* embers */
+$('#embers').innerHTML=Array.from({length:34},()=>`<i class="ember" style="left:${rnd()*1280}px;top:${380+rnd()*440}px;animation-duration:${7+rnd()*9}s;animation-delay:${-rnd()*14}s;transform:scale(${.5+rnd()})"></i>`).join('');
+
+/* tokens */
+const tk=[['Smoke','#3b1119','fog top, panels'],['Night','#0e0405','window ground'],['Parchment','#ecdcb8','body text'],['Sepia','#a8916a','muted text, rules'],['Ember','linear-gradient(#ffe39a,#ff9a3a,#e2321a,#6e0b0b)','focused caption'],['Cursor crimson','#c41d3a','cursor, primary button']];
+$('#tok').innerHTML=tk.map(t=>`<div class="sw"><i style="background:${t[1]}"></i><div><b>${t[0]}</b>${t[1].startsWith('#')?t[1]+' · ':''}${t[2]}</div></div>`).join('');
+}
+</script>
+
+</html>
