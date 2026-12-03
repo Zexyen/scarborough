@@ -12,11 +12,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install LunarG Vulkan SDK (headers + shaderc)
+        shell: pwsh
+        run: |
+          curl.exe -fsSL -o C:\vulkan-sdk.exe https://sdk.lunarg.com/sdk/download/latest/windows/vulkan-sdk.exe
+          Start-Process -FilePath C:\vulkan-sdk.exe -ArgumentList "--root", "C:\VulkanSDK", "--accept-licenses", "--default-answer", "--confirm-command", "install" -Wait -NoNewWindow
+          "VULKAN_SDK=C:\VulkanSDK" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
       - name: Build Rust static recompiler (scarborough-recomp.exe)
         working-directory: tools/recomp
         run: cargo build --release
 
-      - name: Configure CMake (MSVC + vcpkg manifest)
+      - name: Configure CMake (MSVC + vcpkg manifest + Vulkan SDK)
         shell: pwsh
         run: |
           cmake -B build `
@@ -42,7 +49,6 @@ jobs:
             libfreetype-dev libpng-dev \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev \
             libwayland-dev libxkbcommon-dev libdbus-1-dev libasound2-dev libpulse-dev libudev-dev
-          # Build SDL3 from source if not packaged in ubuntu-24.04
           if ! pkg-config --exists sdl3; then
             git clone --depth 1 --branch release-3.2.8 https://github.com/libsdl-org/SDL.git /tmp/sdl3
             cmake -S /tmp/sdl3 -B /tmp/sdl3/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF

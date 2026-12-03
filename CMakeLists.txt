@@ -182,7 +182,7 @@ else()
     if(SCARBOROUGH_CHECK_RUNTIME)
         file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/ci_guest_stub.cpp"
             "#include \"scarborough/dispatch.h\"\n"
-            "#include \"scarborough/iat.h\"\n"
+            "#include \"scarborough/memory.h\"\n"
             "namespace scarborough {\n"
             "void register_all_guest_functions() {}\n"
             "const IatSlotInfo* get_iat_slots(size_t* out_count) { if (out_count) *out_count = 0; return nullptr; }\n"
