@@ -4,8 +4,6 @@
 
 # Scarborough
 
-Created in [T3 Code](https://t3.codes).
-
 A native 64-bit Linux static recompilation of **Bayonetta 1 PC** (`Bayonetta.exe`, x86-32 Windows PE -> C++20 -> x86-64 ELF) powered by **Vulkan 1.3**, **1:1 native Linux Steamworks**, built-in **PC port fixes**, an **in-game native BayoHook submenu**, and a **patch-only native launcher** — zero Wine or Proton required.
 
 > **Legal Notice:** This repository contains **zero** copyrighted game assets, binaries, or lifted game code. You must supply your own legal Steam copy of Bayonetta 1 PC locally.
