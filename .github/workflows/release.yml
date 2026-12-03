@@ -1,0 +1,91 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to build and release (e.g. v0.1.0)
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  launcher:
+    runs-on: ubuntu-latest
+    # shortcut: built on Arch because Ubuntu runners have no SDL3 package, so the binary
+    # needs a recent glibc/SDL3; build in an older container if other distros matter.
+    container: archlinux:latest
+    steps:
+      - name: Install dependencies
+        run: pacman -Syu --noconfirm clang cmake ninja pkgconf sdl3 vulkan-icd-loader vulkan-headers shaderc freetype2 libpng github-cli file
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Build launcher
+        run: |
+          cmake -B build -G Ninja -DCMAKE_CXX_COMPILER=clang++
+          cmake --build build --target scarborough-launcher
+
+      # The launcher lifts and compiles the game from the source tree it sits in,
+      # so both packages ship that tree rather than the bare binary.
+      - name: Stage source tree
+        run: |
+          name="scarborough-$TAG-linux-x86_64"
+          mkdir "/tmp/$name"
+          tar -c --exclude=./build --exclude=./.git --exclude=./.github . | tar -x -C "/tmp/$name"
+          echo "NAME=$name" >> "$GITHUB_ENV"
+
+      - name: Build AppImage
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: 1 # no FUSE in the container
+          NO_STRIP: 1 # linuxdeploy's bundled strip can't read Arch binaries
+          LDAI_OUTPUT: /tmp/${{ env.NAME }}.AppImage
+        run: |
+          mkdir -p AppDir/usr/share
+          cp -r "/tmp/$NAME" AppDir/usr/share/scarborough
+          cp assets/icon/icon-256.png /tmp/scarborough.png
+          cat > /tmp/scarborough.desktop <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=Scarborough
+          Exec=scarborough-launcher
+          Icon=scarborough
+          Categories=Game;
+          EOF
+          # The AppImage mount is read-only and the launcher builds inside its source
+          # tree, so run it from a writable per-version copy.
+          cat > /tmp/AppRun <<EOF
+          #!/bin/sh
+          set -e
+          root="\${XDG_DATA_HOME:-\$HOME/.local/share}/scarborough/$TAG"
+          mkdir -p "\$root"
+          cp -ru "\$APPDIR/usr/share/scarborough/." "\$root"
+          cd "\$root"
+          exec "\$APPDIR/usr/bin/scarborough-launcher" "\$@"
+          EOF
+          chmod +x /tmp/AppRun
+          curl -fsSLo /tmp/linuxdeploy https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
+          chmod +x /tmp/linuxdeploy
+          /tmp/linuxdeploy --appdir AppDir -e build/scarborough-launcher -d /tmp/scarborough.desktop \
+            -i /tmp/scarborough.png --custom-apprun /tmp/AppRun --output appimage
+
+      - name: Build tarball
+        run: |
+          cp build/scarborough-launcher "/tmp/$NAME/"
+          tar -czf "/tmp/$NAME.tar.gz" -C /tmp "$NAME"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --verify-tag --generate-notes
+          gh release upload "$TAG" "/tmp/$NAME.tar.gz" "/tmp/$NAME.AppImage" --clobber
