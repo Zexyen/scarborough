@@ -3,11 +3,12 @@
 #include <string>
 #include "scarborough/cpu.h"
 #include "scarborough/dispatch.h"
+#include "scarborough/platform.h"
 
 namespace scarborough {
 
 struct RuntimeConfig {
-    std::string game_dir = "/home/kalvarez/.local/share/Steam/steamapps/common/Bayonetta";
+    std::string game_dir = platform_default_game_dir();
     std::string exe_path;
     int width  = 1280;
     int height = 720;

@@ -53,6 +53,35 @@ RuntimeConfig g_config;
 std::mutex g_warn_mutex;
 std::unordered_map<std::string, int> g_warn_counts;
 
+#ifdef _WIN32
+LONG WINAPI crash_exception_handler(EXCEPTION_POINTERS* ep) {
+    auto& mem = get_memory();
+    uintptr_t base = reinterpret_cast<uintptr_t>(mem.base);
+    DWORD code = ep && ep->ExceptionRecord ? ep->ExceptionRecord->ExceptionCode : 0;
+    uintptr_t fault = (ep && ep->ExceptionRecord && ep->ExceptionRecord->NumberParameters >= 2)
+                          ? static_cast<uintptr_t>(ep->ExceptionRecord->ExceptionInformation[1])
+                          : reinterpret_cast<uintptr_t>(ep && ep->ExceptionRecord ? ep->ExceptionRecord->ExceptionAddress : nullptr);
+    int64_t guest_va = static_cast<int64_t>(fault) - static_cast<int64_t>(base);
+
+    std::fprintf(stderr, "\n================ SCARBOROUGH CRASH DIAGNOSTIC ================\n");
+    std::fprintf(stderr, "Win32 Exception 0x%08lx at host=%p",
+                 static_cast<unsigned long>(code), reinterpret_cast<void*>(fault));
+    if (fault >= base && fault < base + (1ULL << 32)) {
+        std::fprintf(stderr, " -> GUEST VA = 0x%08x\n", static_cast<uint32_t>(guest_va));
+    } else {
+        std::fprintf(stderr, " (outside guest 4GiB arena, base=%p)\n", mem.base);
+    }
+    CpuCtx* ctx = tls_current_ctx;
+    if (ctx) {
+        std::fprintf(stderr, "TID=%u LastEIP=0x%08x\n", ctx->thread_id, ctx->eip);
+        std::fprintf(stderr, "EAX=%08x ECX=%08x EDX=%08x EBX=%08x\n", ctx->eax, ctx->ecx, ctx->edx, ctx->ebx);
+        std::fprintf(stderr, "ESP=%08x EBP=%08x ESI=%08x EDI=%08x FS=%08x\n", ctx->esp, ctx->ebp, ctx->esi, ctx->edi, ctx->fs_base);
+    }
+    std::fprintf(stderr, "==============================================================\n");
+    std::fflush(stderr);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+#else
 void crash_signal_handler(int sig, siginfo_t* info, void* /*ucontext*/) {
     auto& mem = get_memory();
     uintptr_t fault = reinterpret_cast<uintptr_t>(info->si_addr);
@@ -85,6 +114,7 @@ void crash_signal_handler(int sig, siginfo_t* info, void* /*ucontext*/) {
     std::fflush(stderr);
     std::_Exit(128 + sig);
 }
+#endif
 
 } // namespace
 
@@ -95,6 +125,9 @@ CpuCtx* get_current_ctx() { return tls_current_ctx; }
 void set_current_ctx(CpuCtx* ctx) { tls_current_ctx = ctx; }
 
 void install_crash_handler() {
+#ifdef _WIN32
+    SetUnhandledExceptionFilter(&crash_exception_handler);
+#else
     struct sigaction sa{};
     sa.sa_sigaction = crash_signal_handler;
     sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
@@ -103,6 +136,7 @@ void install_crash_handler() {
     sigaction(SIGBUS,  &sa, nullptr);
     sigaction(SIGFPE,  &sa, nullptr);
     sigaction(SIGILL,  &sa, nullptr);
+#endif
 }
 
 void register_guest_function(uint32_t va, GuestFunc fn) {
@@ -303,7 +337,8 @@ void register_iat_shims() {
         std::string label = std::string(s.dll) + "!" +
                             (s.name ? std::string(s.name) : ("Ord(" + std::to_string(s.ordinal) + ")"));
         // Leak a permanent copy of the label string for diagnostics
-        char* perm_label = strdup(label.c_str());
+        char* perm_label = new char[label.size() + 1];
+        std::memcpy(perm_label, label.c_str(), label.size() + 1);
         if (fn) {
             uint32_t thunk_va = register_host_thunk(perm_label, fn);
             wr32(mem.base, s.iat_va, thunk_va);
@@ -331,14 +366,28 @@ std::string translate_guest_path(const std::string& win_path) {
     }
 
     // Handle Windows drive prefix or absolute paths (e.g., C:/Users/... or Z:/home/...)
+#ifdef _WIN32
+    fs::path candidate;
+    if (p.size() >= 2 && p[1] == ':') {
+        candidate = fs::path(p);
+    } else if (!p.empty() && p[0] == '/') {
+        candidate = fs::path(p);
+    } else {
+        if (p.rfind("./", 0) == 0) p = p.substr(2);
+        candidate = fs::path(g_config.game_dir) / p;
+        if (!fs::exists(candidate)) {
+            fs::path data_cand = fs::path(g_config.game_dir) / "data" / p;
+            if (fs::exists(data_cand)) return data_cand.string();
+        }
+    }
+    return candidate.string();
+#else
     if (p.size() >= 2 && p[1] == ':') {
         if (p[0] == 'Z' || p[0] == 'z') {
             p = p.substr(2);
         } else {
             // Map C:/... into ~/.local/share/scarborough/drive_c/...
-            const char* home = std::getenv("HOME");
-            std::string root = std::string(home ? home : "/tmp") + "/.local/share/scarborough/drive_c";
-            p = root + p.substr(2);
+            p = (platform_data_dir() / "drive_c").string() + p.substr(2);
         }
     }
 
@@ -394,6 +443,7 @@ std::string translate_guest_path(const std::string& win_path) {
         }
     }
     return cur.string();
+#endif
 }
 
 } // namespace scarborough

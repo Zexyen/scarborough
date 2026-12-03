@@ -17,7 +17,8 @@ uint32_t com_create_vtable(const char* iface_name, const std::vector<ComMethodDe
     uint32_t vt_va = mem.alloc_static(static_cast<uint32_t>(methods.size() * 4), 16);
     for (size_t i = 0; i < methods.size(); ++i) {
         std::string full = std::string(iface_name) + "::" + (methods[i].name ? methods[i].name : "Method");
-        char* perm = strdup(full.c_str());
+        char* perm = new char[full.size() + 1];
+        std::memcpy(perm, full.c_str(), full.size() + 1);
         uint32_t thunk_va = register_host_thunk(perm, methods[i].fn);
         wr32(mem.base, vt_va + static_cast<uint32_t>(i * 4), thunk_va);
     }

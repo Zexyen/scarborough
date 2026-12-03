@@ -8,19 +8,26 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
-#include <dirent.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <filesystem>
-#include <fnmatch.h>
 #include <mutex>
-#include <pthread.h>
-#include <sys/stat.h>
-#include <sys/sysinfo.h>
 #include <thread>
-#include <unistd.h>
 #include <unordered_map>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace scarborough {
 
@@ -39,7 +46,11 @@ enum class HandleKind {
 
 struct WinHandle {
     HandleKind kind = HandleKind::Dummy;
+#ifdef _WIN32
+    HANDLE os_file = INVALID_HANDLE_VALUE;
+#else
     int fd = -1;
+#endif
     std::string path;
 
     // Event / Semaphore state
@@ -207,7 +218,13 @@ void k32_SetLastError(CpuCtx* ctx) { ctx->last_error = arg32(ctx, 0); ret_stdcal
 void k32_EncodePointer(CpuCtx* ctx) { ret_stdcall(ctx, 4, arg32(ctx, 0) ^ 0xA5A55A5Au); }
 void k32_DecodePointer(CpuCtx* ctx) { ret_stdcall(ctx, 4, arg32(ctx, 0) ^ 0xA5A55A5Au); }
 
-void k32_GetCurrentProcessId(CpuCtx* ctx) { ret_stdcall(ctx, 0, static_cast<uint32_t>(getpid())); }
+void k32_GetCurrentProcessId(CpuCtx* ctx) {
+#ifdef _WIN32
+    ret_stdcall(ctx, 0, static_cast<uint32_t>(GetCurrentProcessId()));
+#else
+    ret_stdcall(ctx, 0, static_cast<uint32_t>(getpid()));
+#endif
+}
 void k32_GetCurrentThreadId(CpuCtx* ctx)  { ret_stdcall(ctx, 0, ctx->thread_id); }
 void k32_GetCurrentProcess(CpuCtx* ctx)   { ret_stdcall(ctx, 0, 0xFFFFFFFFu); }
 void k32_GetCurrentThread(CpuCtx* ctx)    { ret_stdcall(ctx, 0, 0xFFFFFFFEu); }
@@ -246,7 +263,11 @@ void k32_GetLocalTime(CpuCtx* ctx) {
     if (p) {
         std::time_t t = std::time(nullptr);
         std::tm lt{};
+#ifdef _WIN32
+        localtime_s(&lt, &t);
+#else
         localtime_r(&t, &lt);
+#endif
         wr16(ctx->mem, p + 0,  static_cast<uint16_t>(lt.tm_year + 1900));
         wr16(ctx->mem, p + 2,  static_cast<uint16_t>(lt.tm_mon + 1));
         wr16(ctx->mem, p + 4,  static_cast<uint16_t>(lt.tm_wday));
@@ -328,24 +349,24 @@ void k32_GetFileType(CpuCtx* ctx) {
 // ---------------- Interlocked ----------------
 void k32_InterlockedIncrement(CpuCtx* ctx) {
     uint32_t p = arg32(ctx, 0);
-    int32_t r = __atomic_add_fetch(reinterpret_cast<int32_t*>(ctx->mem + p), 1, __ATOMIC_SEQ_CST);
+    int32_t r = std::atomic_ref<int32_t>(*reinterpret_cast<int32_t*>(ctx->mem + p)).fetch_add(1, std::memory_order_seq_cst) + 1;
     ret_stdcall(ctx, 4, static_cast<uint32_t>(r));
 }
 void k32_InterlockedDecrement(CpuCtx* ctx) {
     uint32_t p = arg32(ctx, 0);
-    int32_t r = __atomic_sub_fetch(reinterpret_cast<int32_t*>(ctx->mem + p), 1, __ATOMIC_SEQ_CST);
+    int32_t r = std::atomic_ref<int32_t>(*reinterpret_cast<int32_t*>(ctx->mem + p)).fetch_sub(1, std::memory_order_seq_cst) - 1;
     ret_stdcall(ctx, 4, static_cast<uint32_t>(r));
 }
 void k32_InterlockedExchange(CpuCtx* ctx) {
     uint32_t p = arg32(ctx, 0);
     uint32_t val = arg32(ctx, 1);
-    uint32_t old = __atomic_exchange_n(reinterpret_cast<uint32_t*>(ctx->mem + p), val, __ATOMIC_SEQ_CST);
+    uint32_t old = std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(ctx->mem + p)).exchange(val, std::memory_order_seq_cst);
     ret_stdcall(ctx, 8, old);
 }
 void k32_InterlockedExchangeAdd(CpuCtx* ctx) {
     uint32_t p = arg32(ctx, 0);
     uint32_t val = arg32(ctx, 1);
-    uint32_t old = __atomic_fetch_add(reinterpret_cast<uint32_t*>(ctx->mem + p), val, __ATOMIC_SEQ_CST);
+    uint32_t old = std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(ctx->mem + p)).fetch_add(val, std::memory_order_seq_cst);
     ret_stdcall(ctx, 8, old);
 }
 void k32_InterlockedCompareExchange(CpuCtx* ctx) {
@@ -353,7 +374,7 @@ void k32_InterlockedCompareExchange(CpuCtx* ctx) {
     uint32_t exch = arg32(ctx, 1);
     uint32_t comp = arg32(ctx, 2);
     uint32_t expected = comp;
-    __atomic_compare_exchange_n(reinterpret_cast<uint32_t*>(ctx->mem + p), &expected, exch, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(ctx->mem + p)).compare_exchange_strong(expected, exch, std::memory_order_seq_cst);
     ret_stdcall(ctx, 12, expected);
 }
 
@@ -505,9 +526,36 @@ void k32_CreateFileA(CpuCtx* ctx) {
     if (!name) { ctx->last_error = 2; ret_stdcall(ctx, 28, 0xFFFFFFFFu); return; }
 
     std::string path = translate_guest_path(name);
-    int flags = O_RDONLY;
     bool want_write = (access & 0x40000000u) != 0 || (access & 0x10000000u) != 0;
     bool want_read  = (access & 0x80000000u) != 0 || (access & 0x10000000u) != 0;
+    if (disp == 1 || disp == 2 || disp == 4) {
+        std::error_code ec;
+        std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
+    }
+
+#ifdef _WIN32
+    DWORD dw_access = 0;
+    if (want_read)  dw_access |= GENERIC_READ;
+    if (want_write) dw_access |= GENERIC_WRITE;
+    if (!dw_access) dw_access = GENERIC_READ;
+    DWORD dw_disp = (disp >= 1 && disp <= 5) ? disp : OPEN_EXISTING;
+    HANDLE fh = ::CreateFileA(path.c_str(), dw_access, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              nullptr, dw_disp, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (fh == INVALID_HANDLE_VALUE) {
+        std::fprintf(stderr, "[scarborough fs] CreateFileA MISS: '%s' -> '%s'\n", name, path.c_str());
+        ctx->last_error = static_cast<uint32_t>(GetLastError());
+        ret_stdcall(ctx, 28, 0xFFFFFFFFu);
+        return;
+    }
+    std::fprintf(stderr, "[scarborough fs] CreateFileA OK: '%s'\n", path.c_str());
+    auto* h = new WinHandle();
+    h->kind = HandleKind::File;
+    h->os_file = fh;
+    h->path = path;
+    ctx->last_error = 0;
+    ret_stdcall(ctx, 28, alloc_handle(h));
+#else
+    int flags = O_RDONLY;
     if (want_write && want_read) flags = O_RDWR;
     else if (want_write) flags = O_WRONLY;
     else flags = O_RDONLY;
@@ -516,11 +564,6 @@ void k32_CreateFileA(CpuCtx* ctx) {
     else if (disp == 2) flags |= O_CREAT | O_TRUNC; // CREATE_ALWAYS
     else if (disp == 4) flags |= O_CREAT;           // OPEN_ALWAYS
     else if (disp == 5) flags |= O_TRUNC;           // TRUNCATE_EXISTING
-
-    if (flags & O_CREAT) {
-        std::error_code ec;
-        std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
-    }
 
     int fd = ::open(path.c_str(), flags, 0644);
     if (fd < 0) {
@@ -536,6 +579,7 @@ void k32_CreateFileA(CpuCtx* ctx) {
     h->path = path;
     ctx->last_error = 0;
     ret_stdcall(ctx, 28, alloc_handle(h));
+#endif
 }
 
 void k32_ReadFile(CpuCtx* ctx) {
@@ -552,10 +596,20 @@ void k32_ReadFile(CpuCtx* ctx) {
         return;
     }
 
-    ssize_t got = 0;
+    int64_t got = -1;
     if (ov_ptr) {
         uint64_t off = rd32(ctx->mem, ov_ptr + 8) | (static_cast<uint64_t>(rd32(ctx->mem, ov_ptr + 12)) << 32);
-        got = ::pread(h->fd, buf, nbytes, static_cast<off_t>(off));
+#ifdef _WIN32
+        std::lock_guard<std::mutex> flk(h->mtx);
+        LARGE_INTEGER li{}; li.QuadPart = static_cast<LONGLONG>(off);
+        DWORD nr = 0;
+        if (::SetFilePointerEx(h->os_file, li, nullptr, FILE_BEGIN) &&
+            ::ReadFile(h->os_file, buf, nbytes, &nr, nullptr)) {
+            got = static_cast<int64_t>(nr);
+        }
+#else
+        got = static_cast<int64_t>(::pread(h->fd, buf, nbytes, static_cast<off_t>(off)));
+#endif
         if (got < 0) {
             ctx->last_error = 5;
             ret_stdcall(ctx, 20, 0);
@@ -574,7 +628,13 @@ void k32_ReadFile(CpuCtx* ctx) {
         ret_stdcall(ctx, 20, 0);
         return;
     } else {
-        got = ::read(h->fd, buf, nbytes);
+#ifdef _WIN32
+        std::lock_guard<std::mutex> flk(h->mtx);
+        DWORD nr = 0;
+        if (::ReadFile(h->os_file, buf, nbytes, &nr, nullptr)) got = static_cast<int64_t>(nr);
+#else
+        got = static_cast<int64_t>(::read(h->fd, buf, nbytes));
+#endif
     }
 
     if (got < 0) {
@@ -595,8 +655,8 @@ void k32_WriteFile(CpuCtx* ctx) {
     uint32_t ov_ptr = arg32(ctx, 4);
 
     if (hid == 0xFFFFFFF5u || hid == 0xFFFFFFF4u) { // stdout/stderr
-        ssize_t w = ::write((hid == 0xFFFFFFF5u) ? 1 : 2, buf, nbytes);
-        if (nwritten_ptr) wr32(ctx->mem, nwritten_ptr, w > 0 ? static_cast<uint32_t>(w) : 0);
+        size_t w = std::fwrite(buf, 1, nbytes, (hid == 0xFFFFFFF5u) ? stdout : stderr);
+        if (nwritten_ptr) wr32(ctx->mem, nwritten_ptr, static_cast<uint32_t>(w));
         ret_stdcall(ctx, 20, 1);
         return;
     }
@@ -607,10 +667,20 @@ void k32_WriteFile(CpuCtx* ctx) {
         ret_stdcall(ctx, 20, 0);
         return;
     }
-    ssize_t w = 0;
+    int64_t w = -1;
     if (ov_ptr) {
         uint64_t off = rd32(ctx->mem, ov_ptr + 8) | (static_cast<uint64_t>(rd32(ctx->mem, ov_ptr + 12)) << 32);
-        w = ::pwrite(h->fd, buf, nbytes, static_cast<off_t>(off));
+#ifdef _WIN32
+        std::lock_guard<std::mutex> flk(h->mtx);
+        LARGE_INTEGER li{}; li.QuadPart = static_cast<LONGLONG>(off);
+        DWORD nw = 0;
+        if (::SetFilePointerEx(h->os_file, li, nullptr, FILE_BEGIN) &&
+            ::WriteFile(h->os_file, buf, nbytes, &nw, nullptr)) {
+            w = static_cast<int64_t>(nw);
+        }
+#else
+        w = static_cast<int64_t>(::pwrite(h->fd, buf, nbytes, static_cast<off_t>(off)));
+#endif
         if (w < 0) { ctx->last_error = 5; ret_stdcall(ctx, 20, 0); return; }
         wr32(ctx->mem, ov_ptr + 0, 0);
         wr32(ctx->mem, ov_ptr + 4, static_cast<uint32_t>(w));
@@ -625,7 +695,13 @@ void k32_WriteFile(CpuCtx* ctx) {
         ret_stdcall(ctx, 20, 0);
         return;
     } else {
-        w = ::write(h->fd, buf, nbytes);
+#ifdef _WIN32
+        std::lock_guard<std::mutex> flk(h->mtx);
+        DWORD nw = 0;
+        if (::WriteFile(h->os_file, buf, nbytes, &nw, nullptr)) w = static_cast<int64_t>(nw);
+#else
+        w = static_cast<int64_t>(::write(h->fd, buf, nbytes));
+#endif
     }
     if (w < 0) { ctx->last_error = 5; ret_stdcall(ctx, 20, 0); return; }
     if (nwritten_ptr) wr32(ctx->mem, nwritten_ptr, static_cast<uint32_t>(w));
@@ -651,10 +727,20 @@ void k32_SetFilePointer(CpuCtx* ctx) {
     if (!h || h->kind != HandleKind::File) { ret_stdcall(ctx, 16, 0xFFFFFFFFu); return; }
     int64_t hi = hi_ptr ? static_cast<int32_t>(rd32(ctx->mem, hi_ptr)) : 0;
     int64_t off = (hi << 32) | static_cast<uint32_t>(lo);
+#ifdef _WIN32
+    std::lock_guard<std::mutex> flk(h->mtx);
+    DWORD move_m = (method == 1) ? FILE_CURRENT : (method == 2 ? FILE_END : FILE_BEGIN);
+    LARGE_INTEGER li{}, new_pos{};
+    li.QuadPart = off;
+    if (!::SetFilePointerEx(h->os_file, li, &new_pos, move_m)) { ret_stdcall(ctx, 16, 0xFFFFFFFFu); return; }
+    uint64_t res = static_cast<uint64_t>(new_pos.QuadPart);
+#else
     int whence = (method == 1) ? SEEK_CUR : (method == 2 ? SEEK_END : SEEK_SET);
-    off_t res = ::lseek(h->fd, static_cast<off_t>(off), whence);
-    if (res < 0) { ret_stdcall(ctx, 16, 0xFFFFFFFFu); return; }
-    if (hi_ptr) wr32(ctx->mem, hi_ptr, static_cast<uint32_t>(static_cast<uint64_t>(res) >> 32));
+    off_t r = ::lseek(h->fd, static_cast<off_t>(off), whence);
+    if (r < 0) { ret_stdcall(ctx, 16, 0xFFFFFFFFu); return; }
+    uint64_t res = static_cast<uint64_t>(r);
+#endif
+    if (hi_ptr) wr32(ctx->mem, hi_ptr, static_cast<uint32_t>(res >> 32));
     ret_stdcall(ctx, 16, static_cast<uint32_t>(res & 0xFFFFFFFFu));
 }
 
@@ -662,9 +748,15 @@ void k32_GetFileSize(CpuCtx* ctx) {
     auto* h = get_handle(arg32(ctx, 0));
     uint32_t hi_ptr = arg32(ctx, 1);
     if (!h || h->kind != HandleKind::File) { ret_stdcall(ctx, 8, 0xFFFFFFFFu); return; }
+#ifdef _WIN32
+    LARGE_INTEGER li{};
+    if (!::GetFileSizeEx(h->os_file, &li)) { ret_stdcall(ctx, 8, 0xFFFFFFFFu); return; }
+    uint64_t sz = static_cast<uint64_t>(li.QuadPart);
+#else
     struct stat st{};
     if (::fstat(h->fd, &st) != 0) { ret_stdcall(ctx, 8, 0xFFFFFFFFu); return; }
     uint64_t sz = static_cast<uint64_t>(st.st_size);
+#endif
     if (hi_ptr) wr32(ctx->mem, hi_ptr, static_cast<uint32_t>(sz >> 32));
     ret_stdcall(ctx, 8, static_cast<uint32_t>(sz & 0xFFFFFFFFu));
 }
@@ -672,13 +764,22 @@ void k32_GetFileSize(CpuCtx* ctx) {
 void k32_SetEndOfFile(CpuCtx* ctx) {
     auto* h = get_handle(arg32(ctx, 0));
     if (!h || h->kind != HandleKind::File) { ret_stdcall(ctx, 4, 0); return; }
+#ifdef _WIN32
+    std::lock_guard<std::mutex> flk(h->mtx);
+    ret_stdcall(ctx, 4, ::SetEndOfFile(h->os_file) ? 1u : 0u);
+#else
     off_t pos = ::lseek(h->fd, 0, SEEK_CUR);
     ret_stdcall(ctx, 4, (pos >= 0 && ::ftruncate(h->fd, pos) == 0) ? 1u : 0u);
+#endif
 }
 
 void k32_FlushFileBuffers(CpuCtx* ctx) {
     if (auto* h = get_handle(arg32(ctx, 0))) {
+#ifdef _WIN32
+        if (h->kind == HandleKind::File && h->os_file != INVALID_HANDLE_VALUE) ::FlushFileBuffers(h->os_file);
+#else
         if (h->kind == HandleKind::File && h->fd >= 0) ::fsync(h->fd);
+#endif
     }
     ret_stdcall(ctx, 4, 1);
 }
@@ -695,7 +796,11 @@ void k32_CloseHandle(CpuCtx* ctx) {
         }
     }
     if (h) {
+#ifdef _WIN32
+        if (h->kind == HandleKind::File && h->os_file != INVALID_HANDLE_VALUE) ::CloseHandle(h->os_file);
+#else
         if (h->kind == HandleKind::File && h->fd >= 0) ::close(h->fd);
+#endif
         if (h->kind == HandleKind::Thread && h->th) {
             if (h->th->joinable()) h->th->detach();
             delete h->th;
@@ -711,26 +816,30 @@ void k32_GetFileAttributesA(CpuCtx* ctx) {
     const char* name = arg_cstr(ctx, 0);
     if (!name) { ret_stdcall(ctx, 4, 0xFFFFFFFFu); return; }
     std::string p = translate_guest_path(name);
-    struct stat st{};
-    if (::stat(p.c_str(), &st) != 0) {
+    std::error_code ec;
+    auto st = std::filesystem::status(p, ec);
+    if (ec || !std::filesystem::exists(st)) {
         ctx->last_error = 2;
         ret_stdcall(ctx, 4, 0xFFFFFFFFu);
         return;
     }
-    ret_stdcall(ctx, 4, S_ISDIR(st.st_mode) ? 0x10u : 0x80u);
+    ret_stdcall(ctx, 4, std::filesystem::is_directory(st) ? 0x10u : 0x80u);
 }
 
 void k32_DeleteFileA(CpuCtx* ctx) {
     const char* name = arg_cstr(ctx, 0);
     if (!name) { ret_stdcall(ctx, 4, 0); return; }
-    std::string p = translate_guest_path(name);
-    ret_stdcall(ctx, 4, (::unlink(p.c_str()) == 0) ? 1u : 0u);
+    std::error_code ec;
+    bool ok = std::filesystem::remove(translate_guest_path(name), ec);
+    ret_stdcall(ctx, 4, (!ec && ok) ? 1u : 0u);
 }
 void k32_MoveFileA(CpuCtx* ctx) {
     const char* a = arg_cstr(ctx, 0);
     const char* b = arg_cstr(ctx, 1);
     if (!a || !b) { ret_stdcall(ctx, 8, 0); return; }
-    ret_stdcall(ctx, 8, (::rename(translate_guest_path(a).c_str(), translate_guest_path(b).c_str()) == 0) ? 1u : 0u);
+    std::error_code ec;
+    std::filesystem::rename(translate_guest_path(a), translate_guest_path(b), ec);
+    ret_stdcall(ctx, 8, ec ? 0u : 1u);
 }
 void k32_CreateDirectoryA(CpuCtx* ctx) {
     const char* name = arg_cstr(ctx, 0);
@@ -755,7 +864,7 @@ void k32_FindFirstFileA(CpuCtx* ctx) {
     std::error_code ec;
     if (std::filesystem::is_directory(dir, ec)) {
         for (const auto& ent : std::filesystem::directory_iterator(dir, ec)) {
-            if (fnmatch(glob.c_str(), ent.path().filename().string().c_str(), FNM_CASEFOLD) == 0) {
+            if (platform_wildcard_match(glob.c_str(), ent.path().filename().string().c_str())) {
                 h->find_entries.push_back(ent);
             }
         }
@@ -791,8 +900,7 @@ void k32_FindClose(CpuCtx* ctx) {
 void k32_GetModuleFileNameA(CpuCtx* ctx) {
     uint32_t buf_va = arg32(ctx, 1);
     uint32_t nsize = arg32(ctx, 2);
-    std::string p = "Z:" + get_config().exe_path;
-    for (char& c : p) if (c == '/') c = '\\';
+    std::string p = platform_to_guest_win_path(get_config().exe_path);
     uint32_t len = static_cast<uint32_t>(std::min<size_t>(p.size(), nsize > 0 ? nsize - 1 : 0));
     if (buf_va && nsize > 0) {
         std::memcpy(ctx->mem + buf_va, p.c_str(), len);
@@ -803,8 +911,7 @@ void k32_GetModuleFileNameA(CpuCtx* ctx) {
 void k32_GetCurrentDirectoryA(CpuCtx* ctx) {
     uint32_t nsize = arg32(ctx, 0);
     uint32_t buf_va = arg32(ctx, 1);
-    std::string p = "Z:" + get_config().game_dir;
-    for (char& c : p) if (c == '/') c = '\\';
+    std::string p = platform_to_guest_win_path(get_config().game_dir);
     uint32_t len = static_cast<uint32_t>(std::min<size_t>(p.size(), nsize > 0 ? nsize - 1 : 0));
     if (buf_va && nsize > 0) {
         std::memcpy(ctx->mem + buf_va, p.c_str(), len);
@@ -872,7 +979,9 @@ void k32_GetProcAddress(CpuCtx* ctx) {
         ret_stdcall(ctx, 8, 0);
         return;
     }
-    uint32_t va = register_host_thunk(strdup(sym_label.c_str()), fn);
+    char* label_copy = new char[sym_label.size() + 1];
+    std::memcpy(label_copy, sym_label.c_str(), sym_label.size() + 1);
+    uint32_t va = register_host_thunk(label_copy, fn);
     ret_stdcall(ctx, 8, va);
 }
 

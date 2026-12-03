@@ -5,7 +5,9 @@
 
 #include <SDL3/SDL.h>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
 
 int main(int argc, char** argv) {
@@ -25,10 +27,14 @@ int main(int argc, char** argv) {
             cfg.height = std::atoi(argv[++i]);
         }
     }
-    cfg.exe_path = cfg.game_dir + "/Bayonetta.exe";
+    cfg.exe_path = (std::filesystem::path(cfg.game_dir) / "Bayonetta.exe").string();
 
     std::fprintf(stderr, "========================================================\n");
+#ifdef _WIN32
+    std::fprintf(stderr, "  SCARBOROUGH — Bayonetta 1 PC Native Windows Recompile\n");
+#else
     std::fprintf(stderr, "  SCARBOROUGH — Bayonetta 1 PC Native Linux Recompile\n");
+#endif
     std::fprintf(stderr, "  Game Dir: %s\n", cfg.game_dir.c_str());
     std::fprintf(stderr, "========================================================\n");
 

@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -53,14 +54,7 @@ static inline uint64_t hash_combine(uint64_t h, uint64_t v) {
 }
 
 static std::filesystem::path get_pipeline_cache_path() {
-    const char* xdg = std::getenv("XDG_CACHE_HOME");
-    std::filesystem::path dir;
-    if (xdg && xdg[0]) dir = std::filesystem::path(xdg) / "scarborough";
-    else if (const char* home = std::getenv("HOME"); home && home[0]) dir = std::filesystem::path(home) / ".cache" / "scarborough";
-    else dir = "/tmp/scarborough_cache";
-    std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
-    return dir / "pipeline_cache.bin";
+    return platform_cache_dir() / "pipeline_cache.bin";
 }
 
 // ---------------- D3D9 -> Vulkan Format & State Conversions ----------------
@@ -2480,7 +2474,7 @@ struct D3D9Device {
         // Fill any remaining shader input locations with dummy (0,0,0,1) binding
         uint32_t missing = in_mask & ~bound_locs;
         while (missing) {
-            uint8_t loc = static_cast<uint8_t>(__builtin_ctz(missing));
+            uint8_t loc = static_cast<uint8_t>(std::countr_zero(missing));
             missing &= (missing - 1u);
             int8_t bi = ensure_dummy_binding();
             auto& a = pkey.attribs[pkey.num_attribs++];

@@ -12,13 +12,18 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <filesystem>
-#include <fnmatch.h>
 #include <mutex>
 #include <string>
 #include <sys/stat.h>
-#include <unistd.h>
 #include <unordered_map>
 #include <vector>
+#ifdef _WIN32
+#include <io.h>
+#include <process.h>
+#else
+#include <strings.h>
+#include <unistd.h>
+#endif
 
 namespace scarborough {
 
@@ -221,8 +226,20 @@ void crt_memchr(CpuCtx* ctx) {
 void crt_strlen(CpuCtx* ctx)  { const char* s = arg_cstr(ctx, 0); ret_cdecl(ctx, s ? static_cast<uint32_t>(std::strlen(s)) : 0u); }
 void crt_strcmp(CpuCtx* ctx)  { ret_cdecl(ctx, static_cast<uint32_t>(std::strcmp(arg_cstr(ctx, 0), arg_cstr(ctx, 1)))); }
 void crt_strncmp(CpuCtx* ctx) { ret_cdecl(ctx, static_cast<uint32_t>(std::strncmp(arg_cstr(ctx, 0), arg_cstr(ctx, 1), arg32(ctx, 2)))); }
-void crt__stricmp(CpuCtx* ctx)  { ret_cdecl(ctx, static_cast<uint32_t>(strcasecmp(arg_cstr(ctx, 0), arg_cstr(ctx, 1)))); }
-void crt__strnicmp(CpuCtx* ctx) { ret_cdecl(ctx, static_cast<uint32_t>(strncasecmp(arg_cstr(ctx, 0), arg_cstr(ctx, 1), arg32(ctx, 2)))); }
+void crt__stricmp(CpuCtx* ctx) {
+#ifdef _WIN32
+    ret_cdecl(ctx, static_cast<uint32_t>(_stricmp(arg_cstr(ctx, 0), arg_cstr(ctx, 1))));
+#else
+    ret_cdecl(ctx, static_cast<uint32_t>(strcasecmp(arg_cstr(ctx, 0), arg_cstr(ctx, 1))));
+#endif
+}
+void crt__strnicmp(CpuCtx* ctx) {
+#ifdef _WIN32
+    ret_cdecl(ctx, static_cast<uint32_t>(_strnicmp(arg_cstr(ctx, 0), arg_cstr(ctx, 1), arg32(ctx, 2))));
+#else
+    ret_cdecl(ctx, static_cast<uint32_t>(strncasecmp(arg_cstr(ctx, 0), arg_cstr(ctx, 1), arg32(ctx, 2))));
+#endif
+}
 
 void crt_strncpy(CpuCtx* ctx) {
     uint32_t d = arg32(ctx, 0);
@@ -645,6 +662,15 @@ void crt_ferror(CpuCtx* ctx) { FILE* f = unwrap_guest_file(arg32(ctx, 0)); ret_c
 void crt__open(CpuCtx* ctx) {
     const char* name = arg_cstr(ctx, 0);
     int oflag = argi32(ctx, 1);
+#ifdef _WIN32
+    int flags = _O_RDONLY | _O_BINARY;
+    if ((oflag & 3) == 1) flags = _O_WRONLY | _O_BINARY;
+    else if ((oflag & 3) == 2) flags = _O_RDWR | _O_BINARY;
+    if (oflag & 0x0100) flags |= _O_CREAT;
+    if (oflag & 0x0200) flags |= _O_TRUNC;
+    if (oflag & 0x0008) flags |= _O_APPEND;
+    int fd = name ? ::_open(translate_guest_path(name).c_str(), flags, _S_IREAD | _S_IWRITE) : -1;
+#else
     int flags = O_RDONLY;
     if ((oflag & 3) == 1) flags = O_WRONLY;
     else if ((oflag & 3) == 2) flags = O_RDWR;
@@ -652,15 +678,63 @@ void crt__open(CpuCtx* ctx) {
     if (oflag & 0x0200) flags |= O_TRUNC;
     if (oflag & 0x0008) flags |= O_APPEND;
     int fd = name ? ::open(translate_guest_path(name).c_str(), flags, 0644) : -1;
+#endif
     ret_cdecl(ctx, static_cast<uint32_t>(fd));
 }
-void crt__close(CpuCtx* ctx) { ret_cdecl(ctx, static_cast<uint32_t>(::close(argi32(ctx, 0)))); }
-void crt__read(CpuCtx* ctx)  { ret_cdecl(ctx, static_cast<uint32_t>(::read(argi32(ctx, 0), arg_ptr(ctx, 1), arg32(ctx, 2)))); }
-void crt__write(CpuCtx* ctx) { ret_cdecl(ctx, static_cast<uint32_t>(::write(argi32(ctx, 0), arg_ptr(ctx, 1), arg32(ctx, 2)))); }
+void crt__close(CpuCtx* ctx) {
+#ifdef _WIN32
+    ret_cdecl(ctx, static_cast<uint32_t>(::_close(argi32(ctx, 0))));
+#else
+    ret_cdecl(ctx, static_cast<uint32_t>(::close(argi32(ctx, 0))));
+#endif
+}
+void crt__read(CpuCtx* ctx) {
+#ifdef _WIN32
+    ret_cdecl(ctx, static_cast<uint32_t>(::_read(argi32(ctx, 0), arg_ptr(ctx, 1), arg32(ctx, 2))));
+#else
+    ret_cdecl(ctx, static_cast<uint32_t>(::read(argi32(ctx, 0), arg_ptr(ctx, 1), arg32(ctx, 2))));
+#endif
+}
+void crt__write(CpuCtx* ctx) {
+#ifdef _WIN32
+    ret_cdecl(ctx, static_cast<uint32_t>(::_write(argi32(ctx, 0), arg_ptr(ctx, 1), arg32(ctx, 2))));
+#else
+    ret_cdecl(ctx, static_cast<uint32_t>(::write(argi32(ctx, 0), arg_ptr(ctx, 1), arg32(ctx, 2))));
+#endif
+}
 void crt__lseeki64(CpuCtx* ctx) {
+#ifdef _WIN32
+    int64_t r = ::_lseeki64(argi32(ctx, 0), static_cast<int64_t>(arg64(ctx, 1)), argi32(ctx, 3));
+    ret_cdecl64(ctx, static_cast<uint64_t>(r));
+#else
     off_t r = ::lseek(argi32(ctx, 0), static_cast<off_t>(arg64(ctx, 1)), argi32(ctx, 3));
     ret_cdecl64(ctx, static_cast<uint64_t>(r));
+#endif
 }
+#ifdef _WIN32
+void fill_win_stat64(uint8_t* mem, uint32_t va, const struct __stat64& st) {
+    std::memset(mem + va, 0, 48);
+    wr16(mem, va + 6, (st.st_mode & _S_IFDIR) ? 0040777 : 0100666);
+    wr64(mem, va + 16, static_cast<uint64_t>(st.st_size));
+    wr64(mem, va + 24, static_cast<uint64_t>(st.st_atime));
+    wr64(mem, va + 32, static_cast<uint64_t>(st.st_mtime));
+    wr64(mem, va + 40, static_cast<uint64_t>(st.st_ctime));
+}
+void crt__stat64(CpuCtx* ctx) {
+    const char* name = arg_cstr(ctx, 0);
+    uint32_t st_va = arg32(ctx, 1);
+    struct __stat64 st{};
+    if (!name || ::_stat64(translate_guest_path(name).c_str(), &st) != 0) { ret_cdecl(ctx, 0xFFFFFFFFu); return; }
+    fill_win_stat64(ctx->mem, st_va, st);
+    ret_cdecl(ctx, 0);
+}
+void crt__fstat64(CpuCtx* ctx) {
+    struct __stat64 st{};
+    if (::_fstat64(argi32(ctx, 0), &st) != 0) { ret_cdecl(ctx, 0xFFFFFFFFu); return; }
+    fill_win_stat64(ctx->mem, arg32(ctx, 1), st);
+    ret_cdecl(ctx, 0);
+}
+#else
 void fill_win_stat64(uint8_t* mem, uint32_t va, const struct stat& st) {
     std::memset(mem + va, 0, 48);
     wr16(mem, va + 6, S_ISDIR(st.st_mode) ? 0040777 : 0100666);
@@ -683,6 +757,7 @@ void crt__fstat64(CpuCtx* ctx) {
     fill_win_stat64(ctx->mem, arg32(ctx, 1), st);
     ret_cdecl(ctx, 0);
 }
+#endif
 void crt__findfirst64i32(CpuCtx* ctx) { ret_cdecl(ctx, 0xFFFFFFFFu); }
 void crt__findclose(CpuCtx* ctx)      { ret_cdecl(ctx, 0); }
 
@@ -799,7 +874,13 @@ void crt_getenv(CpuCtx* ctx) {
     const char* v = name ? std::getenv(name) : nullptr;
     ret_cdecl(ctx, v ? get_memory().alloc_cstr(v) : 0u);
 }
-void crt__getpid(CpuCtx* ctx) { ret_cdecl(ctx, static_cast<uint32_t>(getpid())); }
+void crt__getpid(CpuCtx* ctx) {
+#ifdef _WIN32
+    ret_cdecl(ctx, static_cast<uint32_t>(_getpid()));
+#else
+    ret_cdecl(ctx, static_cast<uint32_t>(getpid()));
+#endif
+}
 
 void crt__time64(CpuCtx* ctx) {
     int64_t t = static_cast<int64_t>(std::time(nullptr));
@@ -821,7 +902,11 @@ void crt__gmtime64(CpuCtx* ctx) {
     uint32_t tp = arg32(ctx, 0);
     std::time_t t = tp ? static_cast<std::time_t>(rd64(ctx->mem, tp)) : std::time(nullptr);
     std::tm out{};
+#ifdef _WIN32
+    gmtime_s(&out, &t);
+#else
     gmtime_r(&t, &out);
+#endif
     fill_guest_tm(ctx->mem, g_tm_va, out);
     ret_cdecl(ctx, g_tm_va);
 }
@@ -829,7 +914,11 @@ void crt__gmtime64_s(CpuCtx* ctx) {
     uint32_t out_va = arg32(ctx, 0), tp = arg32(ctx, 1);
     std::time_t t = tp ? static_cast<std::time_t>(rd64(ctx->mem, tp)) : std::time(nullptr);
     std::tm out{};
+#ifdef _WIN32
+    gmtime_s(&out, &t);
+#else
     gmtime_r(&t, &out);
+#endif
     if (out_va) fill_guest_tm(ctx->mem, out_va, out);
     ret_cdecl(ctx, 0);
 }

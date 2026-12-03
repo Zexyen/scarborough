@@ -3,7 +3,17 @@
 #include "scarborough/memory.h"
 #include "scarborough/com.h"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -21,14 +31,18 @@ namespace {
 
 static constexpr uint32_t BAYONETTA_APPID = 460790u;
 
-// ---------------- Native 64-bit Linux Steamworks ABI Types ----------------
-// Steamworks Linux/macOS headers use #pragma pack(push, 4).
+// ---------------- Native 64-bit Host Steamworks ABI Types ----------------
+// Steamworks uses #pragma pack(push, 8) on Windows and #pragma pack(push, 4) on Linux/macOS.
 
 using HSteamPipe     = int32_t;
 using HSteamUser     = int32_t;
 using SteamAPICall_t = uint64_t;
 
+#ifdef _WIN32
+#pragma pack(push, 8)
+#else
 #pragma pack(push, 4)
+#endif
 struct CallbackMsg_t {
     HSteamUser m_hSteamUser;
     int32_t    m_iCallback;
@@ -36,19 +50,19 @@ struct CallbackMsg_t {
     int32_t    m_cubParam;
 };
 
-struct Linux_SteamAPICallCompleted_t {
+struct Host_SteamAPICallCompleted_t {
     SteamAPICall_t m_hAsyncCall;
     int32_t        m_iCallback;
     uint32_t       m_cubParam;
 };
 
-struct Linux_UserStatsReceived_t {
+struct Host_UserStatsReceived_t {
     uint64_t m_nGameID;
     int32_t  m_eResult;
     uint64_t m_steamIDUser;
 };
 
-struct Linux_LeaderboardScoreUploaded_t {
+struct Host_LeaderboardScoreUploaded_t {
     uint8_t  m_bSuccess;
     uint64_t m_hSteamLeaderboard;
     int32_t  m_nScore;
@@ -57,7 +71,7 @@ struct Linux_LeaderboardScoreUploaded_t {
     int32_t  m_nGlobalRankPrevious;
 };
 
-struct Linux_LeaderboardEntry_t {
+struct Host_LeaderboardEntry_t {
     uint64_t m_steamIDUser;
     int32_t  m_nGlobalRank;
     int32_t  m_nScore;
@@ -66,12 +80,27 @@ struct Linux_LeaderboardEntry_t {
 };
 #pragma pack(pop)
 
-// Helpers to invoke a native 64-bit Linux C++ virtual method by vtable index
+// Helpers to invoke a native 64-bit C++ virtual method by vtable index
 template <typename Ret, typename... Args>
 static inline Ret vcall(void* obj, size_t idx, Args... args) {
     auto** vt = *reinterpret_cast<void***>(obj);
     auto fn = reinterpret_cast<Ret (*)(void*, Args...)>(vt[idx]);
     return fn(obj, args...);
+}
+
+// Helper for virtual methods returning non-POD CSteamID (8B class with constructors):
+// Windows x64 MSVC ABI uses a hidden sret pointer in RDX; Linux x64 SysV ABI returns in RAX.
+template <typename... Args>
+static inline uint64_t vcall_csteamid(void* obj, size_t idx, Args... args) {
+#ifdef _WIN32
+    uint64_t out = 0;
+    auto** vt = *reinterpret_cast<void***>(obj);
+    auto fn = reinterpret_cast<uint64_t* (*)(void*, uint64_t*, Args...)>(vt[idx]);
+    fn(obj, &out, args...);
+    return out;
+#else
+    return vcall<uint64_t>(obj, idx, args...);
+#endif
 }
 
 using PFN_CreateInterface        = void* (*)(const char* pName, int* pReturnCode);
@@ -113,7 +142,44 @@ struct NativeSteam {
             return false;
         }
 
-        // Tell steamclient.so which Steam AppID we are (don't overwrite if Steam launched us)
+        // Tell steamclient which Steam AppID we are (don't overwrite if Steam launched us)
+#ifdef _WIN32
+        if (!std::getenv("SteamAppId"))  SetEnvironmentVariableA("SteamAppId", "460790");
+        if (!std::getenv("SteamGameId")) SetEnvironmentVariableA("SteamGameId", "460790");
+
+        std::vector<std::string> candidates;
+        if (const char* env_so = std::getenv("SCARBOROUGH_STEAMCLIENT"); env_so && env_so[0]) {
+            candidates.emplace_back(env_so);
+        }
+        for (const auto& reg_p : {
+                platform_win_reg_string(HKEY_CURRENT_USER, "Software\\Valve\\Steam\\ActiveProcess", "SteamClientDll64"),
+                platform_win_reg_string(HKEY_CURRENT_USER, "Software\\Valve\\Steam", "SteamPath"),
+                platform_win_reg_string(HKEY_LOCAL_MACHINE, "SOFTWARE\\WOW6432Node\\Valve\\Steam", "InstallPath") }) {
+            if (reg_p.empty()) continue;
+            if (reg_p.ends_with(".dll") || reg_p.ends_with(".DLL")) candidates.push_back(reg_p);
+            else candidates.push_back((std::filesystem::path(reg_p) / "steamclient64.dll").string());
+        }
+        candidates.emplace_back("C:\\Program Files (x86)\\Steam\\steamclient64.dll");
+        candidates.emplace_back("C:\\Program Files\\Steam\\steamclient64.dll");
+        candidates.emplace_back("steamclient64.dll");
+
+        std::string loaded_path;
+        for (const auto& p : candidates) {
+            if (p != "steamclient64.dll" && !std::filesystem::exists(p)) continue;
+            HMODULE hm = LoadLibraryExA(p.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+            if (hm) { so = static_cast<void*>(hm); loaded_path = p; break; }
+        }
+        if (!so) {
+            std::fprintf(stderr, "[scarborough steam] steamclient64.dll not found -> offline fallback\n");
+            return false;
+        }
+        auto get_sym = [&](const char* name) -> void* {
+            return reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(so), name));
+        };
+        auto close_lib = [&]() {
+            if (so) { FreeLibrary(static_cast<HMODULE>(so)); so = nullptr; }
+        };
+#else
         setenv("SteamAppId", "460790", 0);
         setenv("SteamGameId", "460790", 0);
 
@@ -141,14 +207,17 @@ struct NativeSteam {
             std::fprintf(stderr, "[scarborough steam] steamclient.so not found -> offline fallback\n");
             return false;
         }
+        auto get_sym = [&](const char* name) -> void* { return dlsym(so, name); };
+        auto close_lib = [&]() { if (so) { dlclose(so); so = nullptr; } };
+#endif
 
-        create_interface    = reinterpret_cast<PFN_CreateInterface>(dlsym(so, "CreateInterface"));
-        b_get_callback      = reinterpret_cast<PFN_Steam_BGetCallback>(dlsym(so, "Steam_BGetCallback"));
-        free_last_callback  = reinterpret_cast<PFN_Steam_FreeLastCallback>(dlsym(so, "Steam_FreeLastCallback"));
-        get_api_call_result = reinterpret_cast<PFN_Steam_GetAPICallResult>(dlsym(so, "Steam_GetAPICallResult"));
+        create_interface    = reinterpret_cast<PFN_CreateInterface>(get_sym("CreateInterface"));
+        b_get_callback      = reinterpret_cast<PFN_Steam_BGetCallback>(get_sym("Steam_BGetCallback"));
+        free_last_callback  = reinterpret_cast<PFN_Steam_FreeLastCallback>(get_sym("Steam_FreeLastCallback"));
+        get_api_call_result = reinterpret_cast<PFN_Steam_GetAPICallResult>(get_sym("Steam_GetAPICallResult"));
         if (!create_interface || !b_get_callback || !free_last_callback || !get_api_call_result) {
             std::fprintf(stderr, "[scarborough steam] Missing exports in %s -> offline fallback\n", loaded_path.c_str());
-            dlclose(so); so = nullptr;
+            close_lib();
             return false;
         }
 
@@ -156,7 +225,7 @@ struct NativeSteam {
         client = create_interface("SteamClient017", &rc);
         if (!client) {
             std::fprintf(stderr, "[scarborough steam] CreateInterface(SteamClient017) failed -> offline fallback\n");
-            dlclose(so); so = nullptr;
+            close_lib();
             return false;
         }
 
@@ -191,7 +260,7 @@ struct NativeSteam {
         }
 
         online = true;
-        uint64_t sid = vcall<uint64_t>(user, 2); // ISteamUser019::GetSteamID
+        uint64_t sid = vcall_csteamid(user, 2); // ISteamUser019::GetSteamID
         const char* persona = friends ? vcall<const char*>(friends, 0) : "Unknown";
         const char* lang = apps ? vcall<const char*>(apps, 4) : "english";
         uint32_t ach_cnt = stats ? vcall<uint32_t>(stats, 14) : 0; // GetNumAchievements
@@ -265,24 +334,25 @@ static uint32_t get_cb_scratch() {
     return g_cb_scratch_va;
 }
 
-// Marshal a Linux pack(4) Steam callback struct into Win32 pack(8) layout in guest memory
+// Marshal a host Steam callback struct into Win32 pack(8) layout in guest memory
 static uint32_t marshal_callback_to_win32(CpuCtx* ctx, int32_t id, const uint8_t* src, uint32_t src_len) {
     uint32_t dst_va = get_cb_scratch();
     uint8_t* dst = ctx->mem + dst_va;
     std::memset(dst, 0, 512);
 
-    if (id == 1101 && src_len >= sizeof(Linux_UserStatsReceived_t)) {
-        // UserStatsReceived_t: Linux(20B: u64@0, i32@8, u64@12) -> Win32(24B: u64@0, i32@8, pad@12, u64@16)
-        Linux_UserStatsReceived_t in{};
+#ifndef _WIN32
+    if (id == 1101 && src_len >= sizeof(Host_UserStatsReceived_t)) {
+        // UserStatsReceived_t: Linux pack(4) (20B) -> Win32 pack(8) (24B: u64@0, i32@8, pad@12, u64@16)
+        Host_UserStatsReceived_t in{};
         std::memcpy(&in, src, sizeof(in));
         wr64(ctx->mem, dst_va + 0,  in.m_nGameID);
         wr32(ctx->mem, dst_va + 8,  static_cast<uint32_t>(in.m_eResult));
         wr64(ctx->mem, dst_va + 16, in.m_steamIDUser);
         return dst_va;
     }
-    if (id == 1106 && src_len >= sizeof(Linux_LeaderboardScoreUploaded_t)) {
-        // LeaderboardScoreUploaded_t: Linux(28B) -> Win32(32B: u64 aligned to +8!)
-        Linux_LeaderboardScoreUploaded_t in{};
+    if (id == 1106 && src_len >= sizeof(Host_LeaderboardScoreUploaded_t)) {
+        // LeaderboardScoreUploaded_t: Linux pack(4) (28B) -> Win32 pack(8) (32B: u64 aligned to +8)
+        Host_LeaderboardScoreUploaded_t in{};
         std::memcpy(&in, src, sizeof(in));
         wr8 (ctx->mem, dst_va + 0,  in.m_bSuccess);
         wr64(ctx->mem, dst_va + 8,  in.m_hSteamLeaderboard);
@@ -292,11 +362,12 @@ static uint32_t marshal_callback_to_win32(CpuCtx* ctx, int32_t id, const uint8_t
         wr32(ctx->mem, dst_va + 28, static_cast<uint32_t>(in.m_nGlobalRankPrevious));
         return dst_va;
     }
+#else
+    (void)id;
+#endif
 
-    // All other callbacks Bayonetta uses (331 GameOverlayActivated_t, 1102 UserStatsStored_t,
-    // 1103 UserAchievementStored_t, 1104 LeaderboardFindResult_t, 1105 LeaderboardScoresDownloaded_t,
-    // 1331/1332 RemoteStorage async) have identical field offsets on pack(4) & pack(8)
-    // (only trailing struct-size padding differs, which our zeroed scratch handles automatically!).
+    // On Windows x64, steamclient64.dll already uses pack(8) matching Win32 guest structs directly.
+    // On Linux, all other Bayonetta callbacks share identical field offsets.
     uint32_t copy_n = std::min<uint32_t>(src_len, 4096u);
     if (src && copy_n > 0) std::memcpy(dst, src, copy_n);
     return dst_va;
@@ -347,11 +418,10 @@ template <uint32_t ArgBytes, uint64_t RetVal = 0>
 void steam_tc64(CpuCtx* ctx) { ret_stdcall64(ctx, ArgBytes, RetVal); }
 
 static std::string offline_save_dir() {
-    const char* home = std::getenv("HOME");
-    std::string d = std::string(home ? home : "/tmp") + "/.local/share/scarborough/steam_saves";
+    auto d = platform_data_dir() / "steam_saves";
     std::error_code ec;
     std::filesystem::create_directories(d, ec);
-    return d;
+    return d.string();
 }
 
 static inline uint32_t return_csteamid_msvc(CpuCtx* ctx, uint64_t id, uint32_t extra_arg_bytes = 0) {
@@ -377,7 +447,7 @@ void su_BLoggedOn(CpuCtx* ctx) {
     ret_stdcall(ctx, 0, r);
 }
 void su_GetSteamID(CpuCtx* ctx) {
-    uint64_t id = g_steam.online ? vcall<uint64_t>(g_steam.user, 2) : 76561198000000001ull;
+    uint64_t id = g_steam.online ? vcall_csteamid(g_steam.user, 2) : 76561198000000001ull;
     return_csteamid_msvc(ctx, id);
 }
 void su_GetUserDataFolder(CpuCtx* ctx) {
@@ -436,7 +506,7 @@ void sf_GetFriendCount(CpuCtx* ctx) {
 void sf_GetFriendByIndex(CpuCtx* ctx) {
     // MSVC hidden sret = arg0, iFriend = arg1, iFriendFlags = arg2
     int32_t idx = argi32(ctx, 1), flags = argi32(ctx, 2);
-    uint64_t id = (g_steam.online && g_steam.friends) ? vcall<uint64_t>(g_steam.friends, 4, idx, flags) : 0ull;
+    uint64_t id = (g_steam.online && g_steam.friends) ? vcall_csteamid(g_steam.friends, 4, idx, flags) : 0ull;
     return_csteamid_msvc(ctx, id, 8);
 }
 void sf_GetFriendPersonaName(CpuCtx* ctx) {
@@ -718,10 +788,10 @@ void sustat_GetDownloadedLeaderboardEntry(CpuCtx* ctx) {
     int32_t* details = static_cast<int32_t*>(arg_ptr(ctx, 4));
     int32_t max_det = argi32(ctx, 5);
     if (g_steam.online && out_entry_va) {
-        Linux_LeaderboardEntry_t le{};
+        Host_LeaderboardEntry_t le{};
         bool ok = vcall<bool>(g_steam.stats, 30, entries, idx, &le, details, max_det);
         if (ok) {
-            // Marshal Linux pack(4) (28B) -> Win32 pack(8) (32B: m_hUGC aligned to +24!)
+            // Marshal host entry -> Win32 pack(8) (32B: m_hUGC aligned to +24)
             wr64(ctx->mem, out_entry_va + 0,  le.m_steamIDUser);
             wr32(ctx->mem, out_entry_va + 8,  static_cast<uint32_t>(le.m_nGlobalRank));
             wr32(ctx->mem, out_entry_va + 12, static_cast<uint32_t>(le.m_nScore));
@@ -1238,7 +1308,7 @@ void steam_RunCallbacks(CpuCtx* ctx) {
         // Offline fallback: synthesize UserStatsReceived_t once after RequestCurrentStats()
         if (g_offline_stats_pending) {
             g_offline_stats_pending = false;
-            Linux_UserStatsReceived_t payload{ BAYONETTA_APPID, 1 /*k_EResultOK*/, 76561198000000001ull };
+            Host_UserStatsReceived_t payload{ BAYONETTA_APPID, 1 /*k_EResultOK*/, 76561198000000001ull };
             uint32_t pva = marshal_callback_to_win32(ctx, 1101, reinterpret_cast<const uint8_t*>(&payload), sizeof(payload));
             std::vector<uint32_t> targets;
             {
@@ -1254,9 +1324,9 @@ void steam_RunCallbacks(CpuCtx* ctx) {
     CallbackMsg_t msg{};
     while (g_steam.b_get_callback(g_steam.pipe, &msg)) {
         if (msg.m_iCallback == 703 && msg.m_pubParam &&
-            msg.m_cubParam >= static_cast<int32_t>(sizeof(Linux_SteamAPICallCompleted_t))) {
+            msg.m_cubParam >= static_cast<int32_t>(sizeof(Host_SteamAPICallCompleted_t))) {
             // SteamAPICallCompleted_t -> dispatch to matching CCallResult(s)
-            Linux_SteamAPICallCompleted_t comp{};
+            Host_SteamAPICallCompleted_t comp{};
             std::memcpy(&comp, msg.m_pubParam, sizeof(comp));
 
             std::vector<uint32_t> targets;

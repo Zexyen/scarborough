@@ -4,7 +4,17 @@
 #include <cstring>
 #include <fstream>
 #include <mutex>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <sys/mman.h>
+#endif
 
 namespace scarborough {
 
@@ -71,12 +81,21 @@ GuestMemory& get_memory() {
 bool GuestMemory::init() {
     if (base) return true;
     // Reserve full 4 GiB 32-bit virtual address space (zero physical RAM until committed)
+#ifdef _WIN32
+    void* p = VirtualAlloc(nullptr, static_cast<SIZE_T>(1ULL << 32), MEM_RESERVE, PAGE_NOACCESS);
+    if (!p) {
+        std::fprintf(stderr, "[scarborough] VirtualAlloc 4GiB guest arena failed (err=%lu)\n",
+                     static_cast<unsigned long>(GetLastError()));
+        return false;
+    }
+#else
     void* p = mmap(nullptr, 1ULL << 32, PROT_NONE,
                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (p == MAP_FAILED) {
         std::perror("mmap 4GiB guest arena failed");
         return false;
     }
+#endif
     base = static_cast<uint8_t*>(p);
 
     // Commit minimal PEB page at 0x7FFE0000
@@ -96,7 +115,11 @@ bool GuestMemory::init() {
 
 void GuestMemory::shutdown() {
     if (base) {
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
         munmap(base, 1ULL << 32);
+#endif
         base = nullptr;
     }
 }
@@ -105,10 +128,18 @@ bool GuestMemory::commit(uint32_t addr, uint32_t size) {
     uint32_t aligned_addr = addr & ~0xFFFu;
     uint32_t end_addr = (addr + size + 0xFFFu) & ~0xFFFu;
     if (end_addr <= aligned_addr) return true;
+#ifdef _WIN32
+    if (!VirtualAlloc(base + aligned_addr, static_cast<SIZE_T>(end_addr - aligned_addr), MEM_COMMIT, PAGE_READWRITE)) {
+        std::fprintf(stderr, "[scarborough] VirtualAlloc commit failed at 0x%08x (err=%lu)\n",
+                     aligned_addr, static_cast<unsigned long>(GetLastError()));
+        return false;
+    }
+#else
     if (mprotect(base + aligned_addr, end_addr - aligned_addr, PROT_READ | PROT_WRITE) != 0) {
         std::perror("mprotect commit failed");
         return false;
     }
+#endif
     return true;
 }
 

@@ -1,0 +1,60 @@
+name: Build (Windows x64 & Linux x64)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  windows-msvc:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Rust static recompiler (scarborough-recomp.exe)
+        working-directory: tools/recomp
+        run: cargo build --release
+
+      - name: Configure CMake (MSVC + vcpkg manifest)
+        shell: pwsh
+        run: |
+          cmake -B build `
+            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            -DSCARBOROUGH_CHECK_RUNTIME=ON
+
+      - name: Build Launcher & Runtime Link Check (Release)
+        shell: pwsh
+        run: |
+          cmake --build build --config Release --target scarborough-launcher scarborough-runtime-check --parallel
+
+  linux-clang:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang ninja-build cmake pkg-config \
+            libvulkan-dev glslang-dev libshaderc-dev \
+            libfreetype-dev libpng-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev \
+            libwayland-dev libxkbcommon-dev libdbus-1-dev libasound2-dev libpulse-dev libudev-dev
+          # Build SDL3 from source if not packaged in ubuntu-24.04
+          if ! pkg-config --exists sdl3; then
+            git clone --depth 1 --branch release-3.2.8 https://github.com/libsdl-org/SDL.git /tmp/sdl3
+            cmake -S /tmp/sdl3 -B /tmp/sdl3/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF
+            cmake --build /tmp/sdl3/build --parallel
+            sudo cmake --install /tmp/sdl3/build
+          fi
+
+      - name: Build Rust static recompiler (scarborough-recomp)
+        working-directory: tools/recomp
+        run: cargo build --release
+
+      - name: Configure & Build Launcher & Runtime Link Check
+        run: |
+          cmake -B build -G Ninja -DCMAKE_CXX_COMPILER=clang++ -DSCARBOROUGH_CHECK_RUNTIME=ON
+          cmake --build build --target scarborough-launcher scarborough-runtime-check -j$(nproc)

@@ -51,12 +51,10 @@ void imm_ImmNotifyIME(CpuCtx* ctx)      { ret_stdcall(ctx, 16, 1); }
 // SHELL32
 void shell_SHGetSpecialFolderPathA(CpuCtx* ctx) {
     uint32_t dst_va = arg32(ctx, 1);
-    const char* home = std::getenv("HOME");
-    std::string dir = std::string(home ? home : "/tmp") + "/.local/share/scarborough/saves";
+    std::filesystem::path dir = platform_data_dir() / "saves";
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
-    std::string win_dir = "Z:" + dir;
-    for (char& c : win_dir) if (c == '/') c = '\\';
+    std::string win_dir = platform_to_guest_win_path(dir.string());
     if (dst_va) std::strcpy(reinterpret_cast<char*>(ctx->mem + dst_va), win_dir.c_str());
     ret_stdcall(ctx, 16, 1);
 }
@@ -135,7 +133,12 @@ template <uint32_t ArgBytes, uint32_t RetVal = 0>
 void stub_stdcall(CpuCtx* ctx) { ret_stdcall(ctx, ArgBytes, RetVal); }
 
 void ws_htons(CpuCtx* ctx) { uint16_t v = static_cast<uint16_t>(arg32(ctx, 0)); ret_stdcall(ctx, 4, static_cast<uint16_t>((v << 8) | (v >> 8))); }
-void ws_htonl(CpuCtx* ctx) { uint32_t v = arg32(ctx, 0); ret_stdcall(ctx, 4, __builtin_bswap32(v)); }
+void ws_htonl(CpuCtx* ctx) {
+    uint32_t v = arg32(ctx, 0);
+    uint32_t swapped = ((v & 0x000000FFu) << 24) | ((v & 0x0000FF00u) << 8) |
+                       ((v & 0x00FF0000u) >> 8)  | ((v & 0xFF000000u) >> 24);
+    ret_stdcall(ctx, 4, swapped);
+}
 
 } // namespace
 

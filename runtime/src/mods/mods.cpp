@@ -127,11 +127,7 @@ constexpr int kNumAccessories = static_cast<int>(sizeof(kAccessories) / sizeof(k
 // ============================================================================
 
 std::string get_settings_path() {
-    const char* home = std::getenv("HOME");
-    std::string dir = std::string(home ? home : "/tmp") + "/.config/scarborough";
-    std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
-    return dir + "/settings.ini";
+    return (platform_config_dir() / "settings.ini").string();
 }
 
 void save_settings() {
@@ -233,6 +229,14 @@ void build_font_atlas() {
     }
 
     const char* candidates[] = {
+#ifdef _WIN32
+        "C:\\Windows\\Fonts\\georgiab.ttf",
+        "C:\\Windows\\Fonts\\timesbd.ttf",
+        "C:\\Windows\\Fonts\\palab.ttf",
+        "C:\\Windows\\Fonts\\cambriab.ttf",
+        "C:\\Windows\\Fonts\\georgia.ttf",
+        "C:\\Windows\\Fonts\\arialbd.ttf",
+#else
         "/usr/share/fonts/liberation/LiberationSerif-Bold.ttf",
         "/usr/share/fonts/liberation/LiberationSerif-Regular.ttf",
         "/usr/share/fonts/TTF/DejaVuSerif-Bold.ttf",
@@ -240,6 +244,7 @@ void build_font_atlas() {
         "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf",
         "/usr/share/fonts/noto/NotoSerif-Bold.ttf",
         "/usr/share/fonts/liberation/LiberationSans-Bold.ttf",
+#endif
     };
 
     FT_Face face = nullptr;

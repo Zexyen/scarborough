@@ -1,6 +1,8 @@
 #include "shader_sm3.h"
+#include "scarborough/platform.h"
 
 #include <shaderc/shaderc.hpp>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -54,7 +56,7 @@ std::string write_mask_str(uint32_t dst) {
 int mask_count(uint32_t dst) {
     uint32_t m = (dst >> 16) & 0xFu;
     if (m == 0) return 4;
-    return __builtin_popcount(m);
+    return std::popcount(m);
 }
 
 std::string swizzle_str(uint32_t src, uint32_t dst_mask = 0xFu) {
@@ -185,12 +187,7 @@ uint64_t fnv1a_64(const void* data, size_t len, uint64_t seed = 1469598103934665
 
 std::filesystem::path get_spirv_cache_dir() {
     static std::filesystem::path dir = []() {
-        const char* xdg = std::getenv("XDG_CACHE_HOME");
-        const char* home = std::getenv("HOME");
-        std::filesystem::path base = (xdg && xdg[0]) ? std::filesystem::path(xdg)
-                                   : (home && home[0]) ? (std::filesystem::path(home) / ".cache")
-                                   : std::filesystem::path("/tmp");
-        std::filesystem::path d = base / "scarborough" / "spirv";
+        std::filesystem::path d = platform_cache_dir() / "spirv";
         std::error_code ec;
         std::filesystem::create_directories(d, ec);
         return d;

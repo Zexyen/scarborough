@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstring>
 #include <algorithm>
+#include <bit>
 #include <limits>
 
 namespace scarborough {
@@ -169,7 +170,7 @@ static inline uint16_t pop16(CpuCtx* __restrict ctx) {
 // ---------------- EFLAGS Helpers ----------------
 
 static inline uint8_t parity8(uint8_t v) {
-    return static_cast<uint8_t>(!__builtin_parity(static_cast<unsigned>(v)));
+    return static_cast<uint8_t>((std::popcount(v) & 1) == 0);
 }
 
 static inline uint32_t pack_eflags(const CpuCtx* __restrict ctx) {

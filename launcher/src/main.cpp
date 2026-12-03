@@ -1,9 +1,19 @@
 // ============================================================================
-// Scarborough — Patch-Only Native Linux Launcher
+// Scarborough — Patch-Only Native Launcher (Linux & Windows)
 // Matches docs/design/launcher-mockups.html (Smoke-crimson fog, rising embers,
 // Umbran seal progress ring, crimson pennant cursor, zero game settings).
 // All graphics, fixes, and BayoHook settings live natively inside the game.
 // ============================================================================
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 #include <SDL3/SDL.h>
 #include <ft2build.h>
@@ -27,9 +37,12 @@
 #include <thread>
 #include <vector>
 
+#ifndef _WIN32
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -37,6 +50,16 @@ namespace {
 
 constexpr int WIN_W = 1280;
 constexpr int WIN_H = 800;
+
+FILE* open_file_path(const fs::path& path, const char* mode) {
+#ifdef _WIN32
+    std::wstring wmode;
+    for (const char* p = mode; *p; ++p) wmode.push_back(static_cast<wchar_t>(*p));
+    return _wfopen(path.c_str(), wmode.c_str());
+#else
+    return std::fopen(path.c_str(), mode);
+#endif
+}
 
 // ============================================================================
 // PNG Loader (libpng -> SDL_Texture / SDL_Surface)
@@ -49,7 +72,7 @@ struct RgbaImage {
 };
 
 bool load_png_rgba(const fs::path& path, RgbaImage& out) {
-    FILE* fp = std::fopen(path.c_str(), "rb");
+    FILE* fp = open_file_path(path, "rb");
     if (!fp) return false;
 
     uint8_t sig[8]{};
@@ -105,7 +128,7 @@ bool load_png_rgba(const fs::path& path, RgbaImage& out) {
 }
 
 bool save_png_rgba(const fs::path& path, int w, int h, const uint8_t* rgba, int pitch) {
-    FILE* fp = std::fopen(path.c_str(), "wb");
+    FILE* fp = open_file_path(path, "wb");
     if (!fp) return false;
     png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
     png_infop info = png ? png_create_info_struct(png) : nullptr;
@@ -477,9 +500,37 @@ struct ValidationResult {
     bool can_build() const { return exe_ok && data_ok && tools_ok; }
 };
 
+#ifdef _WIN32
+std::string win_reg_string(HKEY root, const char* subkey, const char* value_name) {
+    char buf[1024]{};
+    DWORD sz = sizeof(buf);
+    DWORD type = 0;
+    if (RegGetValueA(root, subkey, value_name, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
+                     &type, buf, &sz) == ERROR_SUCCESS && sz > 1) {
+        return std::string(buf);
+    }
+    return {};
+}
+#endif
+
 fs::path get_launcher_config_path() {
-    const char* home = std::getenv("HOME");
-    fs::path dir = fs::path(home ? home : "/tmp") / ".config" / "scarborough";
+    fs::path dir;
+#ifdef _WIN32
+    if (const char* appdata = std::getenv("APPDATA"); appdata && appdata[0]) {
+        dir = fs::path(appdata) / "scarborough";
+    } else if (const char* up = std::getenv("USERPROFILE"); up && up[0]) {
+        dir = fs::path(up) / "AppData" / "Roaming" / "scarborough";
+    } else {
+        dir = fs::current_path() / "scarborough_config";
+    }
+#else
+    if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg && xdg[0]) {
+        dir = fs::path(xdg) / "scarborough";
+    } else {
+        const char* home = std::getenv("HOME");
+        dir = fs::path(home ? home : "/tmp") / ".config" / "scarborough";
+    }
+#endif
     std::error_code ec;
     fs::create_directories(dir, ec);
     return dir / "launcher.ini";
@@ -494,28 +545,49 @@ std::string load_saved_game_dir() {
     std::ifstream f(get_launcher_config_path());
     std::string line;
     while (std::getline(f, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
         if (line.rfind("game_dir=", 0) == 0) return line.substr(9);
     }
     return {};
 }
 
 std::string detect_steam_bayonetta_dir() {
+    std::error_code ec;
     std::string saved = load_saved_game_dir();
-    if (!saved.empty() && fs::exists(fs::path(saved) / "Bayonetta.exe")) return saved;
+    if (!saved.empty() && fs::exists(fs::path(saved) / "Bayonetta.exe", ec)) return saved;
 
+    std::vector<fs::path> steam_roots;
+    std::vector<fs::path> candidates;
+
+#ifdef _WIN32
+    auto add_steam_root = [&](const std::string& p) {
+        if (!p.empty()) {
+            fs::path root(p);
+            steam_roots.push_back(root);
+            candidates.push_back(root / "steamapps" / "common" / "Bayonetta");
+        }
+    };
+    add_steam_root(win_reg_string(HKEY_CURRENT_USER, "Software\\Valve\\Steam", "SteamPath"));
+    add_steam_root(win_reg_string(HKEY_LOCAL_MACHINE, "SOFTWARE\\WOW6432Node\\Valve\\Steam", "InstallPath"));
+    add_steam_root(win_reg_string(HKEY_LOCAL_MACHINE, "SOFTWARE\\Valve\\Steam", "InstallPath"));
+    add_steam_root("C:\\Program Files (x86)\\Steam");
+    add_steam_root("C:\\Program Files\\Steam");
+#else
     const char* home = std::getenv("HOME");
     std::string h = home ? home : "";
-    std::vector<fs::path> candidates = {
-        fs::path(h) / ".local/share/Steam/steamapps/common/Bayonetta",
-        fs::path(h) / ".steam/steam/steamapps/common/Bayonetta",
-        fs::path(h) / ".var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common/Bayonetta",
+    steam_roots = {
+        fs::path(h) / ".local/share/Steam",
+        fs::path(h) / ".steam/steam",
+        fs::path(h) / ".var/app/com.valvesoftware.Steam/.local/share/Steam",
     };
+    for (const auto& sr : steam_roots) {
+        candidates.push_back(sr / "steamapps/common/Bayonetta");
+    }
+#endif
 
     // Also parse Steam libraryfolders.vdf for secondary Steam library drives
-    for (const fs::path& vdf : {
-            fs::path(h) / ".local/share/Steam/steamapps/libraryfolders.vdf",
-            fs::path(h) / ".steam/steam/steamapps/libraryfolders.vdf" }) {
-        std::ifstream f(vdf);
+    for (const fs::path& sr : steam_roots) {
+        std::ifstream f(sr / "steamapps" / "libraryfolders.vdf");
         std::string line;
         while (std::getline(f, line)) {
             auto p = line.find("\"path\"");
@@ -523,21 +595,56 @@ std::string detect_steam_bayonetta_dir() {
             auto q1 = line.find('"', p + 6);
             auto q2 = (q1 != std::string::npos) ? line.find('"', q1 + 1) : std::string::npos;
             if (q1 != std::string::npos && q2 != std::string::npos && q2 > q1 + 1) {
-                candidates.push_back(fs::path(line.substr(q1 + 1, q2 - q1 - 1)) / "steamapps/common/Bayonetta");
+                std::string raw = line.substr(q1 + 1, q2 - q1 - 1);
+                std::string unescaped;
+                unescaped.reserve(raw.size());
+                for (size_t i = 0; i < raw.size(); ++i) {
+                    if (raw[i] == '\\' && i + 1 < raw.size() && raw[i + 1] == '\\') {
+                        unescaped.push_back('\\');
+                        ++i;
+                    } else {
+                        unescaped.push_back(raw[i]);
+                    }
+                }
+                candidates.push_back(fs::path(unescaped) / "steamapps" / "common" / "Bayonetta");
             }
         }
     }
 
     for (const auto& c : candidates) {
-        std::error_code ec;
         if (fs::exists(c / "Bayonetta.exe", ec)) return c.string();
     }
     return candidates.empty() ? "" : candidates[0].string();
 }
 
 bool cmd_exists(const char* name) {
+#ifdef _WIN32
+    std::string cmd = std::string("where ") + name + " >nul 2>&1";
+#else
     std::string cmd = std::string("command -v ") + name + " >/dev/null 2>&1";
+#endif
     return std::system(cmd.c_str()) == 0;
+}
+
+fs::path find_game_binary(const fs::path& root) {
+    std::error_code ec;
+#ifdef _WIN32
+    std::vector<fs::path> locs = {
+        root / "build" / "Release" / "scarborough.exe",
+        root / "build" / "scarborough.exe",
+        root / "build" / "RelWithDebInfo" / "scarborough.exe",
+        root / "scarborough.exe",
+    };
+#else
+    std::vector<fs::path> locs = {
+        root / "build" / "scarborough",
+        root / "scarborough",
+    };
+#endif
+    for (const auto& p : locs) {
+        if (fs::exists(p, ec)) return p;
+    }
+    return locs[0];
 }
 
 ValidationResult validate_setup(const std::string& game_dir, const fs::path& project_root) {
@@ -604,7 +711,34 @@ ValidationResult validate_setup(const std::string& game_dir, const fs::path& pro
     // 4. Toolchain + Steamworks check
     bool has_cargo = cmd_exists("cargo");
     bool has_cmake = cmd_exists("cmake");
-    bool has_cxx   = cmd_exists("clang++") || cmd_exists("g++");
+#ifdef _WIN32
+    bool has_vs = fs::exists("C:\\Program Files (x86)\\Microsoft Visual Studio\\Installer\\vswhere.exe", ec) ||
+                  fs::exists("C:\\Program Files\\Microsoft Visual Studio\\2022", ec) ||
+                  fs::exists("C:\\Program Files\\Microsoft Visual Studio\\18", ec) ||
+                  fs::exists("C:\\Program Files (x86)\\Microsoft Visual Studio\\2022", ec);
+    bool has_cxx = has_vs || cmd_exists("cl") || cmd_exists("clang-cl") || cmd_exists("clang++") || cmd_exists("g++");
+    r.tools_ok = has_cargo && has_cmake && has_cxx;
+    if (r.tools_ok) {
+        r.tools_msg = "Build toolchain ready (cargo, cmake, MSVC / C++20)";
+    } else {
+        r.tools_msg = "Missing build tools (need cargo, cmake, Visual Studio C++ or Clang)";
+    }
+
+    bool steam_found = false;
+    std::string active_dll = win_reg_string(HKEY_CURRENT_USER, "Software\\Valve\\Steam\\ActiveProcess", "SteamClientDll64");
+    if (!active_dll.empty() && fs::exists(active_dll, ec)) steam_found = true;
+    std::string steam_path = win_reg_string(HKEY_CURRENT_USER, "Software\\Valve\\Steam", "SteamPath");
+    if (!steam_found && !steam_path.empty() && fs::exists(fs::path(steam_path) / "steamclient64.dll", ec)) steam_found = true;
+    if (!steam_found && fs::exists("C:\\Program Files (x86)\\Steam\\steamclient64.dll", ec)) steam_found = true;
+    if (steam_found) {
+        r.steam_ok = true;
+        r.steam_msg = "Native 64-bit Steamworks client detected (achievements & cloud ready)";
+    } else {
+        r.steam_ok = false;
+        r.steam_msg = "steamclient64.dll not found (offline save fallback ready)";
+    }
+#else
+    bool has_cxx = cmd_exists("clang++") || cmd_exists("g++");
     r.tools_ok = has_cargo && has_cmake && has_cxx;
     if (r.tools_ok) {
         r.tools_msg = "Build toolchain ready (cargo, cmake, C++20 compiler)";
@@ -622,18 +756,31 @@ ValidationResult validate_setup(const std::string& game_dir, const fs::path& pro
         r.steam_ok = false;
         r.steam_msg = "Steamworks SDK library not found (offline save fallback ready)";
     }
+#endif
 
     return r;
 }
 
 fs::path find_project_root(const char* argv0) {
     std::error_code ec;
-    fs::path p = fs::weakly_canonical(fs::path(argv0 ? argv0 : "."), ec).parent_path();
-    for (int i = 0; i < 4; ++i) {
+    fs::path p;
+#ifdef _WIN32
+    char mod_path[MAX_PATH]{};
+    if (GetModuleFileNameA(nullptr, mod_path, MAX_PATH) > 0) {
+        p = fs::path(mod_path).parent_path();
+    } else {
+        p = fs::weakly_canonical(fs::path(argv0 ? argv0 : "."), ec).parent_path();
+    }
+#else
+    p = fs::weakly_canonical(fs::path(argv0 ? argv0 : "."), ec).parent_path();
+#endif
+    for (int i = 0; i < 6; ++i) {
         if (fs::exists(p / "CMakeLists.txt", ec) && fs::exists(p / "tools/recomp/Cargo.toml", ec)) {
             return p;
         }
-        p = p.parent_path();
+        fs::path next = p.parent_path();
+        if (next == p) break;
+        p = next;
     }
     if (fs::exists(fs::current_path() / "CMakeLists.txt", ec)) return fs::current_path();
     return fs::current_path();
@@ -665,6 +812,69 @@ struct BuildState {
 
 bool run_shell_command_streamed(const std::string& cmd, BuildState& st,
                                 std::function<void(const std::string&)> on_line) {
+#ifdef _WIN32
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE hRead = nullptr, hWrite = nullptr;
+    if (!CreatePipe(&hRead, &hWrite, &sa, 0)) return false;
+    SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOA si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = hWrite;
+    si.hStdError  = hWrite;
+    si.hStdInput  = GetStdHandle(STD_INPUT_HANDLE);
+
+    PROCESS_INFORMATION pi{};
+    std::string full_cmd = "cmd.exe /c \"" + cmd + "\"";
+    std::vector<char> cmd_buf(full_cmd.begin(), full_cmd.end());
+    cmd_buf.push_back('\0');
+
+    BOOL ok = CreateProcessA(nullptr, cmd_buf.data(), nullptr, nullptr, TRUE,
+                             CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    CloseHandle(hWrite);
+    if (!ok) {
+        CloseHandle(hRead);
+        return false;
+    }
+
+    std::string pending;
+    char chunk[1024];
+    DWORD got = 0;
+    while (ReadFile(hRead, chunk, sizeof(chunk), &got, nullptr) && got > 0) {
+        pending.append(chunk, got);
+        size_t nl = 0;
+        while ((nl = pending.find('\n')) != std::string::npos) {
+            std::string line = pending.substr(0, nl);
+            pending.erase(0, nl + 1);
+            while (!line.empty() && line.back() == '\r') line.pop_back();
+            if (!line.empty()) {
+                st.push_log(line);
+                if (on_line) on_line(line);
+            }
+        }
+        if (st.cancel_req.load()) {
+            TerminateProcess(pi.hProcess, 1);
+            break;
+        }
+    }
+    if (!pending.empty()) {
+        while (!pending.empty() && (pending.back() == '\r' || pending.back() == '\n')) pending.pop_back();
+        if (!pending.empty()) {
+            st.push_log(pending);
+            if (on_line) on_line(pending);
+        }
+    }
+    CloseHandle(hRead);
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD exit_code = 1;
+    GetExitCodeProcess(pi.hProcess, &exit_code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return exit_code == 0 && !st.cancel_req.load();
+#else
     int pipefd[2]{};
     if (pipe(pipefd) != 0) return false;
     pid_t pid = fork();
@@ -696,6 +906,7 @@ bool run_shell_command_streamed(const std::string& cmd, BuildState& st,
     int status = 0;
     waitpid(pid, &status, 0);
     return WIFEXITED(status) && WEXITSTATUS(status) == 0 && !st.cancel_req.load();
+#endif
 }
 
 void run_patch_pipeline(const fs::path& root, const std::string& game_dir, BuildState& st) {
@@ -734,7 +945,11 @@ void run_patch_pipeline(const fs::path& root, const std::string& game_dir, Build
     set_stage(1, 0.12f, "BUILDING LIFTER", "cargo --release");
 
     // Stage II: Build Rust static recompiler
+#ifdef _WIN32
+    std::string cmd_recomp = "cd /d \"" + (root / "tools" / "recomp").string() + "\" && cargo build --release";
+#else
     std::string cmd_recomp = "cd '" + (root / "tools/recomp").string() + "' && cargo build --release";
+#endif
     if (!run_shell_command_streamed(cmd_recomp, st, [&](const std::string&) {
         std::lock_guard<std::mutex> lk(st.mtx);
         st.progress = std::min(0.24f, st.progress + 0.006f);
@@ -747,10 +962,15 @@ void run_patch_pipeline(const fs::path& root, const std::string& game_dir, Build
     set_stage(2, 0.28f, "LIFTING EXE", "Bayonetta.exe");
 
     // Stage III: Lift Bayonetta.exe -> generated/ (128 C++20 shards)
-    fs::path recomp_bin = root / "tools/recomp/target/release/scarborough-recomp";
     fs::path exe_path = fs::path(game_dir) / "Bayonetta.exe";
     fs::path gen_dir = root / "generated";
+#ifdef _WIN32
+    fs::path recomp_bin = root / "tools" / "recomp" / "target" / "release" / "scarborough-recomp.exe";
+    std::string cmd_lift = "\"" + recomp_bin.string() + "\" lift \"" + exe_path.string() + "\" \"" + gen_dir.string() + "\" 128";
+#else
+    fs::path recomp_bin = root / "tools/recomp/target/release/scarborough-recomp";
     std::string cmd_lift = "'" + recomp_bin.string() + "' lift '" + exe_path.string() + "' '" + gen_dir.string() + "' 128";
+#endif
     if (!run_shell_command_streamed(cmd_lift, st, [&](const std::string& line) {
         std::lock_guard<std::mutex> lk(st.mtx);
         if (line.find("functions") != std::string::npos) st.stage_subs[2] = "46,764 functions";
@@ -763,11 +983,32 @@ void run_patch_pipeline(const fs::path& root, const std::string& game_dir, Build
     }
     set_stage(3, 0.54f, "COMPILING", "configuring...");
 
-    // Stage IV: CMake configure & compile native Linux binary
+    // Stage IV: CMake configure & compile native binary
+#ifdef _WIN32
+    std::string toolchain_flag;
+    std::error_code ec;
+    auto check_vcpkg = [&](const fs::path& vp) {
+        if (!toolchain_flag.empty()) return;
+        fs::path tc = vp / "scripts" / "buildsystems" / "vcpkg.cmake";
+        if (fs::exists(tc, ec)) {
+            toolchain_flag = "-DCMAKE_TOOLCHAIN_FILE=\"" + tc.string() + "\" ";
+        }
+    };
+    if (const char* vr = std::getenv("VCPKG_ROOT"); vr && vr[0]) check_vcpkg(fs::path(vr));
+    check_vcpkg("C:\\vcpkg");
+    check_vcpkg(root / "vcpkg");
+
+    bool use_ninja = cmd_exists("ninja") && (cmd_exists("cl") || cmd_exists("clang-cl"));
+    std::string gen_flag = use_ninja ? "-G Ninja -DCMAKE_BUILD_TYPE=Release " : "";
+    std::string cmd_build = "cd /d \"" + root.string() + "\" && cmake -B build " + gen_flag + toolchain_flag +
+                            "&& cmake --build build --config Release --target scarborough --parallel";
+    int msbuild_shards = 0;
+#else
     std::string gen_flag = cmd_exists("ninja") ? "-G Ninja " : "";
     std::string cxx_flag = cmd_exists("clang++") ? "-DCMAKE_CXX_COMPILER=clang++ " : "";
     std::string cmd_build = "cd '" + root.string() + "' && cmake -B build " + gen_flag + cxx_flag +
                             "&& cmake --build build --target scarborough -j$(nproc)";
+#endif
     if (!run_shell_command_streamed(cmd_build, st, [&](const std::string& line) {
         // Parse Ninja "[41/145] ..." progress lines
         int cur = 0, tot = 0;
@@ -777,6 +1018,15 @@ void run_patch_pipeline(const fs::path& root, const std::string& game_dir, Build
             st.progress = 0.54f + frac * 0.45f;
             st.stage_subs[3] = std::to_string(cur) + " of " + std::to_string(tot) + " modules";
         }
+#ifdef _WIN32
+        else if (line.find("recomp_") != std::string::npos && line.find(".cpp") != std::string::npos) {
+            ++msbuild_shards;
+            std::lock_guard<std::mutex> lk(st.mtx);
+            float frac = std::min(1.0f, static_cast<float>(msbuild_shards) / 145.0f);
+            st.progress = 0.54f + frac * 0.45f;
+            st.stage_subs[3] = std::to_string(msbuild_shards) + " of 145 modules";
+        }
+#endif
     })) {
         st.push_log("[error] Native C++20 compilation failed.");
         std::lock_guard<std::mutex> lk(st.mtx);
@@ -784,14 +1034,15 @@ void run_patch_pipeline(const fs::path& root, const std::string& game_dir, Build
         return;
     }
 
-    st.push_log("[done] Native Linux binary built: build/scarborough");
+    fs::path built_bin = find_game_binary(root);
+    st.push_log("[done] Native binary built: " + built_bin.filename().string());
     st.push_log("[done] Ready to play! Press F1 or Tab in Options for Scarborough settings.");
     {
         std::lock_guard<std::mutex> lk(st.mtx);
         st.stage = 4;
         st.progress = 1.0f;
         st.stage_label = "READY";
-        st.stage_subs[3] = "build/scarborough";
+        st.stage_subs[3] = built_bin.filename().string();
         st.running = false;
         st.finished = true;
         st.succeeded = true;
@@ -799,6 +1050,19 @@ void run_patch_pipeline(const fs::path& root, const std::string& game_dir, Build
 }
 
 void launch_game_detached(const fs::path& game_bin, const std::string& game_dir) {
+#ifdef _WIN32
+    std::string cmd = "\"" + game_bin.string() + "\" --game-dir \"" + game_dir + "\"";
+    std::vector<char> cmd_buf(cmd.begin(), cmd.end());
+    cmd_buf.push_back('\0');
+    STARTUPINFOA si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (CreateProcessA(nullptr, cmd_buf.data(), nullptr, nullptr, FALSE,
+                       DETACHED_PROCESS, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+#else
     pid_t pid = fork();
     if (pid == 0) {
         setsid();
@@ -806,6 +1070,7 @@ void launch_game_detached(const fs::path& game_bin, const std::string& game_dir)
         execl(bin_s.c_str(), bin_s.c_str(), "--game-dir", game_dir.c_str(), nullptr);
         _exit(127);
     }
+#endif
 }
 
 // ============================================================================
@@ -851,7 +1116,7 @@ int main(int argc, char** argv) {
     }
 
     fs::path root = find_project_root(argc > 0 ? argv[0] : ".");
-    fs::path game_bin = root / "build" / "scarborough";
+    fs::path game_bin = find_game_binary(root);
 
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         std::fprintf(stderr, "[scarborough-launcher] SDL_Init failed: %s\n", SDL_GetError());
@@ -900,20 +1165,42 @@ int main(int argc, char** argv) {
     FontAtlas f_serif_bold{}, f_serif{}, f_sans{}, f_mono{};
     if (ft) {
         f_serif_bold.build(ren, ft, {
+#ifdef _WIN32
+            "C:\\Windows\\Fonts\\georgiab.ttf",
+            "C:\\Windows\\Fonts\\timesbd.ttf",
+            "C:\\Windows\\Fonts\\palab.ttf",
+            "C:\\Windows\\Fonts\\georgia.ttf",
+#endif
             "/usr/share/fonts/liberation/LiberationSerif-Bold.ttf",
             "/usr/share/fonts/TTF/DejaVuSerif-Bold.ttf",
             "/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf",
         }, 56);
         f_serif.build(ren, ft, {
+#ifdef _WIN32
+            "C:\\Windows\\Fonts\\georgia.ttf",
+            "C:\\Windows\\Fonts\\times.ttf",
+            "C:\\Windows\\Fonts\\pala.ttf",
+            "C:\\Windows\\Fonts\\georgiab.ttf",
+#endif
             "/usr/share/fonts/liberation/LiberationSerif-Regular.ttf",
             "/usr/share/fonts/liberation/LiberationSerif-Bold.ttf",
             "/usr/share/fonts/TTF/DejaVuSerif.ttf",
         }, 42);
         f_sans.build(ren, ft, {
+#ifdef _WIN32
+            "C:\\Windows\\Fonts\\segoeui.ttf",
+            "C:\\Windows\\Fonts\\arial.ttf",
+            "C:\\Windows\\Fonts\\calibri.ttf",
+#endif
             "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
             "/usr/share/fonts/TTF/DejaVuSans.ttf",
         }, 28);
         f_mono.build(ren, ft, {
+#ifdef _WIN32
+            "C:\\Windows\\Fonts\\consola.ttf",
+            "C:\\Windows\\Fonts\\lucon.ttf",
+            "C:\\Windows\\Fonts\\cour.ttf",
+#endif
             "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
             "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
         }, 24);
@@ -965,7 +1252,11 @@ int main(int argc, char** argv) {
     const char* title_labels[3] = { "PLAY", "PATCH / REBUILD", "QUIT" };
     const char* title_descs[3]  = {
         "Start Bayonetta natively on Vulkan 1.3 with Steamworks. All settings live in-game.",
+#ifdef _WIN32
+        "Locate your Steam Bayonetta copy and lift or rebuild the native Windows binary.",
+#else
         "Locate your Steam Bayonetta copy and lift or rebuild the native Linux binary.",
+#endif
         "Close the launcher."
     };
 
@@ -1051,9 +1342,11 @@ int main(int argc, char** argv) {
                         fin = build_st.finished; ok = build_st.succeeded;
                     }
                     if (fin && ok && hit(r_launch, mx, my)) {
+                        game_bin = find_game_binary(root);
                         launch_game_detached(game_bin, game_dir);
                         running = false;
                     } else if (fin && hit(r_to_title, mx, my)) {
+                        game_bin = find_game_binary(root);
                         game_is_built = fs::exists(game_bin);
                         screen = game_is_built ? Screen::Title : Screen::Setup;
                     }
@@ -1090,9 +1383,11 @@ int main(int argc, char** argv) {
                         fin = build_st.finished; ok = build_st.succeeded;
                     }
                     if (sc == SDL_SCANCODE_RETURN && fin && ok) {
+                        game_bin = find_game_binary(root);
                         launch_game_detached(game_bin, game_dir);
                         running = false;
                     } else if (sc == SDL_SCANCODE_ESCAPE && fin) {
+                        game_bin = find_game_binary(root);
                         game_is_built = fs::exists(game_bin);
                         screen = game_is_built ? Screen::Title : Screen::Setup;
                     }
@@ -1189,7 +1484,11 @@ int main(int argc, char** argv) {
                 "Scarborough reads Bayonetta.exe and the data/",
                 "archives from it and changes nothing there.",
                 "",
+#ifdef _WIN32
+                "It turns your copy into a native Windows Vulkan 1.3",
+#else
                 "It turns your copy into a native Linux Vulkan 1.3",
+#endif
                 "binary once, preserving 1:1 Steamworks support.",
                 "",
                 "All graphics fixes and BayoHook features live",
