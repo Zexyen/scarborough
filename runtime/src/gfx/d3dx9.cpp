@@ -143,7 +143,7 @@ void d3dx_MatrixScaling(CpuCtx* ctx) {
 }
 void d3dx_MatrixRotationX(CpuCtx* ctx) {
     uint32_t out = arg32(ctx, 0);
-    float a = argf32(ctx, 1), c = std::cosf(a), s = std::sinf(a);
+    float a = argf32(ctx, 1), c = cosf(a), s = sinf(a);
     Mat4 r = mat_identity();
     r.m[5] = c; r.m[6] = s; r.m[9] = -s; r.m[10] = c;
     wr_mat4(ctx->mem, out, r);
@@ -151,7 +151,7 @@ void d3dx_MatrixRotationX(CpuCtx* ctx) {
 }
 void d3dx_MatrixRotationY(CpuCtx* ctx) {
     uint32_t out = arg32(ctx, 0);
-    float a = argf32(ctx, 1), c = std::cosf(a), s = std::sinf(a);
+    float a = argf32(ctx, 1), c = cosf(a), s = sinf(a);
     Mat4 r = mat_identity();
     r.m[0] = c; r.m[2] = -s; r.m[8] = s; r.m[10] = c;
     wr_mat4(ctx->mem, out, r);
@@ -159,7 +159,7 @@ void d3dx_MatrixRotationY(CpuCtx* ctx) {
 }
 void d3dx_MatrixRotationZ(CpuCtx* ctx) {
     uint32_t out = arg32(ctx, 0);
-    float a = argf32(ctx, 1), c = std::cosf(a), s = std::sinf(a);
+    float a = argf32(ctx, 1), c = cosf(a), s = sinf(a);
     Mat4 r = mat_identity();
     r.m[0] = c; r.m[1] = s; r.m[4] = -s; r.m[5] = c;
     wr_mat4(ctx->mem, out, r);
@@ -169,9 +169,9 @@ void d3dx_MatrixRotationAxis(CpuCtx* ctx) {
     uint32_t out = arg32(ctx, 0);
     Vec3 v = rd_vec3(ctx->mem, arg32(ctx, 1));
     float a = argf32(ctx, 2);
-    float len = std::sqrtf(v.x*v.x + v.y*v.y + v.z*v.z);
+    float len = sqrtf(v.x*v.x + v.y*v.y + v.z*v.z);
     if (len > 1e-8f) { v.x /= len; v.y /= len; v.z /= len; }
-    float c = std::cosf(a), s = std::sinf(a), t = 1.0f - c;
+    float c = cosf(a), s = sinf(a), t = 1.0f - c;
     Mat4 r = mat_identity();
     r.m[0] = t*v.x*v.x + c;     r.m[1] = t*v.x*v.y + s*v.z; r.m[2]  = t*v.x*v.z - s*v.y;
     r.m[4] = t*v.x*v.y - s*v.z; r.m[5] = t*v.y*v.y + c;     r.m[6]  = t*v.y*v.z + s*v.x;
@@ -203,7 +203,7 @@ void d3dx_QuaternionMultiply(CpuCtx* ctx) {
 void d3dx_QuaternionNormalize(CpuCtx* ctx) {
     uint32_t out = arg32(ctx, 0);
     Quat q = rd_quat(ctx->mem, arg32(ctx, 1));
-    float len = std::sqrtf(q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w);
+    float len = sqrtf(q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w);
     if (len > 1e-8f) { q.x /= len; q.y /= len; q.z /= len; q.w /= len; }
     wr_quat(ctx->mem, out, q);
     ret_stdcall(ctx, 8, out);
@@ -212,10 +212,10 @@ void d3dx_QuaternionRotationAxis(CpuCtx* ctx) {
     uint32_t out = arg32(ctx, 0);
     Vec3 v = rd_vec3(ctx->mem, arg32(ctx, 1));
     float a = argf32(ctx, 2) * 0.5f;
-    float len = std::sqrtf(v.x*v.x + v.y*v.y + v.z*v.z);
+    float len = sqrtf(v.x*v.x + v.y*v.y + v.z*v.z);
     if (len > 1e-8f) { v.x /= len; v.y /= len; v.z /= len; }
-    float s = std::sinf(a);
-    Quat q{ v.x * s, v.y * s, v.z * s, std::cosf(a) };
+    float s = sinf(a);
+    Quat q{ v.x * s, v.y * s, v.z * s, cosf(a) };
     wr_quat(ctx->mem, out, q);
     ret_stdcall(ctx, 12, out);
 }
@@ -228,10 +228,10 @@ void d3dx_QuaternionSlerp(CpuCtx* ctx) {
     float s0, s1;
     if (dot > 0.9995f) { s0 = 1.0f - t; s1 = t; }
     else {
-        float theta = std::acosf(std::min(1.0f, dot));
-        float st = std::sinf(theta);
-        s0 = std::sinf((1.0f - t) * theta) / st;
-        s1 = std::sinf(t * theta) / st;
+        float theta = acosf(std::min(1.0f, dot));
+        float st = sinf(theta);
+        s0 = sinf((1.0f - t) * theta) / st;
+        s1 = sinf(t * theta) / st;
     }
     Quat r{ a.x*s0 + b.x*s1, a.y*s0 + b.y*s1, a.z*s0 + b.z*s1, a.w*s0 + b.w*s1 };
     wr_quat(ctx->mem, out, r);
@@ -240,7 +240,7 @@ void d3dx_QuaternionSlerp(CpuCtx* ctx) {
 void d3dx_Vec3Normalize(CpuCtx* ctx) {
     uint32_t out = arg32(ctx, 0);
     Vec3 v = rd_vec3(ctx->mem, arg32(ctx, 1));
-    float len = std::sqrtf(v.x*v.x + v.y*v.y + v.z*v.z);
+    float len = sqrtf(v.x*v.x + v.y*v.y + v.z*v.z);
     if (len > 1e-8f) { v.x /= len; v.y /= len; v.z /= len; }
     wr_vec3(ctx->mem, out, v);
     ret_stdcall(ctx, 8, out);

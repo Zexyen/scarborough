@@ -137,7 +137,7 @@ jobs:
           export CPATH="$RUNNER_TEMP/vulkan-headers/include"
           cmake -B build -G Ninja -DCMAKE_CXX_COMPILER="$PWD/deps/llvm/bin/clang++" \
             -DSCARBOROUGH_GAME_SO="$PWD/build/game.so" -DSCARBOROUGH_SHADERC_PKG=shaderc_combined
-          cmake --build build --target scarborough scarborough-launcher
+          cmake --build build --target scarborough scarborough-launcher -- -k 0   # every error in one run
           # only $ORIGIN: game.so and the libSDL3.so.0 shipped beside them
           patchelf --set-rpath '$ORIGIN' build/scarborough build/scarborough-launcher
           readelf -d build/scarborough | grep -E 'NEEDED|RUNPATH'

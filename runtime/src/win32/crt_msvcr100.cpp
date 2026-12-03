@@ -576,13 +576,13 @@ void crt__CIfmod(CpuCtx* ctx) {
 void crt___libm_sse2_cos(CpuCtx* ctx)    { ctx->xmm[0].f64[0] = std::cos(ctx->xmm[0].f64[0]); ctx->esp += 4u; }
 void crt___libm_sse2_atan2(CpuCtx* ctx)  { ctx->xmm[0].f64[0] = std::atan2(ctx->xmm[0].f64[0], ctx->xmm[1].f64[0]); ctx->esp += 4u; }
 void crt___libm_sse2_pow(CpuCtx* ctx)    { ctx->xmm[0].f64[0] = std::pow(ctx->xmm[0].f64[0], ctx->xmm[1].f64[0]); ctx->esp += 4u; }
-void crt___libm_sse2_sinf(CpuCtx* ctx)   { ctx->xmm[0].f32[0] = std::sinf(ctx->xmm[0].f32[0]); ctx->esp += 4u; }
-void crt___libm_sse2_cosf(CpuCtx* ctx)   { ctx->xmm[0].f32[0] = std::cosf(ctx->xmm[0].f32[0]); ctx->esp += 4u; }
-void crt___libm_sse2_tanf(CpuCtx* ctx)   { ctx->xmm[0].f32[0] = std::tanf(ctx->xmm[0].f32[0]); ctx->esp += 4u; }
-void crt___libm_sse2_asinf(CpuCtx* ctx)  { ctx->xmm[0].f32[0] = std::asinf(ctx->xmm[0].f32[0]); ctx->esp += 4u; }
-void crt___libm_sse2_acosf(CpuCtx* ctx)  { ctx->xmm[0].f32[0] = std::acosf(ctx->xmm[0].f32[0]); ctx->esp += 4u; }
-void crt___libm_sse2_log10f(CpuCtx* ctx) { ctx->xmm[0].f32[0] = std::log10f(ctx->xmm[0].f32[0]); ctx->esp += 4u; }
-void crt___libm_sse2_powf(CpuCtx* ctx)   { ctx->xmm[0].f32[0] = std::powf(ctx->xmm[0].f32[0], ctx->xmm[1].f32[0]); ctx->esp += 4u; }
+void crt___libm_sse2_sinf(CpuCtx* ctx)   { ctx->xmm[0].f32[0] = sinf(ctx->xmm[0].f32[0]); ctx->esp += 4u; }
+void crt___libm_sse2_cosf(CpuCtx* ctx)   { ctx->xmm[0].f32[0] = cosf(ctx->xmm[0].f32[0]); ctx->esp += 4u; }
+void crt___libm_sse2_tanf(CpuCtx* ctx)   { ctx->xmm[0].f32[0] = tanf(ctx->xmm[0].f32[0]); ctx->esp += 4u; }
+void crt___libm_sse2_asinf(CpuCtx* ctx)  { ctx->xmm[0].f32[0] = asinf(ctx->xmm[0].f32[0]); ctx->esp += 4u; }
+void crt___libm_sse2_acosf(CpuCtx* ctx)  { ctx->xmm[0].f32[0] = acosf(ctx->xmm[0].f32[0]); ctx->esp += 4u; }
+void crt___libm_sse2_log10f(CpuCtx* ctx) { ctx->xmm[0].f32[0] = log10f(ctx->xmm[0].f32[0]); ctx->esp += 4u; }
+void crt___libm_sse2_powf(CpuCtx* ctx)   { ctx->xmm[0].f32[0] = powf(ctx->xmm[0].f32[0], ctx->xmm[1].f32[0]); ctx->esp += 4u; }
 
 void crt_div(CpuCtx* ctx) {
     int n = argi32(ctx, 0), d = argi32(ctx, 1);
