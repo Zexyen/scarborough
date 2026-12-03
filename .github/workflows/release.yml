@@ -1,4 +1,5 @@
-# Builds the Scarborough release folder for Linux (x86-64) and publishes it as a tarball and an AppImage.
+# Builds the Scarborough release folder for Linux (x86-64) and publishes it as a tarball and an AppImage, and a
+# Windows (x86-64) zip of the launcher (job windows).
 #
 #   git tag v0.2.0 && git push origin v0.2.0     -> builds, then makes the v0.2.0 release with both attached
 #   Actions > Release > Run workflow, or a PR    -> builds only; the archives are kept as workflow artifacts
@@ -21,7 +22,7 @@ on:
   workflow_dispatch:
   # a pull request that changes what the folder is built from builds it too, as a check
   pull_request:
-    paths: ['launcher/**', 'runtime/**', 'tools/recomp/**', 'CMakeLists.txt', '.github/workflows/release.yml']
+    paths: ['launcher/**', 'runtime/**', 'tools/recomp/**', 'CMakeLists.txt', 'vcpkg.json', '.github/workflows/release.yml']
 
 permissions:
   contents: write
@@ -216,3 +217,64 @@ jobs:
           files: |
             dist/*.tar.gz
             dist/*.AppImage
+
+  # Windows (x86-64): a .zip of the source tree with the launcher and the lifter built here. Unlike the Linux folder it
+  # has no prebuilt runtime or compiler: the player's PC needs Visual Studio, CMake and vcpkg (README).
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version
+        id: version
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then v="$GITHUB_REF_NAME"; else v="dev-${GITHUB_SHA::7}"; fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "name=Scarborough-$v-windows-x86_64" >> "$GITHUB_OUTPUT"
+
+      - name: Install LunarG Vulkan SDK
+        shell: pwsh
+        run: |
+          curl.exe -fsSL -o C:\vulkan-sdk.exe https://sdk.lunarg.com/sdk/download/latest/windows/vulkan-sdk.exe
+          Start-Process -FilePath C:\vulkan-sdk.exe -ArgumentList "--root", "C:\VulkanSDK", "--accept-licenses", "--default-answer", "--confirm-command", "install" -Wait -NoNewWindow
+          "VULKAN_SDK=C:\VulkanSDK" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Build launcher & static recompiler
+        shell: pwsh
+        run: |
+          cmake -B build -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
+          cmake --build build --config Release --target scarborough-launcher --parallel
+          Push-Location tools/recomp
+          cargo build --release --locked
+          Pop-Location
+
+      - name: Stage & zip Windows release
+        shell: pwsh
+        run: |
+          $name = "${{ steps.version.outputs.name }}"
+          $stage = Join-Path $env:TEMP $name
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          robocopy . $stage /E /XD build dist .git .github tools\recomp\target | Out-Null
+          if ($LASTEXITCODE -ge 8) { exit $LASTEXITCODE }
+          Copy-Item build\Release\scarborough-launcher.exe $stage\
+          Copy-Item build\Release\*.dll $stage\
+          $recompDest = Join-Path $stage "tools\recomp\target\release"
+          New-Item -ItemType Directory -Force -Path $recompDest | Out-Null
+          Copy-Item tools\recomp\target\release\scarborough-recomp.exe $recompDest\
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Path $stage -DestinationPath "dist\$name.zip" -Force
+          exit 0
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.version.outputs.name }}
+          path: dist/*.zip
+
+      - name: Release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Scarborough ${{ steps.version.outputs.version }}
+          generate_release_notes: true
+          files: dist/*.zip
