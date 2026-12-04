@@ -88,6 +88,14 @@ constexpr uint32_t VA_TAKE_DAMAGE_FN      = 0x00457240u; // Behavior::TakeDamage
 constexpr uint32_t VA_FLAG_GRAPHIC        = 0x051ade54u; // PlatinumGames GRAPHIC flags (bit 0x4 = GRAPHIC_NO_DISP_HUD)
 constexpr uint32_t FLAG_GRAPHIC_NO_HUD    = 0x00000004u;
 
+// The dev pause menu's "Room Jump" (0x00a65a70) survives in the retail exe, but nothing enables it
+// and its text routine (0x00c58ee0) is a bare ret, so SCARBOROUGH_ROOM_JUMP drives the same call.
+constexpr uint32_t VA_SCENE_MGR           = 0x00ef5a50u;
+constexpr uint32_t VA_ROOM_JUMP_FN        = 0x00506390u; // thiscall(scene, (stage << 8) | room, phase, 0)
+constexpr uint32_t SCENE_STATE_RUNNING    = 3u;          // [scene + 0x20]; requests made before the first room runs are wiped
+constexpr uint32_t VA_FLAG_SYSTEM         = 0x051ade24u;
+constexpr uint32_t FLAG_SYSTEM_PAUSED     = 0x04000000u;
+
 constexpr uint32_t SFX_CONFIRM = 0x1eu;
 constexpr uint32_t SFX_CURSOR  = 0x1fu;
 constexpr uint32_t SFX_CANCEL  = 0x20u;
@@ -134,6 +142,8 @@ bool        g_trigger_wt_req   = false;
 bool        g_refill_req       = false;
 int32_t     g_add_halos_req    = 0;
 bool        g_max_halos_req    = false;
+int64_t     g_room_jump_room   = -1;    // SCARBOROUGH_ROOM_JUMP=<room hex>[:<phase>], e.g. 110:0 (testing only, no UI)
+uint32_t    g_room_jump_phase  = 0;
 bool        g_hud_flag_forced  = false;
 GuestFunc   g_orig_take_damage = nullptr;
 
@@ -1717,6 +1727,16 @@ void apply_engine_mods(CpuCtx* ctx, uint32_t fb_w, uint32_t fb_h) {
     }
     g_refill_req = false;
 
+    // 12. Room Jump (SCARBOROUGH_ROOM_JUMP), fired once
+    if (g_room_jump_room >= 0 && !(rd32(mem, VA_FLAG_SYSTEM) & FLAG_SYSTEM_PAUSED) &&
+        rd32(mem, VA_SCENE_MGR + 0x20u) == SCENE_STATE_RUNNING) {
+        call_thiscall(ctx, VA_ROOM_JUMP_FN, VA_SCENE_MGR,
+                      { static_cast<uint32_t>(g_room_jump_room), g_room_jump_phase, 0u });
+        std::fprintf(stderr, "[mods] room jump -> r%03x phase %u\n",
+                     static_cast<uint32_t>(g_room_jump_room), g_room_jump_phase);
+        g_room_jump_room = -1;
+    }
+
     if (g_toast_frames > 0) --g_toast_frames;
 }
 
@@ -1956,6 +1976,13 @@ struct UiBuilder {
 
 void mods_init(uint8_t* guest_mem) {
     load_settings();
+    if (const char* rj = std::getenv("SCARBOROUGH_ROOM_JUMP")) {
+        unsigned room = 0, phase = 0;
+        if (std::sscanf(rj, "%x:%u", &room, &phase) >= 1) {
+            g_room_jump_room  = room & 0xfffu;
+            g_room_jump_phase = phase;
+        }
+    }
     build_font_atlas();
 
     if (guest_mem) {
