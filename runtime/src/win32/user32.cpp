@@ -15,6 +15,10 @@ namespace scarborough {
 // Shared SDL3 window handle for graphics backend
 SDL_Window* g_main_sdl_window = nullptr;
 
+// From input/input.cpp
+uint8_t sdl_to_dik(SDL_Scancode sc);
+void input_on_mouse_wheel(float delta_y);
+
 namespace {
 
 constexpr uint32_t MAIN_HWND    = 0x00010010u;
@@ -115,6 +119,7 @@ void pump_sdl_events() {
             }
             case SDL_EVENT_MOUSE_WHEEL: {
                 mods_on_mouse_wheel(ev.wheel.y);
+                input_on_mouse_wheel(ev.wheel.y);
                 break;
             }
             default:
@@ -337,7 +342,13 @@ void u32_GetCursorPos(CpuCtx* ctx) {
 void u32_SetCursorPos(CpuCtx* ctx) { ret_stdcall(ctx, 8, 1); }
 void u32_ScreenToClient(CpuCtx* ctx) { ret_stdcall(ctx, 8, 1); }
 void u32_ClientToScreen(CpuCtx* ctx) { ret_stdcall(ctx, 8, 1); }
-void u32_ClipCursor(CpuCtx* ctx)     { ret_stdcall(ctx, 4, 1); }
+// The game clips the cursor to its client area only while active and confined (0xc56e21), and
+// ClipCursor(NULL) otherwise. Use that as the signal for relative mode, which gives DirectInput-style
+// mouse deltas that don't stop at the screen edge.
+void u32_ClipCursor(CpuCtx* ctx) {
+    if (g_main_sdl_window) SDL_SetWindowRelativeMouseMode(g_main_sdl_window, arg32(ctx, 0) != 0);
+    ret_stdcall(ctx, 4, 1);
+}
 void u32_SetCursor(CpuCtx* ctx)      { ret_stdcall(ctx, 4, 0); }
 int g_cursor_disp_cnt = 0;
 void u32_ShowCursor(CpuCtx* ctx) {
@@ -389,16 +400,55 @@ void u32_GetMonitorInfoA(CpuCtx* ctx) {
 }
 
 void u32_GetKeyboardLayout(CpuCtx* ctx) { ret_stdcall(ctx, 4, 0x04090409u); }
-void u32_MapVirtualKeyExA(CpuCtx* ctx)  { ret_stdcall(ctx, 12, arg32(ctx, 0)); }
+void u32_MapVirtualKeyExA(CpuCtx* ctx) {
+    uint32_t code = arg32(ctx, 0);
+    if (arg32(ctx, 1) == 0) { // MAPVK_VK_TO_VSC for the OEM keys the rebind labels go through (0xc75a10)
+        switch (code) {
+            case 0xBA: code = 0x27; break; case 0xBB: code = 0x0D; break; case 0xBC: code = 0x33; break;
+            case 0xBD: code = 0x0C; break; case 0xBE: code = 0x34; break; case 0xBF: code = 0x35; break;
+            case 0xC0: code = 0x29; break; case 0xDB: code = 0x1A; break; case 0xDC: code = 0x2B; break;
+            case 0xDD: code = 0x1B; break; case 0xDE: code = 0x28; break; case 0xE2: code = 0x56; break;
+            case 0x92: code = 0x8D; break;
+            default: break;
+        }
+    }
+    ret_stdcall(ctx, 12, code);
+}
+// GetKeyNameText(lParam, buf, size): lParam bits 16..23 = scan code (the game passes DIK << 16), bit 24 = extended
+const char* key_name_for_lparam(uint32_t lparam) {
+    uint8_t dik = static_cast<uint8_t>((lparam >> 16) & 0xFFu);
+    if (lparam & (1u << 24)) dik |= 0x80u;
+    if (!dik) return "";
+    for (int sc = 0; sc < SDL_SCANCODE_COUNT; ++sc) {
+        if (sdl_to_dik(static_cast<SDL_Scancode>(sc)) != dik) continue;
+        const char* name = SDL_GetKeyName(SDL_GetKeyFromScancode(static_cast<SDL_Scancode>(sc), SDL_KMOD_NONE, false));
+        return (name && *name) ? name : SDL_GetScancodeName(static_cast<SDL_Scancode>(sc));
+    }
+    return "";
+}
 void u32_GetKeyNameTextA(CpuCtx* ctx) {
+    const char* name = key_name_for_lparam(arg32(ctx, 0));
     char* dst = arg_cstr(ctx, 1); uint32_t sz = arg32(ctx, 2);
-    if (dst && sz > 1) { dst[0] = 'K'; dst[1] = 0; }
-    ret_stdcall(ctx, 12, 1);
+    uint32_t n = 0;
+    if (dst && sz > 0) {
+        for (; name[n] && n + 1 < sz; ++n) dst[n] = name[n];
+        dst[n] = 0;
+    }
+    ret_stdcall(ctx, 12, n);
 }
 void u32_GetKeyNameTextW(CpuCtx* ctx) {
+    const char* name = key_name_for_lparam(arg32(ctx, 0));
     uint16_t* dst = arg_wstr(ctx, 1); uint32_t sz = arg32(ctx, 2);
-    if (dst && sz > 1) { dst[0] = 'K'; dst[1] = 0; }
-    ret_stdcall(ctx, 12, 1);
+    uint32_t n = 0;
+    if (dst && sz > 0) {
+        size_t left = std::strlen(name);
+        while (left && n + 1 < sz) {
+            Uint32 cp = SDL_StepUTF8(&name, &left);
+            dst[n++] = static_cast<uint16_t>(cp <= 0xFFFFu ? cp : '?');
+        }
+        dst[n] = 0;
+    }
+    ret_stdcall(ctx, 12, n);
 }
 
 void u32_DialogBoxParamA(CpuCtx* ctx)    { ret_stdcall(ctx, 20, 1); }

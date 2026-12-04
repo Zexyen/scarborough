@@ -354,7 +354,7 @@ void crt_wcstombs(CpuCtx* ctx) {
     uint32_t maxn = arg32(ctx, 2);
     uint32_t i = 0;
     while (src && src[i] && (!dst || i < maxn)) {
-        if (dst) dst[i] = static_cast<char>(src[i] & 0x7F);
+        if (dst) dst[i] = static_cast<char>(src[i] <= 0xFF ? src[i] : '?'); // C locale: Latin-1 passes through
         ++i;
     }
     if (dst && i < maxn) dst[i] = '\0';

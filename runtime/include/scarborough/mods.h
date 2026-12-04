@@ -20,14 +20,6 @@ enum class DofScaleMode : int {
     Off      = 5, // Disable Depth of Field
 };
 
-enum class ShadowResMode : int {
-    Auto  = 0, // 4096 at >=1440p, 2048 otherwise
-    R1024 = 1,
-    R2048 = 2,
-    R4096 = 3,
-    R8192 = 4,
-};
-
 enum class ShadowBlurMode : int {
     Sharp    = 0, // 2x shadow filter RT resolution for crisp 4K shadows
     Standard = 1, // Native shadow blur
@@ -47,30 +39,24 @@ enum class VSyncMode : int {
 struct ScarboroughSettings {
     // --- Tab 1: Graphics & PC Port Fixes ---
     DofScaleMode   dof_mode        = DofScaleMode::Auto;
-    ShadowResMode  shadow_res      = ShadowResMode::Auto;
     ShadowBlurMode shadow_blur     = ShadowBlurMode::Sharp;
-    AspectMode     aspect_mode     = AspectMode::AutoNative;
+    AspectMode     aspect_mode     = AspectMode::AutoNative; // Fed to the game as the PreserveAspect registry value
     int            fov_deg         = 0;     // 0 = Game Default, else 45..90 deg
     VSyncMode      vsync_mode      = VSyncMode::Mailbox;
-    bool           ssao_enabled    = true;
     bool           hide_hud        = false;
 
     // --- Tab 2: Combat & Cheats (Native BayoHook) ---
     bool           god_mode        = false; // Infinite HP / invincibility
     bool           inf_magic       = false; // Always full Magic gauge
-    bool           inf_witch_time  = false; // Extended / infinite Witch Time
-    bool           inf_jumps       = false; // Infinite mid-air jumps
     bool           one_hit_kill    = false; // Instant-kill enemies
     bool           enemies_no_die  = false; // Practice mode: enemies cannot die
     bool           deal_no_damage  = false; // Practice mode: attacks deal 0 HP damage
-    bool           no_combo_drop   = false; // Freeze combo decay timer
     bool           one_hp_mode     = false; // 1 HP no-hit challenge mode
     int            game_speed_idx  = 3;     // Index into {0.25, 0.5, 0.75, 1.0, 1.1, 1.2, 1.25, 1.5, 2.0}
 
     // --- Tab 3: Player & Tools ---
-    int            difficulty_ovr  = -1;    // -1 = Keep Current, 0..4 = VE/E/N/H/NSIC
-    int            third_accessory = -1;    // -1 = None, else Bayonetta accessory item ID
-    int            camera_speed    = 1;     // 0=Slow, 1=Normal, 2=Fast, 3=Very Fast
+    int            difficulty_ovr  = -1;    // -1 = Keep Current, 0..4 = VE/E/N/H/NSIC (session only, not saved)
+    int            third_accessory = -1;    // -1 = None, else accessory id 1..12 (12 = Immortal Marionette)
 };
 
 // Lightweight 2D quad primitive rendered by our native Vulkan 1.3 UI pass
@@ -88,6 +74,7 @@ void mods_on_mouse_wheel(float delta_y);
 
 // Settings access & queries for d3d9.cpp / input.cpp
 const ScarboroughSettings& mods_get_settings();
+void mods_note_game_aspect(bool preserve); // PreserveAspect value the game just read (registry shim)
 uint32_t mods_get_effective_dof_scale(uint32_t fb_h);
 uint32_t mods_get_effective_shadow_blur_scale();
 bool     mods_is_dof_disabled();
@@ -97,6 +84,7 @@ bool     mods_is_options_menu_active();
 // Dirty flags consumed by Vulkan backend (d3d9.cpp)
 bool mods_consume_dof_dirty();
 bool mods_consume_vsync_dirty();
+void mods_mark_vsync_dirty();
 
 // Native font atlas (RGBA8/R8 alpha bitmap rasterized via FreeType LiberationSerif at high DPI)
 struct NativeFontAtlas {

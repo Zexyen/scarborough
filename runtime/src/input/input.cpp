@@ -5,6 +5,7 @@
 #include "scarborough/mods.h"
 
 #include <SDL3/SDL.h>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 
@@ -17,14 +18,17 @@ enum class DiDevKind { Keyboard, Mouse, Joystick };
 struct DiDevice {
     DiDevKind kind = DiDevKind::Keyboard;
     uint32_t  refcount = 1;
-    float     prev_mx = 0.0f;
-    float     prev_my = 0.0f;
+    float     frac_dx = 0.0f; // sub-pixel mouse motion carried to the next poll
+    float     frac_dy = 0.0f;
 };
 
 uint32_t g_vt_dinput8 = 0;
 uint32_t g_vt_didevice8 = 0;
+std::atomic<int32_t> g_di_wheel{ 0 }; // DIMOUSESTATE lZ, in WHEEL_DELTA (120) units
 
-// Map SDL_Scancode -> DirectInput DIK_* keycode (0..255)
+} // namespace
+
+// Map SDL_Scancode -> DirectInput DIK_* keycode (0..255). Also used by user32 GetKeyNameText.
 uint8_t sdl_to_dik(SDL_Scancode sc) {
     switch (sc) {
         case SDL_SCANCODE_ESCAPE: return 0x01;
@@ -70,9 +74,28 @@ uint8_t sdl_to_dik(SDL_Scancode sc) {
         case SDL_SCANCODE_INSERT: return 0xD2; case SDL_SCANCODE_DELETE: return 0xD3;
         case SDL_SCANCODE_UP: return 0xC8; case SDL_SCANCODE_LEFT: return 0xCB;
         case SDL_SCANCODE_RIGHT: return 0xCD; case SDL_SCANCODE_DOWN: return 0xD0;
+        case SDL_SCANCODE_KP_7: return 0x47; case SDL_SCANCODE_KP_8: return 0x48;
+        case SDL_SCANCODE_KP_9: return 0x49; case SDL_SCANCODE_KP_MINUS: return 0x4A;
+        case SDL_SCANCODE_KP_4: return 0x4B; case SDL_SCANCODE_KP_5: return 0x4C;
+        case SDL_SCANCODE_KP_6: return 0x4D; case SDL_SCANCODE_KP_PLUS: return 0x4E;
+        case SDL_SCANCODE_KP_1: return 0x4F; case SDL_SCANCODE_KP_2: return 0x50;
+        case SDL_SCANCODE_KP_3: return 0x51; case SDL_SCANCODE_KP_0: return 0x52;
+        case SDL_SCANCODE_KP_PERIOD: return 0x53; case SDL_SCANCODE_KP_MULTIPLY: return 0x37;
+        case SDL_SCANCODE_KP_DIVIDE: return 0xB5; case SDL_SCANCODE_KP_EQUALS: return 0x8D;
+        case SDL_SCANCODE_CAPSLOCK: return 0x3A; case SDL_SCANCODE_NUMLOCKCLEAR: return 0x45;
+        case SDL_SCANCODE_SCROLLLOCK: return 0x46; case SDL_SCANCODE_NONUSBACKSLASH: return 0x56;
+        case SDL_SCANCODE_PRINTSCREEN: return 0xB7; case SDL_SCANCODE_PAUSE: return 0xC5;
+        case SDL_SCANCODE_LGUI: return 0xDB; case SDL_SCANCODE_RGUI: return 0xDC;
+        case SDL_SCANCODE_APPLICATION: return 0xDD; case SDL_SCANCODE_INTERNATIONAL3: return 0x7D;
         default: return 0;
     }
 }
+
+void input_on_mouse_wheel(float delta_y) {
+    g_di_wheel.fetch_add(static_cast<int32_t>(delta_y * 120.0f), std::memory_order_relaxed);
+}
+
+namespace {
 
 template <uint32_t ArgBytes, uint32_t RetVal = 0>
 void com_ok(CpuCtx* ctx) { ret_stdcall(ctx, ArgBytes, RetVal); }
@@ -85,6 +108,17 @@ void did_GetDeviceState(CpuCtx* ctx) {
     if (!dev || !dst_va) { ret_stdcall(ctx, 12, 0x80070057u); return; }
 
     std::memset(ctx->mem + dst_va, 0, sz);
+    // Drain mouse motion and wheel even when input is suppressed, so it doesn't leak in afterwards
+    int32_t wheel = 0, dx = 0, dy = 0;
+    uint32_t btns = 0;
+    if (dev->kind == DiDevKind::Mouse) {
+        wheel = g_di_wheel.exchange(0, std::memory_order_relaxed);
+        float rx = 0.0f, ry = 0.0f;
+        btns = SDL_GetRelativeMouseState(&rx, &ry);
+        rx += dev->frac_dx; ry += dev->frac_dy;
+        dx = static_cast<int32_t>(rx); dy = static_cast<int32_t>(ry);
+        dev->frac_dx = rx - static_cast<float>(dx); dev->frac_dy = ry - static_cast<float>(dy);
+    }
     if (mods_is_menu_open()) {
         ret_stdcall(ctx, 12, 0);
         return;
@@ -101,18 +135,15 @@ void did_GetDeviceState(CpuCtx* ctx) {
             }
         }
     } else if (dev->kind == DiDevKind::Mouse && sz >= 16) {
-        float mx = 0, my = 0;
-        uint32_t btns = SDL_GetMouseState(&mx, &my);
-        int32_t dx = static_cast<int32_t>(mx - dev->prev_mx);
-        int32_t dy = static_cast<int32_t>(my - dev->prev_my);
-        dev->prev_mx = mx;
-        dev->prev_my = my;
+        // Relative deltas like DirectInput (the cursor is captured while the game hides it, see u32_ShowCursor)
         wr32(ctx->mem, dst_va + 0, static_cast<uint32_t>(dx));
         wr32(ctx->mem, dst_va + 4, static_cast<uint32_t>(dy));
-        wr32(ctx->mem, dst_va + 8, 0);
+        wr32(ctx->mem, dst_va + 8, static_cast<uint32_t>(wheel));
         ctx->mem[dst_va + 12] = (btns & SDL_BUTTON_LMASK) ? 0x80u : 0u;
         ctx->mem[dst_va + 13] = (btns & SDL_BUTTON_RMASK) ? 0x80u : 0u;
         ctx->mem[dst_va + 14] = (btns & SDL_BUTTON_MMASK) ? 0x80u : 0u;
+        ctx->mem[dst_va + 15] = (btns & SDL_BUTTON_X1MASK) ? 0x80u : 0u;
+        if (sz >= 20) ctx->mem[dst_va + 16] = (btns & SDL_BUTTON_X2MASK) ? 0x80u : 0u;
     }
     ret_stdcall(ctx, 12, 0);
 }
@@ -237,9 +268,10 @@ void xinput_GetState(CpuCtx* ctx) {
     if (SDL_GetGamepadButton(g_pad, SDL_GAMEPAD_BUTTON_NORTH))          btns |= 0x8000;
 
     int16_t lx = SDL_GetGamepadAxis(g_pad, SDL_GAMEPAD_AXIS_LEFTX);
-    int16_t ly = static_cast<int16_t>(-SDL_GetGamepadAxis(g_pad, SDL_GAMEPAD_AXIS_LEFTY));
+    // XInput Y is up-positive; ~v (= -v-1) flips without -(-32768) wrapping back to -32768
+    int16_t ly = static_cast<int16_t>(~SDL_GetGamepadAxis(g_pad, SDL_GAMEPAD_AXIS_LEFTY));
     int16_t rx = SDL_GetGamepadAxis(g_pad, SDL_GAMEPAD_AXIS_RIGHTX);
-    int16_t ry = static_cast<int16_t>(-SDL_GetGamepadAxis(g_pad, SDL_GAMEPAD_AXIS_RIGHTY));
+    int16_t ry = static_cast<int16_t>(~SDL_GetGamepadAxis(g_pad, SDL_GAMEPAD_AXIS_RIGHTY));
     uint8_t lt = static_cast<uint8_t>(std::max<int>(0, SDL_GetGamepadAxis(g_pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER)) >> 7);
     uint8_t rt = static_cast<uint8_t>(std::max<int>(0, SDL_GetGamepadAxis(g_pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)) >> 7);
 
@@ -261,7 +293,8 @@ void xinput_SetState(CpuCtx* ctx) {
     if (idx == 0 && g_pad && vib_va) {
         uint16_t lo = rd16(ctx->mem, vib_va + 0);
         uint16_t hi = rd16(ctx->mem, vib_va + 2);
-        SDL_RumbleGamepad(g_pad, lo, hi, 250);
+        // XInput rumble is level-triggered; the game sends (0,0) itself when an effect ends
+        SDL_RumbleGamepad(g_pad, lo, hi, 0xFFFF);
         ret_stdcall(ctx, 8, 0);
         return;
     }

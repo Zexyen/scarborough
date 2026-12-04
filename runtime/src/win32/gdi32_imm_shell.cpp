@@ -1,6 +1,7 @@
 #include "scarborough/runtime.h"
 #include "scarborough/dispatch.h"
 #include "scarborough/memory.h"
+#include "scarborough/mods.h"
 
 #include <chrono>
 #include <cstdio>
@@ -106,9 +107,33 @@ void ole_CoCreateInstance(CpuCtx* ctx) {
 void olepro_ord251(CpuCtx* ctx) { ret_stdcall(ctx, 4, 0); }
 
 // ADVAPI32
+// The game's only registry read is HKCU\Software\SEGA\Bayonetta\PreserveAspect (0xc56780, at boot and on
+// Graphics apply): nonzero clamps the render area to 16:9. Answer it from the Scarborough aspect setting.
+constexpr uint32_t kBayoKey = 0x0000BA70u; // fake HKEY; the game never calls RegCloseKey on it
 void adv_RegOpenKeyExA(CpuCtx* ctx)   { ret_stdcall(ctx, 20, 2); } // ERROR_FILE_NOT_FOUND
-void adv_RegCreateKeyExA(CpuCtx* ctx) { ret_stdcall(ctx, 36, 5); }
-void adv_RegQueryValueExA(CpuCtx* ctx){ ret_stdcall(ctx, 24, 2); }
+void adv_RegCreateKeyExA(CpuCtx* ctx) {
+    const char* sub = arg_cstr(ctx, 1);
+    if (sub && std::strcmp(sub, "Software\\SEGA\\Bayonetta\\") == 0) {
+        if (uint32_t phk = arg32(ctx, 7)) wr32(ctx->mem, phk, kBayoKey);
+        if (uint32_t disp = arg32(ctx, 8)) wr32(ctx->mem, disp, 2); // REG_OPENED_EXISTING_KEY
+        ret_stdcall(ctx, 36, 0);
+        return;
+    }
+    ret_stdcall(ctx, 36, 5);
+}
+void adv_RegQueryValueExA(CpuCtx* ctx) {
+    const char* name = arg_cstr(ctx, 1);
+    if (arg32(ctx, 0) == kBayoKey && name && std::strcmp(name, "PreserveAspect") == 0) {
+        uint32_t preserve = (mods_get_settings().aspect_mode == AspectMode::Standard16_9) ? 1u : 0u;
+        if (uint32_t type = arg32(ctx, 3)) wr32(ctx->mem, type, 4); // REG_DWORD
+        if (uint32_t data = arg32(ctx, 4)) wr32(ctx->mem, data, preserve);
+        if (uint32_t cb = arg32(ctx, 5)) wr32(ctx->mem, cb, 4);
+        mods_note_game_aspect(preserve != 0);
+        ret_stdcall(ctx, 24, 0);
+        return;
+    }
+    ret_stdcall(ctx, 24, 2);
+}
 void adv_CryptAcquireContextA(CpuCtx* ctx) { if (uint32_t p = arg32(ctx, 0)) wr32(ctx->mem, p, 0x101u); ret_stdcall(ctx, 20, 1); }
 void adv_CryptReleaseContext(CpuCtx* ctx)  { ret_stdcall(ctx, 8, 1); }
 void adv_CryptGenRandom(CpuCtx* ctx) {
