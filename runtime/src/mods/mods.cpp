@@ -65,25 +65,21 @@ constexpr uint32_t VA_CAM_GET_ACTIVE_FN   = 0x00aaa2c0u; // thiscall(0x5b29050) 
 constexpr uint32_t VA_CAM_REBUILD_PROJ_FN = 0x00aab900u; // thiscall(cCamera*)
 constexpr uint32_t VA_CAM_MANAGER         = 0x05b29050u;
 
-constexpr uint32_t VA_SHADOW_DESIRED_RES  = 0x05abbe6cu;
-constexpr uint32_t VA_SHADOW_CURRENT_RES  = 0x05abbe70u;
-constexpr uint32_t VA_OPT_SSAO            = 0x00fde184u;
-constexpr uint32_t VA_ASPECT_16_9         = 0x00e23cecu; // float 16/9
-constexpr uint32_t VA_ASPECT_9_16         = 0x00e52c80u; // float 9/16
 
 constexpr uint32_t VA_GAME_SPEED          = 0x00ef6588u; // float 1.0f
 constexpr uint32_t VA_PLAYER_PTR          = 0x00ef5a60u; // cPl0000*
-constexpr uint32_t VA_CAMERA_SPEED        = 0x05a97fc0u; // float (cGameData + 0xf0)
+constexpr uint32_t VA_GAMEDATA            = 0x05a97ed0u; // cGameData, saved as system_data (0x690 bytes)
+constexpr uint32_t VA_GAMEDATA_2          = 0x05aa9ab0u; // 2nd cGameData copy the Graphics tab saves to the same file
+constexpr uint32_t SYSTEM_DATA_MAGIC      = 0x20090217u; // cGameData +0x0 once loaded
 constexpr uint32_t VA_DIFFICULTY          = 0x05a985a0u; // int32 (VA_GAMEDATA + 0x6d0)
-constexpr uint32_t VA_WT_TIMER_A          = 0x05aa749cu; // uint32
-constexpr uint32_t VA_WT_TIMER_B          = 0x05aa74a0u; // uint32
 constexpr uint32_t VA_MAGIC_GAUGE         = 0x05aa74acu; // float (VA_GAMEDATA + 0xf5dc)
 constexpr uint32_t VA_MAX_MAGIC_ORBS      = 0x05aa74b0u; // uint32 (VA_GAMEDATA + 0xf5e0)
 constexpr uint32_t VA_HALOS               = 0x05aa74b4u; // int32 (VA_GAMEDATA + 0xf5e4)
 constexpr uint32_t VA_HALOS_TOTAL         = 0x05aa74b8u; // int32 (VA_GAMEDATA + 0xf5e8)
-constexpr uint32_t VA_ACC_SLOT_3          = 0x05aa74c4u; // int32 (3rd accessory slot)
-constexpr uint32_t VA_COMBO_TIMER         = 0x050a3edcu; // float (400.0f -> 0.0f combo decay timer)
+constexpr uint32_t VA_ACC_SLOT_3          = 0x05aa7468u; // accessory slot[2] of 0x5aa7460[3]; 0 = empty, ids 1..12
 constexpr uint32_t VA_TAKE_DAMAGE_FN      = 0x00457240u; // Behavior::TakeDamage(int32 dmg, int32 nonlethal, int32 unk)
+
+constexpr uint32_t VA_SAVE_BUSY           = 0x05bb1ac8u; // save manager busy flag (0 = idle)
 
 constexpr uint32_t VA_FLAG_GRAPHIC        = 0x051ade54u; // PlatinumGames GRAPHIC flags (bit 0x4 = GRAPHIC_NO_DISP_HUD)
 constexpr uint32_t FLAG_GRAPHIC_NO_HUD    = 0x00000004u;
@@ -119,6 +115,9 @@ std::atomic<bool>   g_vsync_dirty{ false };
 std::atomic<int>    g_mouse_wheel_steps{ 0 };
 
 uint64_t g_frame_counter       = 0;
+bool     g_game_preserve_aspect = false; // PreserveAspect value last handed to the game (latched until restart)
+uint32_t g_fb_w                = 0;     // Backbuffer size the UI overlay is laid out in (from mods_on_frame)
+uint32_t g_fb_h                = 0;
 uint64_t g_options_seen_frame  = 0;
 uint64_t g_state_change_frame  = 0;
 uint32_t g_opt_this            = 0;
@@ -138,7 +137,6 @@ int         g_toast_frames     = 0;
 
 int32_t     g_tracked_max_hp   = 0;
 uint32_t    g_prev_player_ptr  = 0;
-bool        g_trigger_wt_req   = false;
 bool        g_refill_req       = false;
 int32_t     g_add_halos_req    = 0;
 bool        g_max_halos_req    = false;
@@ -157,19 +155,14 @@ struct AccessoryChoice {
     int32_t     id;
     const char* name;
 };
+// shortcut: only id 12 is confirmed from code (easy-mode auto-equip at 0x5028f0); the other names live in the
+// CPK message files, so label them by id until someone reads them off the in-game accessory menu.
 constexpr AccessoryChoice kAccessories[] = {
     { -1, "None" },
-    { 0,  "Gaze of Despair" },
-    { 1,  "Moon of Mahaa-Kalaa" },
-    { 2,  "Eternal Testimony" },
-    { 3,  "Pulley's Butterfly" },
-    { 4,  "Selene's Light" },
-    { 5,  "Star of Dineta" },
-    { 6,  "Evil Harvest Rosary" },
-    { 7,  "Infernal Communicator" },
-    { 8,  "Bracelet of Time" },
-    { 9,  "Climax Brace" },
-    { 10, "Immortal Marionette" },
+    { 1,  "Accessory #1" },  { 2,  "Accessory #2" },  { 3,  "Accessory #3" },
+    { 4,  "Accessory #4" },  { 5,  "Accessory #5" },  { 6,  "Accessory #6" },
+    { 7,  "Accessory #7" },  { 8,  "Accessory #8" },  { 9,  "Accessory #9" },
+    { 10, "Accessory #10" }, { 11, "Accessory #11" }, { 12, "Immortal Marionette" },
 };
 constexpr int kNumAccessories = static_cast<int>(sizeof(kAccessories) / sizeof(kAccessories[0]));
 
@@ -188,21 +181,15 @@ void save_settings() {
     f << "aspect_mode="     << static_cast<int>(g_settings.aspect_mode) << "\n";
     f << "fov_deg="         << g_settings.fov_deg << "\n";
     f << "vsync_mode="      << static_cast<int>(g_settings.vsync_mode) << "\n";
-    f << "ssao_enabled="    << (g_settings.ssao_enabled ? 1 : 0) << "\n";
     f << "hide_hud="        << (g_settings.hide_hud ? 1 : 0) << "\n";
     f << "god_mode="        << (g_settings.god_mode ? 1 : 0) << "\n";
     f << "inf_magic="       << (g_settings.inf_magic ? 1 : 0) << "\n";
-    f << "inf_witch_time="  << (g_settings.inf_witch_time ? 1 : 0) << "\n";
-    f << "inf_jumps="       << (g_settings.inf_jumps ? 1 : 0) << "\n";
     f << "one_hit_kill="    << (g_settings.one_hit_kill ? 1 : 0) << "\n";
     f << "enemies_no_die="  << (g_settings.enemies_no_die ? 1 : 0) << "\n";
     f << "deal_no_damage="  << (g_settings.deal_no_damage ? 1 : 0) << "\n";
-    f << "no_combo_drop="   << (g_settings.no_combo_drop ? 1 : 0) << "\n";
     f << "one_hp_mode="     << (g_settings.one_hp_mode ? 1 : 0) << "\n";
     f << "game_speed_idx="  << g_settings.game_speed_idx << "\n";
-    f << "difficulty_ovr="  << g_settings.difficulty_ovr << "\n";
-    f << "third_accessory=" << g_settings.third_accessory << "\n";
-    f << "camera_speed="    << g_settings.camera_speed << "\n";
+    f << "accessory_slot3=" << g_settings.third_accessory << "\n";
 }
 
 void load_settings() {
@@ -218,25 +205,20 @@ void load_settings() {
         if (k == "aspect_mode")     g_settings.aspect_mode = static_cast<AspectMode>(std::clamp(v, 0, 1));
         else if (k == "fov_deg")    g_settings.fov_deg = (v == 0) ? 0 : std::clamp(v, 45, 90);
         else if (k == "vsync_mode") g_settings.vsync_mode = static_cast<VSyncMode>(std::clamp(v, 0, 2));
-        else if (k == "ssao_enabled") g_settings.ssao_enabled = (v != 0);
         else if (k == "hide_hud")   g_settings.hide_hud = (v != 0);
         else if (k == "god_mode")   g_settings.god_mode = (v != 0);
         else if (k == "inf_magic")  g_settings.inf_magic = (v != 0);
-        else if (k == "inf_witch_time") g_settings.inf_witch_time = (v != 0);
-        else if (k == "inf_jumps")  g_settings.inf_jumps = (v != 0);
         else if (k == "one_hit_kill") g_settings.one_hit_kill = (v != 0);
         else if (k == "enemies_no_die") g_settings.enemies_no_die = (v != 0);
         else if (k == "deal_no_damage") g_settings.deal_no_damage = (v != 0);
-        else if (k == "no_combo_drop") g_settings.no_combo_drop = (v != 0);
         else if (k == "one_hp_mode") g_settings.one_hp_mode = (v != 0);
         else if (k == "game_speed_idx") g_settings.game_speed_idx = std::clamp(v, 0, kNumGameSpeeds - 1);
-        else if (k == "difficulty_ovr") g_settings.difficulty_ovr = std::clamp(v, -1, 4);
-        else if (k == "third_accessory") g_settings.third_accessory = std::clamp(v, -1, 10);
-        else if (k == "camera_speed") g_settings.camera_speed = std::clamp(v, 0, 3);
+        // New key: the old "third_accessory" held item quick-slot ids, which mean nothing here
+        else if (k == "accessory_slot3") g_settings.third_accessory = (v < 1 || v > 12) ? -1 : v;
     }
-    // Always keep DoF scaling, Shadow Map Resolution, and Shadow Filter Sharpness enabled
+    g_game_preserve_aspect = (g_settings.aspect_mode == AspectMode::Standard16_9);
+    // Always keep DoF scaling and Shadow Filter Sharpness enabled
     g_settings.dof_mode    = DofScaleMode::Auto;
-    g_settings.shadow_res  = ShadowResMode::Auto;
     g_settings.shadow_blur = ShadowBlurMode::Sharp;
 }
 
@@ -414,8 +396,8 @@ constexpr float kLeftTabHitX0   = 126.0f;
 constexpr float kLeftTabHitX1   = 442.0f;
 constexpr float kLeftIconCx     = 167.0f;
 constexpr float kLeftTextX      = 202.5f;
-constexpr float kLeftTabY0      = 112.0f;
-constexpr float kLeftTabPitch   = 59.0f;
+constexpr float kLeftTabY0      = 115.0f; // Native mouse table 0xe9c49c: tab i spans 115+55i .. 170+55i
+constexpr float kLeftTabPitch   = 55.0f;
 constexpr float kScarbTabCy     = 494.0f;
 constexpr float kScarbTabY0     = 465.0f;
 constexpr float kScarbTabY1     = 524.0f;
@@ -447,7 +429,7 @@ UiViewport compute_ui_viewport(float w, float h) {
     UiViewport vp{};
     if (w <= 0.0f || h <= 0.0f) return vp;
     float target_aspect = 16.0f / 9.0f;
-    if (g_settings.aspect_mode == AspectMode::AutoNative) {
+    if (!g_game_preserve_aspect) { // what the game is actually using, not the pending setting
         target_aspect = w / h;
     }
     float fb_aspect = w / h;
@@ -513,7 +495,7 @@ static std::string yes_no(bool b) { return b ? "On" : "Off"; }
 static const MenuItemDef kTab0Items[] = {
     {
         "Aspect Ratio / Ultrawide",
-        "Automatically adapts projection and viewport to your native display aspect ratio (16:10, 21:9, 32:9).",
+        "Renders at your display's native aspect ratio (16:10, 21:9, 32:9). Takes effect after a restart.",
         []() -> std::string {
             return (g_settings.aspect_mode == AspectMode::AutoNative) ? "Auto (Native Hor+)" : "16:9 Standard";
         },
@@ -522,6 +504,7 @@ static const MenuItemDef kTab0Items[] = {
             g_settings.aspect_mode = (g_settings.aspect_mode == AspectMode::AutoNative)
                                          ? AspectMode::Standard16_9 : AspectMode::AutoNative;
             save_settings();
+            show_toast("RESTART TO APPLY ASPECT RATIO");
         },
         false
     },
@@ -545,7 +528,7 @@ static const MenuItemDef kTab0Items[] = {
     },
     {
         "Vulkan Present / V-Sync",
-        "Mailbox gives tear-free lowest latency. FIFO enforces classic V-Sync. Immediate disables presentation sync.",
+        "Mailbox gives tear-free lowest latency. FIFO enforces classic V-Sync. Immediate disables sync. Game Graphics V-Sync Off also forces Immediate.",
         []() -> std::string {
             switch (g_settings.vsync_mode) {
                 case VSyncMode::Mailbox:   return "Mailbox (Low Latency)";
@@ -561,13 +544,6 @@ static const MenuItemDef kTab0Items[] = {
             g_vsync_dirty.store(true, std::memory_order_relaxed);
             save_settings();
         },
-        false
-    },
-    {
-        "Ambient Occlusion (SSAO)",
-        "Toggles screen-space ambient occlusion shading in real time.",
-        []() -> std::string { return yes_no(g_settings.ssao_enabled); },
-        [](int) { g_settings.ssao_enabled = !g_settings.ssao_enabled; save_settings(); },
         false
     },
     {
@@ -599,36 +575,16 @@ static const MenuItemDef kTab1Items[] = {
         false
     },
     {
-        "Infinite Witch Time",
-        "Extends active Witch Time indefinitely once triggered.",
-        []() -> std::string { return yes_no(g_settings.inf_witch_time); },
-        [](int) { g_settings.inf_witch_time = !g_settings.inf_witch_time; save_settings(); },
-        false
-    },
-    {
-        "Infinite Jumps",
-        "Resets Bayonetta's mid-air jump limit so you can jump endlessly in the air.",
-        []() -> std::string { return yes_no(g_settings.inf_jumps); },
-        [](int) { g_settings.inf_jumps = !g_settings.inf_jumps; save_settings(); },
-        false
-    },
-    {
         "Game Speed (Turbo / Slow-Mo)",
         "Adjusts the native engine simulation speed (Turbo Mode at 1.20x-1.50x, or Slow-Mo for combo study).",
         []() -> std::string { return kGameSpeedLabels[std::clamp(g_settings.game_speed_idx, 0, kNumGameSpeeds - 1)]; },
         [](int d) {
             int cur = g_settings.game_speed_idx;
-            cur = std::clamp(cur + (d == 0 ? 1 : d), 0, kNumGameSpeeds - 1);
+            // Confirm/click wraps so a mouse-only user can get back from 2.00x
+            cur = (d == 0) ? (cur + 1) % kNumGameSpeeds : std::clamp(cur + d, 0, kNumGameSpeeds - 1);
             g_settings.game_speed_idx = cur;
             save_settings();
         },
-        false
-    },
-    {
-        "No Combo Drop",
-        "Prevents the combo timer from decaying between hits while practicing strings.",
-        []() -> std::string { return yes_no(g_settings.no_combo_drop); },
-        [](int) { g_settings.no_combo_drop = !g_settings.no_combo_drop; save_settings(); },
         false
     },
     {
@@ -675,24 +631,12 @@ static const MenuItemDef kTab1Items[] = {
         },
         false
     },
-    {
-        "Trigger Witch Time Now",
-        "Immediately activates Witch Time for testing or combo setups.",
-        []() -> std::string { return "ACTIVATE"; },
-        [](int d) {
-            if (d == 0) {
-                g_trigger_wt_req = true;
-                show_toast("WITCH TIME ACTIVATED");
-            }
-        },
-        true
-    },
 };
 
 static const MenuItemDef kTab2Items[] = {
     {
         "3rd Accessory Slot",
-        "Equips a third accessory simultaneously in Bayonetta's hidden 3rd accessory slot (BayoHook classic).",
+        "Equips a third accessory in Bayonetta's hidden 3rd accessory slot. Easy modes use this slot for Immortal Marionette.",
         []() -> std::string {
             for (int i = 0; i < kNumAccessories; ++i)
                 if (kAccessories[i].id == g_settings.third_accessory) return kAccessories[i].name;
@@ -710,7 +654,7 @@ static const MenuItemDef kTab2Items[] = {
     },
     {
         "Difficulty Override",
-        "Changes the active difficulty live without returning to chapter select.",
+        "Changes the active difficulty when picked. Enemy sets update at the next chapter load.",
         []() -> std::string {
             switch (g_settings.difficulty_ovr) {
                 case -1: return "Game Default";
@@ -726,19 +670,6 @@ static const MenuItemDef kTab2Items[] = {
             int cur = g_settings.difficulty_ovr + 1; // 0..5
             cur = (cur + (d == 0 ? 1 : d) + 6) % 6;
             g_settings.difficulty_ovr = cur - 1;
-            save_settings();
-        },
-        false
-    },
-    {
-        "Camera Rotation Speed",
-        "Adjusts right-stick / mouse camera turn responsiveness in gameplay.",
-        []() -> std::string {
-            static constexpr const char* kCamSpds[] = { "Slow", "Normal", "Fast", "Very Fast" };
-            return kCamSpds[std::clamp(g_settings.camera_speed, 0, 3)];
-        },
-        [](int d) {
-            g_settings.camera_speed = (g_settings.camera_speed + (d == 0 ? 1 : d) + 4) % 4;
             save_settings();
         },
         false
@@ -899,10 +830,16 @@ const OptionsInputSnapshot& poll_options_input(uint8_t* mem) {
         if (win_w > 0 && win_h > 0) {
             float raw_x = 0.0f, raw_y = 0.0f;
             uint32_t mbtns = SDL_GetMouseState(&raw_x, &raw_y);
-            UiViewport vp = compute_ui_viewport(static_cast<float>(win_w), static_cast<float>(win_h));
+            // The overlay is laid out in backbuffer space and the backbuffer is stretched to the window,
+            // so map the cursor into backbuffer space first.
+            float fb_w = g_fb_w ? static_cast<float>(g_fb_w) : static_cast<float>(win_w);
+            float fb_h = g_fb_h ? static_cast<float>(g_fb_h) : static_cast<float>(win_h);
+            float fx = raw_x * fb_w / static_cast<float>(win_w);
+            float fy = raw_y * fb_h / static_cast<float>(win_h);
+            UiViewport vp = compute_ui_viewport(fb_w, fb_h);
             if (vp.sx > 0.0f && vp.sy > 0.0f) {
-                s.mx = (raw_x - vp.ox) / vp.sx;
-                s.my = (raw_y - vp.oy) / vp.sy;
+                s.mx = (fx - vp.ox) / vp.sx;
+                s.my = (fy - vp.oy) / vp.sy;
                 if (g_edge.prev_mx > -500.0f) {
                     s.moved = (std::fabs(s.mx - g_edge.prev_mx) > 1.0f || std::fabs(s.my - g_edge.prev_my) > 1.0f);
                 }
@@ -1359,12 +1296,16 @@ void hook_options_state2(CpuCtx* ctx) {
         g_opt_in_custom_pane = false;
         if (g_frame_counter > g_state_change_frame) {
             uint32_t sub = rd32(mem, opt_this + 0x8cu);
-            bool gfx_browsing = is_valid_guest_ptr(sub) && rd32(mem, sub + 0x20u) == 2u;
+            // Panel state 2 / substate 1 = browsing rows (substate 3 is the "Apply changes?" dialog)
+            bool gfx_browsing = is_valid_guest_ptr(sub) && rd32(mem, sub + 0x20u) == 2u && rd32(mem, sub + 0x24u) == 1u;
             if (gfx_browsing) {
                 float half_w = kRightW * 0.5f;
                 bool click_fixes = in.lclick &&
                                    pt_in_rect(in.mx, in.my, kRightX0 + half_w, kGfxSubTabY0, kRightX1, kGfxSubTabY0 + kSubTabH);
-                if (in.cat_l || in.cat_r || click_fixes) {
+                // 0x408140 = "any row edited but not applied"; switching would destroy the panel and drop those
+                // edits, so make the user back out natively (which shows the Apply prompt) first.
+                if ((in.cat_l || in.cat_r || click_fixes) &&
+                    call_thiscall(ctx, 0x00408140u, rd32(mem, sub + 0x80u)) == 0) {
                     set_graphics_subtab(ctx, opt_this, 1, true);
                     ctx->esp += 4u;
                     return;
@@ -1569,97 +1510,85 @@ void hook_options_state4(CpuCtx* ctx) {
 // Apply Live PC Fixes & Native BayoHook Engine Patches Each Frame
 // ============================================================================
 
-void apply_engine_mods(CpuCtx* ctx, uint32_t fb_w, uint32_t fb_h) {
+void apply_engine_mods(CpuCtx* ctx) {
     if (!ctx || !ctx->mem) return;
     uint8_t* mem = ctx->mem;
 
-    // 1. Shadow Map Resolution (0x5abbe6c -> Bayonetta's sub_0045b320 automatically recreates shadow RTs!)
-    uint32_t desired_shadow = 2048;
-    switch (g_settings.shadow_res) {
-        case ShadowResMode::Auto:  desired_shadow = (fb_h >= 1440) ? 4096u : 2048u; break;
-        case ShadowResMode::R1024: desired_shadow = 1024u; break;
-        case ShadowResMode::R2048: desired_shadow = 2048u; break;
-        case ShadowResMode::R4096: desired_shadow = 4096u; break;
-        case ShadowResMode::R8192: desired_shadow = 8192u; break;
-    }
-    // Only apply after the renderer has created its initial shadow map (0x5abbe70 != 0)
-    if (rd32(mem, VA_SHADOW_CURRENT_RES) != 0 && rd32(mem, VA_SHADOW_DESIRED_RES) != desired_shadow) {
-        wr32(mem, VA_SHADOW_DESIRED_RES, desired_shadow);
-    }
+    // Aspect ratio is not applied here: the game reads it once at boot from the PreserveAspect registry
+    // value, which gdi32_imm_shell.cpp answers from g_settings.aspect_mode.
 
-    // 2. Aspect Ratio (Ultrawide Hor+ support)
-    float target_aspect = 16.0f / 9.0f;
-    if (g_settings.aspect_mode == AspectMode::AutoNative && fb_w > 0 && fb_h > 0) {
-        target_aspect = static_cast<float>(fb_w) / static_cast<float>(fb_h);
-    }
-    wrf32(mem, VA_ASPECT_16_9, target_aspect);
-    wrf32(mem, VA_ASPECT_9_16, 1.0f / std::max(0.1f, target_aspect));
-
-    // Apply Aspect Ratio & Custom FOV directly to active cCamera (0x5b29050)
-    bool custom_aspect = (g_settings.aspect_mode == AspectMode::AutoNative) && (std::fabs(target_aspect - (16.0f / 9.0f)) > 0.02f);
-    if (custom_aspect || g_settings.fov_deg > 0) {
-        uint32_t saved_eax = ctx->eax, saved_ecx = ctx->ecx, saved_edx = ctx->edx, saved_esp = ctx->esp;
-        ctx->ecx = VA_CAM_MANAGER;
-        push32(ctx, GUEST_SENTINEL_RET);
-        dispatch_call(ctx, VA_CAM_GET_ACTIVE_FN);
-        uint32_t cam_va = ctx->eax;
-        ctx->esp = saved_esp;
-        if (is_valid_guest_ptr(cam_va)) {
-            if (custom_aspect) {
-                wrf32(mem, cam_va + 0x90u, target_aspect);
-                wr32(mem, cam_va + 0xa0u, 1u);
+    // 1. Camera FOV (active cCamera +0x94 = vertical FOV in radians, then rebuild its projection).
+    //    Remember the game's own value so "Default" can put it back.
+    static uint32_t fov_cam     = 0;
+    static float    fov_game    = 0.0f;
+    static float    fov_written = 0.0f;
+    if (g_settings.fov_deg > 0) {
+        uint32_t cam = call_thiscall(ctx, VA_CAM_GET_ACTIVE_FN, VA_CAM_MANAGER);
+        if (is_valid_guest_ptr(cam)) {
+            float want = static_cast<float>(g_settings.fov_deg) * (3.14159265f / 180.0f);
+            float cur  = rdf32(mem, cam + 0x94u);
+            if (cam != fov_cam || cur != fov_written) { fov_cam = cam; fov_game = cur; } // game set a new FOV
+            if (cur != want) {
+                wrf32(mem, cam + 0x94u, want);
+                call_thiscall(ctx, VA_CAM_REBUILD_PROJ_FN, cam);
             }
-            if (g_settings.fov_deg > 0) {
-                float fovy_rad = static_cast<float>(g_settings.fov_deg) * (3.14159265f / 180.0f);
-                wrf32(mem, cam_va + 0x94u, fovy_rad);
-            }
-            ctx->ecx = cam_va;
-            push32(ctx, GUEST_SENTINEL_RET);
-            dispatch_call(ctx, VA_CAM_REBUILD_PROJ_FN);
-            ctx->esp = saved_esp;
+            fov_written = want;
         }
-        ctx->eax = saved_eax; ctx->ecx = saved_ecx; ctx->edx = saved_edx;
+    } else if (fov_cam) {
+        uint32_t cam = call_thiscall(ctx, VA_CAM_GET_ACTIVE_FN, VA_CAM_MANAGER);
+        if (cam == fov_cam && rdf32(mem, cam + 0x94u) == fov_written) {
+            wrf32(mem, cam + 0x94u, fov_game);
+            call_thiscall(ctx, VA_CAM_REBUILD_PROJ_FN, cam);
+        }
+        fov_cam = 0;
     }
 
-    // 3. SSAO toggle (0xfde184) & Native Hide HUD flag (0x051ade54 bit 0x4 = GRAPHIC_NO_DISP_HUD)
-    wr32(mem, VA_OPT_SSAO, g_settings.ssao_enabled ? 1u : 0u);
+    // 2. Hide HUD (0x051ade54 bit 0x4 = GRAPHIC_NO_DISP_HUD). Leave the bit set on release if the game had set it.
+    static bool hud_was_set = false;
     if (g_settings.hide_hud) {
-        wr32(mem, VA_FLAG_GRAPHIC, rd32(mem, VA_FLAG_GRAPHIC) | FLAG_GRAPHIC_NO_HUD);
-        g_hud_flag_forced = true;
+        uint32_t f = rd32(mem, VA_FLAG_GRAPHIC);
+        if (!g_hud_flag_forced) { hud_was_set = (f & FLAG_GRAPHIC_NO_HUD) != 0; g_hud_flag_forced = true; }
+        wr32(mem, VA_FLAG_GRAPHIC, f | FLAG_GRAPHIC_NO_HUD);
     } else if (g_hud_flag_forced) {
-        wr32(mem, VA_FLAG_GRAPHIC, rd32(mem, VA_FLAG_GRAPHIC) & ~FLAG_GRAPHIC_NO_HUD);
+        if (!hud_was_set) wr32(mem, VA_FLAG_GRAPHIC, rd32(mem, VA_FLAG_GRAPHIC) & ~FLAG_GRAPHIC_NO_HUD);
         g_hud_flag_forced = false;
     }
 
-    // 3b. No Combo Drop (0x050a3edc = combo decay float 400.0f -> 0.0f)
-    if (g_settings.no_combo_drop) {
-        float combo_t = rdf32(mem, VA_COMBO_TIMER);
-        if (combo_t > 0.0f && combo_t < 395.0f) {
-            wrf32(mem, VA_COMBO_TIMER, 400.0f);
-        }
-    }
-
-    // 4. Game Speed / Turbo Multiplier (0xef6588)
+    // 3. Game Speed / Turbo Multiplier (0xef6588, written once by the game at boot)
     float speed = kGameSpeeds[std::clamp(g_settings.game_speed_idx, 0, kNumGameSpeeds - 1)];
     wrf32(mem, VA_GAME_SPEED, speed);
 
-    // 5. Camera Speed (0x5a97fc0)
-    static constexpr float kCamSpeedVals[] = { 0.65f, 1.00f, 1.50f, 2.20f };
-    if (g_settings.camera_speed != 1) {
-        wrf32(mem, VA_CAMERA_SPEED, kCamSpeedVals[std::clamp(g_settings.camera_speed, 0, 3)]);
+    // 4. Difficulty Override (0x5a985a0). Written only when the setting changes so the game's own
+    //    chapter-select choice wins afterwards; "Game Default" puts back the value we replaced.
+    static int      diff_last    = -1;
+    static uint32_t diff_saved   = 2;
+    static uint32_t diff_written = 0;
+    if (g_settings.difficulty_ovr != diff_last) {
+        if (diff_last < 0) diff_saved = rd32(mem, VA_DIFFICULTY);
+        if (g_settings.difficulty_ovr >= 0) {
+            diff_written = static_cast<uint32_t>(g_settings.difficulty_ovr);
+            wr32(mem, VA_DIFFICULTY, diff_written);
+        } else if (rd32(mem, VA_DIFFICULTY) == diff_written) {
+            wr32(mem, VA_DIFFICULTY, diff_saved); // only if the game hasn't picked a difficulty since
+        }
+        diff_last = g_settings.difficulty_ovr;
+    } else if (diff_last >= 0 && rd32(mem, VA_DIFFICULTY) != diff_written) {
+        // The game changed difficulty itself (chapter select, save load): drop the stale override
+        g_settings.difficulty_ovr = diff_last = -1;
     }
 
-    // 6. Difficulty Override (0x5a985a0)
-    if (g_settings.difficulty_ovr >= 0 && g_settings.difficulty_ovr <= 4) {
-        wr32(mem, VA_DIFFICULTY, static_cast<uint32_t>(g_settings.difficulty_ovr));
-    }
-
-    // 7. 3rd Accessory Slot (0x5aa74c4)
-    if (g_settings.third_accessory >= 0) {
+    // 5. 3rd Accessory Slot (0x5aa7468). On release, put back what the game's own rule (0x5028f0) puts
+    //    there: Immortal Marionette (12) on Very Easy / Easy, otherwise empty.
+    static bool acc_forced = false;
+    if (g_settings.third_accessory > 0) {
         wr32(mem, VA_ACC_SLOT_3, static_cast<uint32_t>(g_settings.third_accessory));
+        acc_forced = true;
+    } else if (acc_forced) {
+        wr32(mem, VA_ACC_SLOT_3, rd32(mem, VA_DIFFICULTY) <= 1u ? 12u : 0u);
+        acc_forced = false;
     }
 
-    // 8. Halos Actions
+    // 6. Halos Actions
     if (g_add_halos_req > 0) {
         int32_t cur = static_cast<int32_t>(rd32(mem, VA_HALOS));
         int32_t next = std::min<int32_t>(99999999, cur + g_add_halos_req);
@@ -1673,25 +1602,14 @@ void apply_engine_mods(CpuCtx* ctx, uint32_t fb_w, uint32_t fb_h) {
         g_max_halos_req = false;
     }
 
-    // 9. Magic Gauge (0x5aa74ac)
-    float max_magic = static_cast<float>(std::max<uint32_t>(8u, rd32(mem, VA_MAX_MAGIC_ORBS))) * 100.0f;
+    // 7. Magic Gauge (0x5aa74ac). Max = orbs * 50, with 16 orbs on Very Easy / Easy (mirrors 0x5023c0).
+    uint32_t orbs = (rd32(mem, VA_DIFFICULTY) <= 1u) ? 16u : rd32(mem, VA_MAX_MAGIC_ORBS);
+    float max_magic = static_cast<float>(orbs) * 50.0f;
     if (g_settings.inf_magic || g_refill_req) {
         wrf32(mem, VA_MAGIC_GAUGE, max_magic);
     }
 
-    // 10. Witch Time Timer (0x5aa749c / 0x5aa74a0)
-    if (g_trigger_wt_req) {
-        wr32(mem, VA_WT_TIMER_A, 600u);
-        wr32(mem, VA_WT_TIMER_B, 300u);
-        g_trigger_wt_req = false;
-    } else if (g_settings.inf_witch_time) {
-        uint32_t wt_a = rd32(mem, VA_WT_TIMER_A);
-        uint32_t wt_b = rd32(mem, VA_WT_TIMER_B);
-        if (wt_a > 0 && wt_a < 240u) wr32(mem, VA_WT_TIMER_A, 300u);
-        if (wt_b > 0 && wt_b < 120u) wr32(mem, VA_WT_TIMER_B, 180u);
-    }
-
-    // 11. Player Object Cheats (cPl0000* at 0xef5a60: +0x6b4 = cur_hp, +0x6bc = max_hp)
+    // 8. Player Object Cheats (cPl0000* at 0xef5a60: +0x6b4 = cur_hp, +0x6bc = max_hp)
     uint32_t pl = rd32(mem, VA_PLAYER_PTR);
     if (is_valid_guest_ptr(pl)) {
         if (pl != g_prev_player_ptr) {
@@ -1710,16 +1628,11 @@ void apply_engine_mods(CpuCtx* ctx, uint32_t fb_w, uint32_t fb_h) {
         if (g_refill_req && cur_hp > 0) {
             wr32(mem, pl + 0x6b4u, static_cast<uint32_t>(full_hp));
         }
+        // God Mode damage is zeroed in hook_take_damage; this covers HP changes that bypass it.
         if (g_settings.god_mode && cur_hp > 0) {
             if (cur_hp < full_hp) wr32(mem, pl + 0x6b4u, static_cast<uint32_t>(full_hp));
-            wr32(mem, pl + 0x94c08u, 0u);
         } else if (g_settings.one_hp_mode && cur_hp > 1) {
             wr32(mem, pl + 0x6b4u, 1u);
-        }
-
-        if (g_settings.inf_jumps) {
-            // Reset mid-air jump counter on cPl0000
-            wr32(mem, pl + 0x95d88u, 0u);
         }
     } else {
         g_prev_player_ptr = 0;
@@ -1727,7 +1640,34 @@ void apply_engine_mods(CpuCtx* ctx, uint32_t fb_w, uint32_t fb_h) {
     }
     g_refill_req = false;
 
-    // 12. Room Jump (SCARBOROUGH_ROOM_JUMP), fired once
+    // 9. system_data has two cGameData copies that both save to the same file: every options tab edits
+    //    the first, except the Graphics tab, which edits +0x150..+0x188 of the second. Keep them in sync
+    //    so whichever saves last doesn't revert the other's settings (volumes, bindings, graphics).
+    if (rd32(mem, VA_GAMEDATA) == SYSTEM_DATA_MAGIC && rd32(mem, VA_GAMEDATA_2) == SYSTEM_DATA_MAGIC &&
+        rd32(mem, VA_SAVE_BUSY) == 0) {
+        // One-time repairs of system_data written by older builds:
+        //  - the whole options block zeroed by a Graphics-tab save (SE/BGM muted, camera speed 0)
+        //  - camera speed above the native 0..1 slider range, left by the removed Camera Rotation Speed cheat
+        static bool options_checked = false;
+        if (!options_checked) {
+            options_checked = true;
+            bool all_zero = true;
+            for (uint32_t off = 0xf0u; off < 0x150u; off += 4u) all_zero = all_zero && rd32(mem, VA_GAMEDATA + off) == 0;
+            if (all_zero) {
+                wrf32(mem, VA_GAMEDATA + 0xf0u, 5.0f / 17.0f); // native camera speed default (0x5026b0)
+                wrf32(mem, VA_GAMEDATA + 0x11cu, 1.0f);        // SE volume
+                wrf32(mem, VA_GAMEDATA + 0x120u, 1.0f);        // BGM volume
+                std::fprintf(stderr, "[scarborough mods] Restored zeroed sound/camera options in system_data\n");
+            }
+            float cam = rdf32(mem, VA_GAMEDATA + 0xf0u);
+            if (!(cam >= 0.0f && cam <= 1.0f)) wrf32(mem, VA_GAMEDATA + 0xf0u, 1.0f); // native setter 0x501970 clamps to 1
+        }
+        std::memcpy(mem + VA_GAMEDATA_2 + 0x4u, mem + VA_GAMEDATA + 0x4u, 0x150 - 0x4);
+        std::memcpy(mem + VA_GAMEDATA + 0x150u, mem + VA_GAMEDATA_2 + 0x150u, 0x188 - 0x150);
+        std::memcpy(mem + VA_GAMEDATA_2 + 0x188u, mem + VA_GAMEDATA + 0x188u, 0x690 - 0x188);
+    }
+
+    // 10. Room Jump (SCARBOROUGH_ROOM_JUMP), fired once
     if (g_room_jump_room >= 0 && !(rd32(mem, VA_FLAG_SYSTEM) & FLAG_SYSTEM_PAUSED) &&
         rd32(mem, VA_SCENE_MGR + 0x20u) == SCENE_STATE_RUNNING) {
         call_thiscall(ctx, VA_ROOM_JUMP_FN, VA_SCENE_MGR,
@@ -2023,9 +1963,8 @@ void mods_init(uint8_t* guest_mem) {
             std::fprintf(stderr, "[scarborough mods] Hooked Behavior::TakeDamage (0x%08x)\n", VA_TAKE_DAMAGE_FN);
         }
     }
-    std::fprintf(stderr, "[scarborough mods] Initialized (DoF=%d, Shadows=%d, Aspect=%d, FOV=%d, VSync=%d)\n",
+    std::fprintf(stderr, "[scarborough mods] Initialized (DoF=%d, Aspect=%d, FOV=%d, VSync=%d)\n",
                  static_cast<int>(g_settings.dof_mode),
-                 static_cast<int>(g_settings.shadow_res),
                  static_cast<int>(g_settings.aspect_mode),
                  g_settings.fov_deg,
                  static_cast<int>(g_settings.vsync_mode));
@@ -2033,7 +1972,9 @@ void mods_init(uint8_t* guest_mem) {
 
 void mods_on_frame(CpuCtx* ctx, uint32_t fb_w, uint32_t fb_h) {
     ++g_frame_counter;
-    apply_engine_mods(ctx, fb_w, fb_h);
+    g_fb_w = fb_w;
+    g_fb_h = fb_h;
+    apply_engine_mods(ctx);
 }
 
 void mods_on_mouse_wheel(float delta_y) {
@@ -2042,6 +1983,8 @@ void mods_on_mouse_wheel(float delta_y) {
 }
 
 const ScarboroughSettings& mods_get_settings() { return g_settings; }
+
+void mods_note_game_aspect(bool preserve) { g_game_preserve_aspect = preserve; }
 
 uint32_t mods_get_effective_dof_scale(uint32_t fb_h) {
     switch (g_settings.dof_mode) {
@@ -2082,6 +2025,10 @@ bool mods_consume_dof_dirty() {
 
 bool mods_consume_vsync_dirty() {
     return g_vsync_dirty.exchange(false, std::memory_order_relaxed);
+}
+
+void mods_mark_vsync_dirty() {
+    g_vsync_dirty.store(true, std::memory_order_relaxed);
 }
 
 NativeFontAtlas mods_get_font_atlas() {
@@ -2298,7 +2245,7 @@ void mods_build_ui_vertices(uint32_t fb_w, uint32_t fb_h, std::vector<NativeUiVe
         // Scarborough Fixes sub-tab is active inside the native Graphics tab!
         draw_custom_list(
             0, kGfxListY0, in_state2 && g_opt_in_custom_pane,
-            "Configure ultrawide aspect ratio, camera FOV, Vulkan V-Sync, ambient occlusion, and HUD visibility.",
+            "Configure ultrawide aspect ratio, camera FOV, Vulkan V-Sync, and HUD visibility.",
             "Press Enter / A to edit, or Q / E (LB / RB) to switch back to Game Graphics.",
             "Q / E or LB / RB: Game Graphics     LEFT / RIGHT: Change     ENTER / A: Toggle");
         return;

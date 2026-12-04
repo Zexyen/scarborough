@@ -38,6 +38,10 @@ void d3d9_helper_set_const_f(CpuCtx* ctx, uint32_t dev_va, bool is_ps, uint32_t 
 
 namespace {
 
+// Last PresentationInterval the game passed to CreateDevice/Reset (native Graphics > VSync row)
+constexpr uint32_t kD3DPresentIntervalImmediate = 0x80000000u;
+uint32_t g_native_present_interval = 0;
+
 // ---------------- Constants & Utilities ----------------
 
 static constexpr uint32_t MAX_FRAMES = 2;
@@ -614,6 +618,7 @@ struct SamplerKey {
     uint8_t mag = 2, minf = 2, mipf = 2;
     uint8_t aniso = 1;
     uint8_t border_kind = 0; // 0=trans_black, 1=opaque_black, 2=opaque_white
+    float   lod_bias = 0.0f; // D3DSAMP_MIPMAPLODBIAS (native Graphics > Texture Quality)
     bool operator==(const SamplerKey& o) const {
         return std::memcmp(this, &o, sizeof(SamplerKey)) == 0;
     }
@@ -1050,13 +1055,15 @@ struct D3D9Device {
         vkGetPhysicalDeviceSurfacePresentModesKHR(phys_dev, surface, &pm_cnt, nullptr);
         std::vector<VkPresentModeKHR> pms(pm_cnt);
         vkGetPhysicalDeviceSurfacePresentModesKHR(phys_dev, surface, &pm_cnt, pms.data());
-        // Select Vulkan PresentMode from in-game Scarborough setting (with optional env override)
+        // Select Vulkan PresentMode: native Graphics > VSync Off wins, otherwise the Scarborough setting
+        // picks how V-Sync is done (with optional env override)
         VkPresentModeKHR want_pm = VK_PRESENT_MODE_MAILBOX_KHR;
         switch (mods_get_settings().vsync_mode) {
             case VSyncMode::Mailbox:   want_pm = VK_PRESENT_MODE_MAILBOX_KHR; break;
             case VSyncMode::Fifo:      want_pm = VK_PRESENT_MODE_FIFO_KHR; break;
             case VSyncMode::Immediate: want_pm = VK_PRESENT_MODE_IMMEDIATE_KHR; break;
         }
+        if (g_native_present_interval == kD3DPresentIntervalImmediate) want_pm = VK_PRESENT_MODE_IMMEDIATE_KHR;
         if (std::getenv("SCARBOROUGH_VSYNC_FIFO") != nullptr) want_pm = VK_PRESENT_MODE_FIFO_KHR;
         else if (std::getenv("SCARBOROUGH_NO_VSYNC") != nullptr) want_pm = VK_PRESENT_MODE_IMMEDIATE_KHR;
 
@@ -1880,6 +1887,8 @@ struct D3D9Device {
         if (bc == 0) k.border_kind = 0;
         else if ((bc & 0x00FFFFFFu) == 0) k.border_kind = 1;
         else k.border_kind = 2;
+        float bias = std::bit_cast<float>(sampler_states[s][8]);
+        k.lod_bias = (std::fabs(bias) <= 16.0f) ? bias : 0.0f; // also rejects NaN
 
         auto it = sampler_cache.find(k);
         if (it != sampler_cache.end()) return it->second;
@@ -1893,6 +1902,7 @@ struct D3D9Device {
         ci.addressModeW = d3daddr_to_vk(k.addr_w, has_mirror_clamp);
         ci.minLod = 0.0f;
         ci.maxLod = (k.mipf == 0) ? 0.25f : VK_LOD_CLAMP_NONE;
+        ci.mipLodBias = std::clamp(k.lod_bias, -phys_props.limits.maxSamplerLodBias, phys_props.limits.maxSamplerLodBias);
         if (has_anisotropy && k.aniso > 1) {
             ci.anisotropyEnable = VK_TRUE;
             ci.maxAnisotropy = std::min(static_cast<float>(k.aniso), phys_props.limits.maxSamplerAnisotropy);
@@ -3624,6 +3634,13 @@ void buf_GetDesc(CpuCtx* ctx) {
 void dev_reset_common(CpuCtx* ctx, uint32_t dev_va, uint32_t pp_va) {
     auto* dev = com_get<D3D9Device>(ctx, dev_va);
     if (!dev || !pp_va) return;
+    if (!dev->is_probe_device) {
+        uint32_t pi = rd32(ctx->mem, pp_va + 0x34); // PresentationInterval (native Graphics > VSync)
+        if (pi != g_native_present_interval) {
+            g_native_present_interval = pi;
+            mods_mark_vsync_dirty();
+        }
+    }
     uint32_t w = rd32(ctx->mem, pp_va + 0);
     uint32_t h = rd32(ctx->mem, pp_va + 4);
     if (w > 0 && h > 0 && (w != dev->width || h != dev->height)) {
@@ -4718,6 +4735,7 @@ uint32_t create_device_common(CpuCtx* ctx, uint32_t d3d9_va, uint32_t pp_va) {
         dev->phys_props = g_primary_dev->phys_props;
         dev->vram_bytes = g_primary_dev->vram_bytes;
     } else {
+        if (pp_va) g_native_present_interval = rd32(ctx->mem, pp_va + 0x34);
         dev->init_vk();
         g_primary_dev = dev;
     }
