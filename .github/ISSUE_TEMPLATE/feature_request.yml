@@ -1,0 +1,21 @@
+name: Feature request
+description: A setting or feature Scarborough should have
+labels: [enhancement]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What you want
+      description: What it should do, and where it would be (launcher, the Scarborough menu, the game's Options).
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why
+      description: The problem it solves for you. If another port or game has it, name it.
+  - type: input
+    id: version
+    attributes:
+      label: Scarborough version
+      placeholder: v0.2.0
