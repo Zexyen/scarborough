@@ -16,7 +16,8 @@ SDL_Window* g_main_sdl_window = nullptr;
 
 namespace {
 
-constexpr uint32_t MAIN_HWND = 0x00010010u;
+constexpr uint32_t MAIN_HWND    = 0x00010010u;
+constexpr uint32_t DESKTOP_HWND = 0x00010001u;
 
 struct WinMsg {
     uint32_t hwnd;
@@ -182,7 +183,18 @@ void u32_SetForegroundWindow(CpuCtx* ctx) { ret_stdcall(ctx, 4, 1); }
 void u32_SetFocus(CpuCtx* ctx)        { ret_stdcall(ctx, 4, MAIN_HWND); }
 void u32_GetFocus(CpuCtx* ctx)        { ret_stdcall(ctx, 0, g_has_focus ? MAIN_HWND : 0u); }
 void u32_IsIconic(CpuCtx* ctx)        { ret_stdcall(ctx, 4, 0); }
-void u32_GetDesktopWindow(CpuCtx* ctx){ ret_stdcall(ctx, 0, MAIN_HWND); }
+void get_primary_desktop_dims(int& out_w, int& out_h) {
+    out_w = g_win_w;
+    out_h = g_win_h;
+    if (SDL_DisplayID disp = SDL_GetPrimaryDisplay()) {
+        if (const SDL_DisplayMode* dm = SDL_GetDesktopDisplayMode(disp); dm && dm->w > 0 && dm->h > 0) {
+            out_w = dm->w;
+            out_h = dm->h;
+        }
+    }
+}
+
+void u32_GetDesktopWindow(CpuCtx* ctx){ ret_stdcall(ctx, 0, DESKTOP_HWND); }
 void u32_FindWindowA(CpuCtx* ctx)     { ret_stdcall(ctx, 8, 0); }
 
 void u32_SetWindowTextA(CpuCtx* ctx) {
@@ -198,12 +210,15 @@ void u32_GetWindowTextA(CpuCtx* ctx) {
 }
 
 void u32_GetClientRect(CpuCtx* ctx) {
+    uint32_t hwnd = arg32(ctx, 0);
     uint32_t r = arg32(ctx, 1);
     if (r) {
+        int w = g_win_w, h = g_win_h;
+        if (hwnd == DESKTOP_HWND) get_primary_desktop_dims(w, h);
         wr32(ctx->mem, r + 0, 0);
         wr32(ctx->mem, r + 4, 0);
-        wr32(ctx->mem, r + 8, static_cast<uint32_t>(g_win_w));
-        wr32(ctx->mem, r + 12, static_cast<uint32_t>(g_win_h));
+        wr32(ctx->mem, r + 8, static_cast<uint32_t>(w));
+        wr32(ctx->mem, r + 12, static_cast<uint32_t>(h));
     }
     ret_stdcall(ctx, 8, 1);
 }
@@ -220,17 +235,6 @@ void u32_SetWindowPos(CpuCtx* ctx) {
 }
 void u32_SetWindowLongA(CpuCtx* ctx) { ret_stdcall(ctx, 12, 0); }
 void u32_SetClassLongA(CpuCtx* ctx)  { ret_stdcall(ctx, 12, 0); }
-
-void get_primary_desktop_dims(int& out_w, int& out_h) {
-    out_w = g_win_w;
-    out_h = g_win_h;
-    if (SDL_DisplayID disp = SDL_GetPrimaryDisplay()) {
-        if (const SDL_DisplayMode* dm = SDL_GetDesktopDisplayMode(disp); dm && dm->w > 0 && dm->h > 0) {
-            out_w = dm->w;
-            out_h = dm->h;
-        }
-    }
-}
 
 void u32_GetSystemMetrics(CpuCtx* ctx) {
     int idx = argi32(ctx, 0);

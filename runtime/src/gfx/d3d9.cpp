@@ -737,6 +737,12 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL vk_debug_callback(
 static std::atomic<uint32_t> g_next_shader_id{1};
 
 struct D3D9Device {
+    // COM / lifecycle metadata
+    uint32_t                 self_va = 0;
+    uint32_t                 parent_d3d9_va = 0;
+    bool                     is_probe_device = false;
+    uint64_t                 vram_bytes = 1024ull * 1024ull * 1024ull;
+
     // Vulkan core handles
     VkInstance               instance = VK_NULL_HANDLE;
     VkDebugUtilsMessengerEXT debug_messenger = VK_NULL_HANDLE;
@@ -1498,6 +1504,17 @@ struct D3D9Device {
             return;
         }
         gpu_name = phys_props.deviceName;
+        {
+            VkPhysicalDeviceMemoryProperties mp{};
+            vkGetPhysicalDeviceMemoryProperties(phys_dev, &mp);
+            uint64_t local_vram = 0;
+            for (uint32_t i = 0; i < mp.memoryHeapCount; ++i) {
+                if (mp.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+                    local_vram += mp.memoryHeaps[i].size;
+                }
+            }
+            if (local_vram > 0) vram_bytes = local_vram;
+        }
 
         // Probe features & extensions
         VkPhysicalDeviceFeatures avail_f{};
@@ -4598,7 +4615,89 @@ void d3d9_GetDeviceCaps(CpuCtx* ctx) {
     ret_stdcall(ctx, 16, 0);
 }
 
-uint32_t create_device_common(CpuCtx* ctx, uint32_t pp_va) {
+struct D3D9Root {
+    std::atomic<uint32_t> refcount{1};
+    uint32_t              self_va = 0;
+};
+
+uint32_t d3d9_root_addref_raw(D3D9Root* r) {
+    if (!r) return 1;
+    return r->refcount.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
+uint32_t d3d9_root_release_raw(D3D9Root* r) {
+    if (!r) return 0;
+    uint32_t prev = r->refcount.fetch_sub(1, std::memory_order_acq_rel);
+    if (prev > 1) return prev - 1;
+    if (r->self_va) com_destroy_object(r->self_va);
+    delete r;
+    return 0;
+}
+
+void d3d9_AddRef(CpuCtx* ctx) {
+    ret_stdcall(ctx, 4, d3d9_root_addref_raw(com_get<D3D9Root>(ctx, arg32(ctx, 0))));
+}
+
+void d3d9_Release(CpuCtx* ctx) {
+    ret_stdcall(ctx, 4, d3d9_root_release_raw(com_get<D3D9Root>(ctx, arg32(ctx, 0))));
+}
+
+void dev_AddRef(CpuCtx* ctx) {
+    auto* dev = com_get<D3D9Device>(ctx, arg32(ctx, 0));
+    ret_stdcall(ctx, 4, dev ? (dev->refcount.fetch_add(1, std::memory_order_relaxed) + 1) : 1u);
+}
+
+void dev_Release(CpuCtx* ctx) {
+    auto* dev = com_get<D3D9Device>(ctx, arg32(ctx, 0));
+    if (!dev) { ret_stdcall(ctx, 4, 0); return; }
+    uint32_t prev = dev->refcount.fetch_sub(1, std::memory_order_acq_rel);
+    if (prev > 1) { ret_stdcall(ctx, 4, prev - 1); return; }
+    if (dev->is_probe_device) {
+        replace_surf_binding(ctx, dev->cur_rt[0], 0);
+        replace_surf_binding(ctx, dev->cur_ds, 0);
+        if (dev->backbuffer_va) {
+            surf_release_raw(ctx, com_get<D3D9Surface>(ctx, dev->backbuffer_va));
+            dev->backbuffer_va = 0;
+        }
+        if (dev->depthbuffer_va) {
+            surf_release_raw(ctx, com_get<D3D9Surface>(ctx, dev->depthbuffer_va));
+            dev->depthbuffer_va = 0;
+        }
+        if (dev->parent_d3d9_va) {
+            d3d9_root_release_raw(com_get<D3D9Root>(ctx, dev->parent_d3d9_va));
+            dev->parent_d3d9_va = 0;
+        }
+        if (dev->self_va) com_destroy_object(dev->self_va);
+        delete dev;
+        ret_stdcall(ctx, 4, 0);
+        return;
+    }
+    dev->refcount.store(1, std::memory_order_relaxed);
+    ret_stdcall(ctx, 4, 1);
+}
+
+void dev_GetAvailableTextureMem(CpuCtx* ctx) {
+    auto* dev = com_get<D3D9Device>(ctx, arg32(ctx, 0));
+    uint64_t bytes = dev ? dev->vram_bytes : (1024ull * 1024ull * 1024ull);
+    // Clamp below 4 GiB so 32-bit UINT (and >> 20 MB conversion) never wraps on >=4 GiB GPUs
+    uint32_t clamped = static_cast<uint32_t>(std::min<uint64_t>(bytes, 0xFFF00000ull));
+    ret_stdcall(ctx, 4, clamped);
+}
+
+void dev_GetDirect3D(CpuCtx* ctx) {
+    auto* dev = com_get<D3D9Device>(ctx, arg32(ctx, 0));
+    uint32_t out = arg32(ctx, 1);
+    if (!dev || !out || !dev->parent_d3d9_va) {
+        if (out) wr32(ctx->mem, out, 0);
+        ret_stdcall(ctx, 8, 0x8876086Cu); // D3DERR_INVALIDCALL
+        return;
+    }
+    d3d9_root_addref_raw(com_get<D3D9Root>(ctx, dev->parent_d3d9_va));
+    wr32(ctx->mem, out, dev->parent_d3d9_va);
+    ret_stdcall(ctx, 8, 0);
+}
+
+uint32_t create_device_common(CpuCtx* ctx, uint32_t d3d9_va, uint32_t pp_va) {
     auto* dev = new D3D9Device();
     if (pp_va) {
         uint32_t w = rd32(ctx->mem, pp_va + 0);
@@ -4609,24 +4708,41 @@ uint32_t create_device_common(CpuCtx* ctx, uint32_t pp_va) {
             dev->scissor[2] = static_cast<int32_t>(w); dev->scissor[3] = static_cast<int32_t>(h);
         }
     }
-    dev->init_vk();
-    g_primary_dev = dev;
+    const bool is_probe = (g_primary_dev != nullptr);
+    if (is_probe) {
+        // Secondary / capability-probe device (e.g. Bayonetta's GetVideoMemoryViaD3D9
+        // when opening Graphics Settings). Never create a duplicate Vulkan instance,
+        // surface, or swapchain on the live SDL window, and never clobber g_primary_dev.
+        dev->is_probe_device = true;
+        dev->gpu_name = g_primary_dev->gpu_name;
+        dev->phys_props = g_primary_dev->phys_props;
+        dev->vram_bytes = g_primary_dev->vram_bytes;
+    } else {
+        dev->init_vk();
+        g_primary_dev = dev;
+    }
+    if (d3d9_va) {
+        d3d9_root_addref_raw(com_get<D3D9Root>(ctx, d3d9_va));
+        dev->parent_d3d9_va = d3d9_va;
+    }
     dev->backbuffer_va  = make_surface_obj(dev, dev->width, dev->height, 21, 1, true, false);
     dev->depthbuffer_va = make_surface_obj(dev, dev->width, dev->height, 75, 2, false, true);
     replace_surf_binding(ctx, dev->cur_rt[0], dev->backbuffer_va);
     replace_surf_binding(ctx, dev->cur_ds,    dev->depthbuffer_va);
     uint32_t obj = com_create_object(g_vt_dev9ex, dev);
-    std::fprintf(stderr, "[scarborough] Created IDirect3DDevice9Ex (Vulkan 1.3) %ux%u -> 0x%08x\n", dev->width, dev->height, obj);
+    dev->self_va = obj;
+    std::fprintf(stderr, "[scarborough] Created IDirect3DDevice9Ex (%s) %ux%u -> 0x%08x\n",
+                 is_probe ? "probe" : "Vulkan 1.3", dev->width, dev->height, obj);
     return obj;
 }
 
 void d3d9_CreateDevice(CpuCtx* ctx) {
-    uint32_t obj = create_device_common(ctx, arg32(ctx, 5));
+    uint32_t obj = create_device_common(ctx, arg32(ctx, 0), arg32(ctx, 5));
     if (uint32_t out = arg32(ctx, 6)) wr32(ctx->mem, out, obj);
     ret_stdcall(ctx, 28, 0);
 }
 void d3d9_CreateDeviceEx(CpuCtx* ctx) {
-    uint32_t obj = create_device_common(ctx, arg32(ctx, 5));
+    uint32_t obj = create_device_common(ctx, arg32(ctx, 0), arg32(ctx, 5));
     if (uint32_t out = arg32(ctx, 7)) wr32(ctx->mem, out, obj);
     ret_stdcall(ctx, 32, 0);
 }
@@ -4767,12 +4883,12 @@ void init_d3d9_vtables() {
 
     g_vt_dev9ex = com_create_vtable("IDirect3DDevice9Ex", {
         /* 0  */ { "QueryInterface", &d3d_ok<12, 0x80004002u> },
-        /* 1  */ { "AddRef", &d3d_ok<4, 2> },
-        /* 2  */ { "Release", &d3d_ok<4, 1> },
+        /* 1  */ { "AddRef", &dev_AddRef },
+        /* 2  */ { "Release", &dev_Release },
         /* 3  */ { "TestCooperativeLevel", &d3d_ok<4, 0> },
-        /* 4  */ { "GetAvailableTextureMem", &d3d_ok<4, 1024u * 1024u * 1024u> },
+        /* 4  */ { "GetAvailableTextureMem", &dev_GetAvailableTextureMem },
         /* 5  */ { "EvictManagedResources", &d3d_ok<4, 0> },
-        /* 6  */ { "GetDirect3D", &d3d_ok<8, 0> },
+        /* 6  */ { "GetDirect3D", &dev_GetDirect3D },
         /* 7  */ { "GetDeviceCaps", &dev_GetDeviceCaps },
         /* 8  */ { "GetDisplayMode", [](CpuCtx* c) { if (uint32_t p = arg32(c, 2)) fill_desktop_mode(c->mem, p, false); ret_stdcall(c, 12, 0); } },
         /* 9  */ { "GetCreationParameters", &d3d_ok<8, 0> },
@@ -4904,8 +5020,8 @@ void init_d3d9_vtables() {
 
     g_vt_d3d9ex = com_create_vtable("IDirect3D9Ex", {
         /* 0  */ { "QueryInterface", &d3d_ok<12, 0x80004002u> },
-        /* 1  */ { "AddRef", &d3d_ok<4, 2> },
-        /* 2  */ { "Release", &d3d_ok<4, 1> },
+        /* 1  */ { "AddRef", &d3d9_AddRef },
+        /* 2  */ { "Release", &d3d9_Release },
         /* 3  */ { "RegisterSoftwareDevice", &d3d_ok<8, 0> },
         /* 4  */ { "GetAdapterCount", &d3d_ok<4, 1> },
         /* 5  */ { "GetAdapterIdentifier", &d3d9_GetAdapterIdentifier },
@@ -4939,7 +5055,9 @@ void init_d3d9_vtables() {
 void d3d9_Direct3DCreate9Ex(CpuCtx* ctx) {
     init_d3d9_vtables();
     uint32_t out = arg32(ctx, 1);
-    uint32_t obj = com_create_object(g_vt_d3d9ex, nullptr);
+    auto* root = new D3D9Root();
+    uint32_t obj = com_create_object(g_vt_d3d9ex, root);
+    root->self_va = obj;
     if (out) wr32(ctx->mem, out, obj);
     std::fprintf(stderr, "[scarborough] Direct3DCreate9Ex() -> 0x%08x\n", obj);
     ret_stdcall(ctx, 8, 0);
