@@ -1,0 +1,69 @@
+name: Bug report
+description: Something fails or looks wrong in setup, the launcher or the game
+labels: [bug]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Scarborough version
+      placeholder: v0.2.0
+    validations:
+      required: true
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where it happens
+      options:
+        - Setup or build (check install, lift, compile)
+        - Launcher
+        - In the game
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: System
+      options:
+        - Windows 11
+        - Windows 10
+        - Linux
+        - SteamOS (Steam Deck or another handheld)
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: Graphics card and driver version
+      placeholder: RX 6700 XT, Adrenalin 25.10.2
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens
+      description: >-
+        What you see and what you expected. For the game: the chapter and verse, and the exit code if the launcher shows one.
+        For setup: the step that fails and its full message. A picture or a short video helps a lot with graphics problems.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How to make it happen
+      description: The steps from the start of the game or the launcher. Say if it happens every time. A save file close to the place helps.
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: >-
+        Scarborough doesn't write a log file yet. Start it from a terminal (`scarborough-launcher`, or `scarborough` for the
+        game alone) and paste or attach everything it prints, up to the problem. Setup or build: the lines the launcher shows
+        when the step fails.
+    validations:
+      required: true
+  - type: textarea
+    id: changes
+    attributes:
+      label: Changed settings
+      description: What you changed in the Scarborough menu (graphics, cheats, tools), or attach `settings.ini` from `%APPDATA%\scarborough` (Windows) or `~/.config/scarborough` (Linux).
