@@ -238,7 +238,17 @@ void u32_SetWindowPos(CpuCtx* ctx) {
     }
     ret_stdcall(ctx, 28, 1);
 }
-void u32_SetWindowLongA(CpuCtx* ctx) { ret_stdcall(ctx, 12, 0); }
+void u32_SetWindowLongA(CpuCtx* ctx) {
+    // The game switches screen mode by restyling its window: WS_POPUP (no WS_CAPTION)
+    // for borderless/fullscreen, WS_CAPTION for windowed. Desktop fullscreen rather than
+    // an undecorated desktop-sized window, since Wayland ignores window positioning.
+    if (arg32(ctx, 0) == MAIN_HWND && argi32(ctx, 1) == -16 /*GWL_STYLE*/ && g_main_sdl_window) {
+        const bool borderless = (arg32(ctx, 2) & 0x00C00000u /*WS_CAPTION*/) == 0;
+        if (!SDL_SetWindowFullscreen(g_main_sdl_window, borderless))
+            std::fprintf(stderr, "[scarborough] SDL_SetWindowFullscreen failed: %s\n", SDL_GetError());
+    }
+    ret_stdcall(ctx, 12, 0);
+}
 void u32_SetClassLongA(CpuCtx* ctx)  { ret_stdcall(ctx, 12, 0); }
 
 void u32_GetSystemMetrics(CpuCtx* ctx) {
