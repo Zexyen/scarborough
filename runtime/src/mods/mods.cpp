@@ -16,19 +16,49 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <sstream>
 #include <string>
 #include <vector>
 
 namespace scarborough {
 
+extern SDL_Window* g_main_sdl_window;
+
 namespace {
 
 // ============================================================================
 // Bayonetta 1 PC Verified Guest Memory Addresses
 // ============================================================================
-constexpr uint32_t VA_OPTIONS_STATE_TABLE = 0x00f3e88cu; // [0]=init, [1]=0x00b3dff0 (main options select)
+constexpr uint32_t VA_OPTIONS_STATE_TABLE = 0x00f3e88cu; // [0..4] = init, select, subpanel, fadeout, done
+constexpr uint32_t VA_OPTIONS_INIT_FN     = 0x00b3dc00u;
 constexpr uint32_t VA_OPTIONS_SELECT_FN   = 0x00b3dff0u;
+constexpr uint32_t VA_OPTIONS_SUBPANEL_FN = 0x00b3de20u;
+constexpr uint32_t VA_OPTIONS_EXIT_FN     = 0x00b3d940u;
+constexpr uint32_t VA_OPTIONS_DONE_FN     = 0x00b3dae0u;
+
+constexpr uint32_t VA_OPT_REFRESH_LEFT    = 0x00b3d670u; // thiscall(opt) -> updates left tabs + native desc
+constexpr uint32_t VA_OPT_SPAWN_RIGHT     = 0x00b3d810u; // thiscall(opt) -> destroys/spawns [opt+0x8c]
+constexpr uint32_t VA_OPT_DESTROY_OBJ     = 0x00b32c00u; // cdecl(void** slot) -> destroys *slot & sets 0
+constexpr uint32_t VA_OPT_DIM_LEFT        = 0x00b3d870u; // thiscall(opt, uint32_t flag) -> dims left tabs
+constexpr uint32_t VA_OPT_HIDE_SPRITE     = 0x00b32f70u; // thiscall(opt, uint32_t slot) -> hides highlight sprite
+constexpr uint32_t VA_OPT_SET_STATE       = 0x00ad11c0u; // thiscall(opt, state, sub, a, b)
+constexpr uint32_t VA_OPT_PLAY_SFX        = 0x00acf590u; // thiscall(opt, sfx_id)
+constexpr uint32_t VA_OPT_DESC_MGR        = 0x05b6a6c0u;
+constexpr uint32_t VA_OPT_HIDE_DESC       = 0x00b32060u; // thiscall(0x5b6a6c0)
+constexpr uint32_t VA_OPT_PROMPT_MGR      = 0x05b6a714u;
+constexpr uint32_t VA_OPT_PROMPT_MAIN     = 0x00b324d0u; // thiscall(0x5b6a714)
+constexpr uint32_t VA_OPT_PROMPT_SUB      = 0x00b32500u; // thiscall(0x5b6a714)
+constexpr uint32_t VA_OPT_CLOSE_MGR       = 0x05b6a724u;
+constexpr uint32_t VA_OPT_CHECK_CLOSE     = 0x00b32610u; // thiscall(0x5b6a724) -> uint32_t
+constexpr uint32_t VA_OPT_EXIT_SUB        = 0x00b32630u; // thiscall(0x5b6a724)
+constexpr uint32_t VA_OPT_ENTER_SUB       = 0x00b32640u; // thiscall(0x5b6a724)
+
+constexpr uint32_t VA_UI_BTN_EDGE         = 0x05acbfccu; // bit 0x10=Confirm, 0x60=Cancel
+constexpr uint32_t VA_UI_DIR_REPEAT       = 0x05acbfd4u; // 0x1|0x10000=L, 0x2|0x20000=R, 0x4|0x80000=D, 0x8|0x40000=U
+constexpr uint32_t VA_MOUSE_TABLE         = 0x05accbecu;
+constexpr uint32_t VA_MOUSE_OWNER         = 0x05accbf8u;
+
 constexpr uint32_t VA_PLAY_SFX_FN         = 0x005160f0u; // cdecl(const char* bank, uint32_t id)
 constexpr uint32_t VA_SFX_BANK_SYS        = 0x00d9d71cu; // "sys"
 constexpr uint32_t VA_CAM_GET_ACTIVE_FN   = 0x00aaa2c0u; // thiscall(0x5b29050) -> cCamera*
@@ -62,6 +92,10 @@ constexpr uint32_t SFX_CONFIRM = 0x1eu;
 constexpr uint32_t SFX_CURSOR  = 0x1fu;
 constexpr uint32_t SFX_CANCEL  = 0x20u;
 
+constexpr uint32_t kNativeTabCount      = 6u; // Bayonetta native tabs 0..5
+constexpr uint32_t kGraphicsTabIndex    = 5u; // Native Graphics tab (hosts Game Graphics + Scarborough Fixes)
+constexpr uint32_t kScarboroughTabIndex = 6u; // Embedded 7th tab (hosts Combat & Cheats + Player & Tools)
+
 // Valid guest heap pointer check
 inline bool is_valid_guest_ptr(uint32_t va) {
     return va >= 0x00400000u && va < 0x7F000000u && (va & 3u) == 0;
@@ -72,16 +106,23 @@ inline bool is_valid_guest_ptr(uint32_t va) {
 // ============================================================================
 
 ScarboroughSettings g_settings{};
-std::atomic<bool>   g_menu_open{ false };
 std::atomic<bool>   g_dof_dirty{ false };
 std::atomic<bool>   g_vsync_dirty{ false };
+std::atomic<int>    g_mouse_wheel_steps{ 0 };
 
 uint64_t g_frame_counter       = 0;
 uint64_t g_options_seen_frame  = 0;
-uint32_t g_pending_sfx         = 0;
+uint64_t g_state_change_frame  = 0;
+uint32_t g_opt_this            = 0;
+uint32_t g_opt_state           = 4;     // 0=init, 1=left select, 2=right edit, 3=fadeout, 4=done
+uint32_t g_opt_cursor          = 0;     // 0..5 = native tab (5=Graphics), 6 = Scarborough tab
+bool     g_opt_visible         = false;
+bool     g_opt_in_custom_pane  = false; // true when editing Scarborough Fixes (tab 5) or Scarborough (tab 6) in State 2
+float    g_opt_alpha           = 0.0f;
 
-int      g_active_tab          = 0; // 0=Graphics & Fixes, 1=Combat & Cheats, 2=Player & Tools
-int      g_cursor[3]           = { 0, 0, 0 };
+int      g_gfx_subtab          = 0;     // Inside native Graphics tab (5): 0=Game Graphics, 1=Scarborough Fixes
+int      g_scarb_subtab        = 0;     // Inside Scarborough tab (6):     0=Combat & Cheats, 1=Player & Tools
+int      g_cursor[3]           = { 0, 0, 0 }; // 0=Graphics & Fixes, 1=Combat & Cheats, 2=Player & Tools
 int      g_scroll[3]           = { 0, 0, 0 };
 
 std::string g_toast_text;
@@ -134,9 +175,6 @@ void save_settings() {
     std::ofstream f(get_settings_path());
     if (!f) return;
     f << "# Scarborough In-Game Settings\n";
-    f << "dof_mode="        << static_cast<int>(g_settings.dof_mode) << "\n";
-    f << "shadow_res="      << static_cast<int>(g_settings.shadow_res) << "\n";
-    f << "shadow_blur="     << static_cast<int>(g_settings.shadow_blur) << "\n";
     f << "aspect_mode="     << static_cast<int>(g_settings.aspect_mode) << "\n";
     f << "fov_deg="         << g_settings.fov_deg << "\n";
     f << "vsync_mode="      << static_cast<int>(g_settings.vsync_mode) << "\n";
@@ -167,10 +205,7 @@ void load_settings() {
         if (eq == std::string::npos) continue;
         std::string k = line.substr(0, eq);
         int v = std::atoi(line.substr(eq + 1).c_str());
-        if (k == "dof_mode")        g_settings.dof_mode = static_cast<DofScaleMode>(std::clamp(v, 0, 5));
-        else if (k == "shadow_res") g_settings.shadow_res = static_cast<ShadowResMode>(std::clamp(v, 0, 4));
-        else if (k == "shadow_blur") g_settings.shadow_blur = static_cast<ShadowBlurMode>(std::clamp(v, 0, 1));
-        else if (k == "aspect_mode") g_settings.aspect_mode = static_cast<AspectMode>(std::clamp(v, 0, 1));
+        if (k == "aspect_mode")     g_settings.aspect_mode = static_cast<AspectMode>(std::clamp(v, 0, 1));
         else if (k == "fov_deg")    g_settings.fov_deg = (v == 0) ? 0 : std::clamp(v, 45, 90);
         else if (k == "vsync_mode") g_settings.vsync_mode = static_cast<VSyncMode>(std::clamp(v, 0, 2));
         else if (k == "ssao_enabled") g_settings.ssao_enabled = (v != 0);
@@ -189,6 +224,10 @@ void load_settings() {
         else if (k == "third_accessory") g_settings.third_accessory = std::clamp(v, -1, 10);
         else if (k == "camera_speed") g_settings.camera_speed = std::clamp(v, 0, 3);
     }
+    // Always keep DoF scaling, Shadow Map Resolution, and Shadow Filter Sharpness enabled
+    g_settings.dof_mode    = DofScaleMode::Auto;
+    g_settings.shadow_res  = ShadowResMode::Auto;
+    g_settings.shadow_blur = ShadowBlurMode::Sharp;
 }
 
 void show_toast(const std::string& msg) {
@@ -307,33 +346,113 @@ void build_font_atlas() {
 }
 
 // ============================================================================
-// Native Bayonetta Options Menu Hook & Native SFX Playback
+// Guest Call Helpers & Native Options Menu Layout Constants (1280x720 virtual)
 // ============================================================================
 
-void play_native_sfx(CpuCtx* ctx, uint32_t sfx_id) {
-    if (!ctx || !ctx->mem || !sfx_id) return;
-    // Save guest registers around cdecl call to sub_005160f0("sys", sfx_id)
+uint32_t call_thiscall(CpuCtx* ctx, uint32_t fn_va, uint32_t this_ptr,
+                       std::initializer_list<uint32_t> args = {}) {
+    if (!ctx || !ctx->mem || !fn_va || !this_ptr) return 0;
     uint32_t saved_eax = ctx->eax, saved_ecx = ctx->ecx, saved_edx = ctx->edx;
     uint32_t saved_esp = ctx->esp;
-    push32(ctx, sfx_id);
-    push32(ctx, VA_SFX_BANK_SYS);
-    push32(ctx, GUEST_SENTINEL_RET);
-    dispatch_call(ctx, VA_PLAY_SFX_FN);
+    uint32_t arg_buf[8] = {};
+    uint32_t n = 0;
+    for (uint32_t a : args) {
+        if (n < 8) arg_buf[n++] = a;
+    }
+    uint32_t ret = guest_call_thiscall(ctx, fn_va, this_ptr, n ? arg_buf : nullptr, n);
     ctx->esp = saved_esp;
     ctx->eax = saved_eax;
     ctx->ecx = saved_ecx;
     ctx->edx = saved_edx;
+    return ret;
 }
 
-void hook_options_menu_select(CpuCtx* ctx) {
-    // Runs inside Bayonetta's native Options Menu active selection state (0x00b3dff0)
-    g_options_seen_frame = g_frame_counter;
-    if (g_menu_open.load(std::memory_order_relaxed)) {
-        // Freeze the underlying Options menu while our native Scarborough submenu is open
-        ctx->esp += 4u;
-        return;
+uint32_t call_cdecl(CpuCtx* ctx, uint32_t fn_va, std::initializer_list<uint32_t> args = {}) {
+    if (!ctx || !ctx->mem || !fn_va) return 0;
+    uint32_t saved_eax = ctx->eax, saved_ecx = ctx->ecx, saved_edx = ctx->edx;
+    uint32_t saved_esp = ctx->esp;
+    uint32_t arg_buf[8] = {};
+    uint32_t n = 0;
+    for (uint32_t a : args) {
+        if (n < 8) arg_buf[n++] = a;
     }
-    dispatch_tail(ctx, VA_OPTIONS_SELECT_FN);
+    uint32_t ret = guest_call_cdecl(ctx, fn_va, n ? arg_buf : nullptr, n);
+    ctx->esp = saved_esp;
+    ctx->eax = saved_eax;
+    ctx->ecx = saved_ecx;
+    ctx->edx = saved_edx;
+    return ret;
+}
+
+// Bayonetta native Options Menu (0x60300100) measured 1280x720 virtual coordinates:
+//   Dark left card: x = 116..444, bottom rounds around y = 472 (extended cleanly to y = 528)
+//   Left native tabs 0..5: icon center x = 167, text left-aligned x = 202.5, cy = 141 + i * 59
+//     Tab 0 (Controller):       cy = 141
+//     Tab 1 (Keyboard/Mouse):   cy = 200
+//     Tab 2 (Camera):           cy = 259
+//     Tab 3 (Sound Settings):   cy = 318
+//     Tab 4 (Display Settings): cy = 377
+//     Tab 5 (Graphics):         cy = 435
+//     Tab 6 (Scarborough):      cy = 494 (y = 465..524, icon cx = 167, text x = 202.5, size 35px)
+//   Right settings pane: x = 490..1188 (Graphics sub-tabs at y = 66..100, list at y = 116..438;
+//                                       Scarborough sub-tabs at y = 112..146, list at y = 158..480)
+//   Bottom native description band: y = 556..620
+//   Bottom native Back prompt: x = 1010..1175, y = 650..685
+constexpr float kLeftCardX0     = 118.0f;
+constexpr float kLeftCardX1     = 444.0f;
+constexpr float kLeftTabHitX0   = 126.0f;
+constexpr float kLeftTabHitX1   = 442.0f;
+constexpr float kLeftIconCx     = 167.0f;
+constexpr float kLeftTextX      = 202.5f;
+constexpr float kLeftTabY0      = 112.0f;
+constexpr float kLeftTabPitch   = 59.0f;
+constexpr float kScarbTabCy     = 494.0f;
+constexpr float kScarbTabY0     = 465.0f;
+constexpr float kScarbTabY1     = 524.0f;
+
+constexpr float kRightX0        = 490.0f;
+constexpr float kRightX1        = 1188.0f;
+constexpr float kRightW         = kRightX1 - kRightX0; // 698.0f
+constexpr float kSubTabH        = 34.0f;
+constexpr float kGfxSubTabY0    = 66.0f;  // Cleanly above Bayonetta's native Graphics list (y=125)
+constexpr float kGfxListY0      = 116.0f; // Matches native Graphics list vertical alignment
+constexpr float kScarbSubTabY0  = 112.0f;
+constexpr float kScarbListY0    = 158.0f;
+constexpr float kRowH           = 46.0f;
+constexpr int   kVisibleRows    = 7;      // Matches native Bayonetta Graphics tab (7 rows)
+
+constexpr float kBackBtnX0      = 1010.0f;
+constexpr float kBackBtnY0      = 650.0f;
+constexpr float kBackBtnX1      = 1175.0f;
+constexpr float kBackBtnY1      = 685.0f;
+
+struct UiViewport {
+    float ox = 0.0f, oy = 0.0f;
+    float vp_w = 1280.0f, vp_h = 720.0f;
+    float sx = 1.0f, sy = 1.0f;
+};
+
+// Matches Bayonetta's sub_00c56816 2D UI viewport projection onto the active framebuffer
+UiViewport compute_ui_viewport(float w, float h) {
+    UiViewport vp{};
+    if (w <= 0.0f || h <= 0.0f) return vp;
+    float target_aspect = 16.0f / 9.0f;
+    if (g_settings.aspect_mode == AspectMode::AutoNative) {
+        target_aspect = w / h;
+    }
+    float fb_aspect = w / h;
+    vp.vp_w = w;
+    vp.vp_h = h;
+    if (fb_aspect > target_aspect + 0.001f) {
+        vp.vp_w = vp.vp_h * target_aspect;
+    } else if (fb_aspect < target_aspect - 0.001f) {
+        vp.vp_h = vp.vp_w / target_aspect;
+    }
+    vp.ox = (w - vp.vp_w) * 0.5f;
+    vp.oy = (h - vp.vp_h) * 0.5f;
+    vp.sx = vp.vp_w / 1280.0f;
+    vp.sy = vp.vp_h / 720.0f;
+    return vp;
 }
 
 void hook_take_damage(CpuCtx* __restrict ctx) {
@@ -368,7 +487,7 @@ void hook_take_damage(CpuCtx* __restrict ctx) {
 }
 
 // ============================================================================
-// Submenu Item Definitions (3 Native Tabs)
+// Scarborough Options Tab Item Definitions (3 Sub-Categories)
 // ============================================================================
 
 struct MenuItemDef {
@@ -382,65 +501,6 @@ struct MenuItemDef {
 static std::string yes_no(bool b) { return b ? "On" : "Off"; }
 
 static const MenuItemDef kTab0Items[] = {
-    {
-        "Depth of Field Resolution",
-        "Fixes the 720p hardcoded DoF/Bloom pyramid (320x176) by scaling render targets to match display resolution.",
-        []() -> std::string {
-            switch (g_settings.dof_mode) {
-                case DofScaleMode::Auto:     return "Auto (Native)";
-                case DofScaleMode::Original: return "1x (720p Original)";
-                case DofScaleMode::Scale2x:  return "2x (1440p)";
-                case DofScaleMode::Scale3x:  return "3x (4K)";
-                case DofScaleMode::Scale4x:  return "4x (Ultra)";
-                case DofScaleMode::Off:      return "Off";
-            }
-            return "Auto";
-        },
-        [](int d) {
-            int cur = static_cast<int>(g_settings.dof_mode);
-            cur = (cur + (d == 0 ? 1 : d) + 6) % 6;
-            g_settings.dof_mode = static_cast<DofScaleMode>(cur);
-            g_dof_dirty.store(true, std::memory_order_relaxed);
-            save_settings();
-        },
-        false
-    },
-    {
-        "Shadow Map Resolution",
-        "Controls the primary directional shadow map size. Higher values eliminate jagged shadows at 1440p and 4K.",
-        []() -> std::string {
-            switch (g_settings.shadow_res) {
-                case ShadowResMode::Auto:  return "Auto (4096)";
-                case ShadowResMode::R1024: return "1024 (Low)";
-                case ShadowResMode::R2048: return "2048 (High)";
-                case ShadowResMode::R4096: return "4096 (Ultra)";
-                case ShadowResMode::R8192: return "8192 (Extreme)";
-            }
-            return "Auto";
-        },
-        [](int d) {
-            int cur = static_cast<int>(g_settings.shadow_res);
-            cur = (cur + (d == 0 ? 1 : d) + 5) % 5;
-            g_settings.shadow_res = static_cast<ShadowResMode>(cur);
-            save_settings();
-        },
-        false
-    },
-    {
-        "Shadow Filter Sharpness",
-        "Scales Bayonetta's shadow filter buffers so high-resolution shadows remain crisp instead of over-blurred.",
-        []() -> std::string {
-            return (g_settings.shadow_blur == ShadowBlurMode::Sharp) ? "Sharp (High-Res)" : "Standard (Original)";
-        },
-        [](int d) {
-            (void)d;
-            g_settings.shadow_blur = (g_settings.shadow_blur == ShadowBlurMode::Sharp)
-                                         ? ShadowBlurMode::Standard : ShadowBlurMode::Sharp;
-            g_dof_dirty.store(true, std::memory_order_relaxed);
-            save_settings();
-        },
-        false
-    },
     {
         "Aspect Ratio / Ultrawide",
         "Automatically adapts projection and viewport to your native display aspect ratio (16:10, 21:9, 32:9).",
@@ -733,57 +793,77 @@ struct TabDef {
 };
 
 static const TabDef kTabs[3] = {
-    { "GRAPHICS & FIXES", kTab0Items, static_cast<int>(sizeof(kTab0Items) / sizeof(kTab0Items[0])) },
-    { "COMBAT & CHEATS",  kTab1Items, static_cast<int>(sizeof(kTab1Items) / sizeof(kTab1Items[0])) },
-    { "PLAYER & TOOLS",   kTab2Items, static_cast<int>(sizeof(kTab2Items) / sizeof(kTab2Items[0])) },
+    { "Graphics & Fixes", kTab0Items, static_cast<int>(sizeof(kTab0Items) / sizeof(kTab0Items[0])) },
+    { "Combat & Cheats",  kTab1Items, static_cast<int>(sizeof(kTab1Items) / sizeof(kTab1Items[0])) },
+    { "Player & Tools",   kTab2Items, static_cast<int>(sizeof(kTab2Items) / sizeof(kTab2Items[0])) },
 };
 
-constexpr int kVisibleRows = 8;
-
 // ============================================================================
-// Input Polling for Native Submenu (Keyboard + SDL3 Gamepad, edge-triggered)
+// Embedded Native Options Menu State Hooks (0x60300810 / 0x00f3e88c)
 // ============================================================================
 
-struct NavState {
-    bool prev_toggle = false;
-    bool prev_up     = false;
-    bool prev_down   = false;
-    bool prev_left   = false;
-    bool prev_right  = false;
-    bool prev_ok     = false;
-    bool prev_back   = false;
-    bool prev_tab_l  = false;
-    bool prev_tab_r  = false;
-    int  hold_up     = 0;
-    int  hold_down   = 0;
-    int  hold_left   = 0;
-    int  hold_right  = 0;
+struct OptionsInputSnapshot {
+    // Native Bayonetta UI directional repeat (0x05acbfd4) & button edge (0x05acbfcc)
+    bool up      = false;
+    bool down    = false;
+    bool left    = false;
+    bool right   = false;
+    bool confirm = false;
+    bool cancel  = false;
+    // Sub-category switching (Q/E/Tab or LB/RB, edge-triggered via SDL)
+    bool cat_l   = false;
+    bool cat_r   = false;
+    // Mouse in 1280x720 virtual UI space
+    float mx     = -1.0f;
+    float my     = -1.0f;
+    bool  moved  = false;
+    bool  lclick = false;
+    bool  rclick = false;
+    int   wheel  = 0;
 };
-NavState g_nav{};
 
-bool edge_or_repeat(bool cur, bool& prev, int& hold) {
-    bool fire = false;
-    if (cur) {
-        if (!prev) { fire = true; hold = 0; }
-        else {
-            ++hold;
-            if (hold >= 22 && ((hold - 22) % 5) == 0) fire = true;
-        }
-    } else {
-        hold = 0;
-    }
-    prev = cur;
-    return fire;
+struct EdgeTracker {
+    bool  prev_cat_l  = false;
+    bool  prev_cat_r  = false;
+    bool  prev_lbtn   = false;
+    bool  prev_rbtn   = false;
+    float prev_mx     = -1000.0f;
+    float prev_my     = -1000.0f;
+    uint64_t last_poll_frame = 0;
+    OptionsInputSnapshot cached{};
+};
+EdgeTracker g_edge{};
+
+inline bool pt_in_rect(float x, float y, float x0, float y0, float x1, float y1) {
+    return x >= x0 && x <= x1 && y >= y0 && y <= y1;
 }
 
-void poll_menu_input(CpuCtx* ctx) {
+const OptionsInputSnapshot& poll_options_input(uint8_t* mem) {
+    if (g_edge.last_poll_frame == g_frame_counter) {
+        return g_edge.cached;
+    }
+    g_edge.last_poll_frame = g_frame_counter;
+    OptionsInputSnapshot s{};
+
+    // 1. Native Bayonetta UI input bitmasks (keyboard + gamepad + native key repeat)
+    if (mem) {
+        uint32_t dir = rd32(mem, VA_UI_DIR_REPEAT);
+        uint32_t btn = rd32(mem, VA_UI_BTN_EDGE);
+        s.left    = ((dir & 0x00001u) != 0) || ((dir & 0x10000u) != 0);
+        s.right   = ((dir & 0x00002u) != 0) || ((dir & 0x20000u) != 0);
+        s.down    = ((dir & 0x00004u) != 0) || ((dir & 0x80000u) != 0);
+        s.up      = ((dir & 0x00008u) != 0) || ((dir & 0x40000u) != 0);
+        s.confirm = (btn & 0x0010u) != 0;
+        s.cancel  = (btn & 0x0060u) != 0;
+    }
+
+    // 2. Sub-category switching (Q/E/Tab + SDL gamepad LB/RB)
     int numkeys = 0;
     const bool* ks = SDL_GetKeyboardState(&numkeys);
     auto key_down = [&](SDL_Scancode sc) -> bool {
         return ks && static_cast<int>(sc) < numkeys && ks[sc];
     };
 
-    // Check first connected SDL gamepad if any
     SDL_Gamepad* pad = nullptr;
     int pad_count = 0;
     SDL_JoystickID* pad_ids = SDL_GetGamepads(&pad_count);
@@ -791,103 +871,688 @@ void poll_menu_input(CpuCtx* ctx) {
         pad = SDL_GetGamepadFromID(pad_ids[0]);
     }
     if (pad_ids) SDL_free(pad_ids);
-
     auto pad_btn = [&](SDL_GamepadButton b) -> bool {
         return pad && SDL_GetGamepadButton(pad, b);
     };
-    int16_t lx = pad ? SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTX) : 0;
-    int16_t ly = pad ? SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTY) : 0;
 
-    bool in_options = mods_is_options_menu_active();
-    bool open = g_menu_open.load(std::memory_order_relaxed);
+    bool cat_l_now = key_down(SDL_SCANCODE_Q) || pad_btn(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER);
+    bool cat_r_now = key_down(SDL_SCANCODE_E) || key_down(SDL_SCANCODE_TAB) || pad_btn(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER);
+    s.cat_l = cat_l_now && !g_edge.prev_cat_l;
+    s.cat_r = cat_r_now && !g_edge.prev_cat_r;
+    g_edge.prev_cat_l = cat_l_now;
+    g_edge.prev_cat_r = cat_r_now;
 
-    // Toggle hotkey:
-    //   - F1 or F2 anywhere
-    //   - Tab or RB while inside Bayonetta's native Options menu
-    //   - L3 + R3 on gamepad anywhere
-    bool toggle_now = key_down(SDL_SCANCODE_F1) || key_down(SDL_SCANCODE_F2) ||
-                      (pad_btn(SDL_GAMEPAD_BUTTON_LEFT_STICK) && pad_btn(SDL_GAMEPAD_BUTTON_RIGHT_STICK)) ||
-                      (in_options && !open && (key_down(SDL_SCANCODE_TAB) || pad_btn(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER)));
+    // 3. Mouse position in 1280x720 virtual UI space + click edges + wheel
+    if (g_main_sdl_window) {
+        int win_w = 0, win_h = 0;
+        SDL_GetWindowSize(g_main_sdl_window, &win_w, &win_h);
+        if (win_w > 0 && win_h > 0) {
+            float raw_x = 0.0f, raw_y = 0.0f;
+            uint32_t mbtns = SDL_GetMouseState(&raw_x, &raw_y);
+            UiViewport vp = compute_ui_viewport(static_cast<float>(win_w), static_cast<float>(win_h));
+            if (vp.sx > 0.0f && vp.sy > 0.0f) {
+                s.mx = (raw_x - vp.ox) / vp.sx;
+                s.my = (raw_y - vp.oy) / vp.sy;
+                if (g_edge.prev_mx > -500.0f) {
+                    s.moved = (std::fabs(s.mx - g_edge.prev_mx) > 1.0f || std::fabs(s.my - g_edge.prev_my) > 1.0f);
+                }
+                g_edge.prev_mx = s.mx;
+                g_edge.prev_my = s.my;
+            }
+            bool l_now = (mbtns & SDL_BUTTON_LMASK) != 0;
+            bool r_now = (mbtns & SDL_BUTTON_RMASK) != 0;
+            s.lclick = l_now && !g_edge.prev_lbtn;
+            s.rclick = r_now && !g_edge.prev_rbtn;
+            g_edge.prev_lbtn = l_now;
+            g_edge.prev_rbtn = r_now;
+        }
+    }
+    s.wheel = g_mouse_wheel_steps.exchange(0, std::memory_order_relaxed);
 
-    bool toggle_edge = toggle_now && !g_nav.prev_toggle;
-    g_nav.prev_toggle = toggle_now;
+    g_edge.cached = s;
+    return g_edge.cached;
+}
 
-    if (toggle_edge) {
-        open = !open;
-        g_menu_open.store(open, std::memory_order_relaxed);
-        g_pending_sfx = open ? SFX_CONFIRM : SFX_CANCEL;
-        // Reset edge states so opening button doesn't also trigger an action on the same frame
-        g_nav.prev_ok = g_nav.prev_back = g_nav.prev_tab_r = g_nav.prev_tab_l = true;
-        return;
+// Helper: map current left-column tab + subtab to kTabs index (0=Graphics & Fixes, 1=Combat & Cheats, 2=Player & Tools)
+int get_active_custom_tab_index(uint32_t left_cursor) {
+    if (left_cursor == kGraphicsTabIndex) return 0; // Scarborough Fixes inside native Graphics tab
+    return (g_scarb_subtab == 0) ? 1 : 2;           // Combat & Cheats / Player & Tools inside Scarborough tab
+}
+
+void select_options_tab(CpuCtx* ctx, uint32_t opt_this, uint32_t new_tab) {
+    uint8_t* mem = ctx->mem;
+    uint32_t prev = rd32(mem, opt_this + 0x60u);
+    wr32(mem, opt_this + 0x64u, prev);
+    wr32(mem, opt_this + 0x60u, new_tab);
+    g_opt_cursor = new_tab;
+    if (new_tab != kGraphicsTabIndex) {
+        g_gfx_subtab = 0;
     }
 
-    if (!open) {
-        g_nav.prev_up = g_nav.prev_down = g_nav.prev_left = g_nav.prev_right = false;
-        g_nav.prev_ok = g_nav.prev_back = g_nav.prev_tab_l = g_nav.prev_tab_r = false;
-        return;
+    call_thiscall(ctx, VA_OPT_PLAY_SFX, opt_this, { SFX_CURSOR });
+    call_thiscall(ctx, VA_OPT_REFRESH_LEFT, opt_this);
+    if (new_tab == kScarboroughTabIndex) {
+        // Hide both native left-tab highlight sprite slots & clear native description text
+        call_thiscall(ctx, VA_OPT_HIDE_SPRITE, opt_this, { 4u });
+        call_thiscall(ctx, VA_OPT_HIDE_SPRITE, opt_this, { 6u });
+        call_thiscall(ctx, VA_OPT_HIDE_DESC, VA_OPT_DESC_MGR);
+        // Cleanly destroy any active native right sub-panel without spawning an invalid ID
+        call_cdecl(ctx, VA_OPT_DESTROY_OBJ, { opt_this + 0x8cu });
+    } else if (new_tab == kGraphicsTabIndex && g_gfx_subtab == 1) {
+        call_thiscall(ctx, VA_OPT_HIDE_DESC, VA_OPT_DESC_MGR);
+        call_cdecl(ctx, VA_OPT_DESTROY_OBJ, { opt_this + 0x8cu });
+    } else {
+        // Destroys old [opt+0x8c] and spawns the selected native sub-panel (0..5)
+        call_thiscall(ctx, VA_OPT_SPAWN_RIGHT, opt_this);
     }
+}
 
-    bool up    = key_down(SDL_SCANCODE_UP)    || key_down(SDL_SCANCODE_W) || pad_btn(SDL_GAMEPAD_BUTTON_DPAD_UP)    || (ly < -18000);
-    bool down  = key_down(SDL_SCANCODE_DOWN)  || key_down(SDL_SCANCODE_S) || pad_btn(SDL_GAMEPAD_BUTTON_DPAD_DOWN)  || (ly >  18000);
-    bool left  = key_down(SDL_SCANCODE_LEFT)  || key_down(SDL_SCANCODE_A) || pad_btn(SDL_GAMEPAD_BUTTON_DPAD_LEFT)  || (lx < -18000);
-    bool right = key_down(SDL_SCANCODE_RIGHT) || key_down(SDL_SCANCODE_D) || pad_btn(SDL_GAMEPAD_BUTTON_DPAD_RIGHT) || (lx >  18000);
-    bool ok    = key_down(SDL_SCANCODE_RETURN) || key_down(SDL_SCANCODE_SPACE) || pad_btn(SDL_GAMEPAD_BUTTON_SOUTH);
-    bool back  = key_down(SDL_SCANCODE_ESCAPE) || key_down(SDL_SCANCODE_BACKSPACE) || pad_btn(SDL_GAMEPAD_BUTTON_EAST);
-    bool tab_l = key_down(SDL_SCANCODE_Q) || pad_btn(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER);
-    bool tab_r = key_down(SDL_SCANCODE_E) || key_down(SDL_SCANCODE_TAB) || pad_btn(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER);
+void enter_custom_panel(CpuCtx* ctx, uint32_t opt_this) {
+    call_thiscall(ctx, VA_OPT_PLAY_SFX, opt_this, { SFX_CONFIRM });
+    call_thiscall(ctx, VA_OPT_ENTER_SUB, VA_OPT_CLOSE_MGR);
+    call_thiscall(ctx, VA_OPT_DIM_LEFT, opt_this, { 0u });
+    call_thiscall(ctx, VA_OPT_HIDE_DESC, VA_OPT_DESC_MGR);
+    call_thiscall(ctx, VA_OPT_PROMPT_SUB, VA_OPT_PROMPT_MGR);
+    call_cdecl(ctx, VA_OPT_DESTROY_OBJ, { opt_this + 0x8cu });
+    call_thiscall(ctx, VA_OPT_SET_STATE, opt_this, { 2u, 0u, 0u, 0u });
+    g_opt_state          = 2u;
+    g_opt_in_custom_pane = true;
+    g_state_change_frame = g_frame_counter;
+}
 
-    if (back && !g_nav.prev_back) {
-        g_menu_open.store(false, std::memory_order_relaxed);
-        g_pending_sfx = SFX_CANCEL;
-        g_nav.prev_back = true;
-        return;
+void exit_custom_panel_to_left(CpuCtx* ctx, uint32_t opt_this, bool play_cancel_sfx) {
+    if (play_cancel_sfx) {
+        call_thiscall(ctx, VA_OPT_PLAY_SFX, opt_this, { SFX_CANCEL });
     }
-    g_nav.prev_back = back;
-
-    if (tab_l && !g_nav.prev_tab_l) {
-        g_active_tab = (g_active_tab + 2) % 3;
-        g_pending_sfx = SFX_CURSOR;
+    uint32_t cur = rd32(ctx->mem, opt_this + 0x60u);
+    call_thiscall(ctx, VA_OPT_PROMPT_MAIN, VA_OPT_PROMPT_MGR);
+    call_thiscall(ctx, VA_OPT_REFRESH_LEFT, opt_this);
+    if (cur == kScarboroughTabIndex) {
+        call_thiscall(ctx, VA_OPT_HIDE_SPRITE, opt_this, { 4u });
+        call_thiscall(ctx, VA_OPT_HIDE_SPRITE, opt_this, { 6u });
+        call_thiscall(ctx, VA_OPT_HIDE_DESC, VA_OPT_DESC_MGR);
+    } else if (cur == kGraphicsTabIndex) {
+        if (g_gfx_subtab == 1) {
+            call_thiscall(ctx, VA_OPT_HIDE_DESC, VA_OPT_DESC_MGR);
+        } else {
+            call_thiscall(ctx, VA_OPT_SPAWN_RIGHT, opt_this);
+        }
     }
-    g_nav.prev_tab_l = tab_l;
+    call_thiscall(ctx, VA_OPT_EXIT_SUB, VA_OPT_CLOSE_MGR);
+    call_thiscall(ctx, VA_OPT_SET_STATE, opt_this, { 1u, 1u, 0u, 0u });
+    g_opt_state          = 1u;
+    g_opt_in_custom_pane = false;
+    g_state_change_frame = g_frame_counter;
+}
 
-    if (tab_r && !g_nav.prev_tab_r) {
-        g_active_tab = (g_active_tab + 1) % 3;
-        g_pending_sfx = SFX_CURSOR;
-    }
-    g_nav.prev_tab_r = tab_r;
-
-    const TabDef& tab = kTabs[g_active_tab];
-    int& cur = g_cursor[g_active_tab];
-    int& scr = g_scroll[g_active_tab];
-
-    if (edge_or_repeat(up, g_nav.prev_up, g_nav.hold_up)) {
-        cur = (cur - 1 + tab.count) % tab.count;
-        g_pending_sfx = SFX_CURSOR;
-    }
-    if (edge_or_repeat(down, g_nav.prev_down, g_nav.hold_down)) {
-        cur = (cur + 1) % tab.count;
-        g_pending_sfx = SFX_CURSOR;
-    }
-
+void clamp_scroll_for_tab(int t) {
+    const TabDef& tab = kTabs[t];
+    int& cur = g_cursor[t];
+    int& scr = g_scroll[t];
+    cur = std::clamp(cur, 0, tab.count - 1);
     if (cur < scr) scr = cur;
     if (cur >= scr + kVisibleRows) scr = cur - kVisibleRows + 1;
     scr = std::clamp(scr, 0, std::max(0, tab.count - kVisibleRows));
+}
 
-    const MenuItemDef& item = tab.items[cur];
-    if (edge_or_repeat(left, g_nav.prev_left, g_nav.hold_left) && !item.is_action) {
+// Switch between Game Graphics (0) and Scarborough Fixes (1) inside native Graphics tab (cursor == 5)
+void set_graphics_subtab(CpuCtx* ctx, uint32_t opt_this, int new_subtab, bool in_state2) {
+    if (g_gfx_subtab == new_subtab) return;
+    g_gfx_subtab = new_subtab;
+    call_thiscall(ctx, VA_OPT_PLAY_SFX, opt_this, { SFX_CURSOR });
+    if (new_subtab == 1) {
+        // Switch to Scarborough Fixes: destroy native Graphics panel & clear its description
+        call_cdecl(ctx, VA_OPT_DESTROY_OBJ, { opt_this + 0x8cu });
+        call_thiscall(ctx, VA_OPT_HIDE_DESC, VA_OPT_DESC_MGR);
+        wr32(ctx->mem, VA_MOUSE_TABLE, 0u);
+        wr32(ctx->mem, VA_MOUSE_OWNER, 0u);
+        clamp_scroll_for_tab(0);
+        g_opt_in_custom_pane = in_state2;
+    } else {
+        // Switch back to Bayonetta's native Game Graphics panel
+        g_opt_in_custom_pane = false;
+        call_thiscall(ctx, VA_OPT_SPAWN_RIGHT, opt_this);
+        if (in_state2) {
+            call_thiscall(ctx, VA_OPT_SET_STATE, opt_this, { 2u, 0u, 0u, 0u });
+        } else {
+            call_thiscall(ctx, VA_OPT_REFRESH_LEFT, opt_this);
+        }
+    }
+    g_state_change_frame = g_frame_counter;
+}
+
+// State 0: Init / Load (0x00b3dc00)
+void hook_options_state0(CpuCtx* ctx) {
+    uint32_t opt_this = ctx->ecx;
+    g_opt_this           = opt_this;
+    g_opt_state          = 0u;
+    g_opt_in_custom_pane = false;
+    g_gfx_subtab         = 0;
+    g_options_seen_frame = g_frame_counter;
+
+    call_thiscall(ctx, VA_OPTIONS_INIT_FN, opt_this);
+
+    if (ctx && ctx->mem && is_valid_guest_ptr(opt_this)) {
+        g_opt_cursor  = rd32(ctx->mem, opt_this + 0x60u);
+        uint32_t lay  = rd32(ctx->mem, opt_this + 0x88u);
+        uint32_t rdy  = rd32(ctx->mem, opt_this + 0x84u);
+        g_opt_visible = (lay != 0 && rdy != 0);
+        g_opt_alpha   = g_opt_visible ? std::min(1.0f, g_opt_alpha + 0.16f) : 0.0f;
+    }
+    ctx->esp += 4u;
+}
+
+// State 1: Left Category List Select (0x00b3dff0) — Tabs 0..5 + Embedded Tab 6 (Scarborough)
+void hook_options_state1(CpuCtx* ctx) {
+    uint32_t opt_this = ctx->ecx;
+    uint8_t* mem      = ctx->mem;
+    g_opt_this           = opt_this;
+    g_opt_state          = 1u;
+    g_opt_in_custom_pane = false;
+    g_options_seen_frame = g_frame_counter;
+    g_opt_alpha          = std::min(1.0f, g_opt_alpha + 0.16f);
+
+    uint32_t lay      = rd32(mem, opt_this + 0x88u);
+    uint32_t ready    = rd32(mem, opt_this + 0x84u);
+    uint32_t substate = rd32(mem, opt_this + 0x24u);
+    uint32_t cur      = rd32(mem, opt_this + 0x60u);
+    bool input_en     = (rd32(mem, opt_this + 0x68u) != 0);
+    g_opt_visible     = (lay != 0 && ready != 0);
+    g_opt_cursor      = cur;
+
+    if (cur != kGraphicsTabIndex) {
+        g_gfx_subtab = 0;
+    }
+
+    const OptionsInputSnapshot& in = poll_options_input(mem);
+
+    // Case A: Native Graphics Tab (5) while previewing Scarborough Fixes sub-tab (g_gfx_subtab == 1)
+    if (cur == kGraphicsTabIndex && g_gfx_subtab == 1) {
+        wr32(mem, VA_MOUSE_TABLE, 0u);
+        wr32(mem, VA_MOUSE_OWNER, 0u);
+        wr32(mem, opt_this + 0x64u, kGraphicsTabIndex);
+
+        if (g_frame_counter == g_state_change_frame) {
+            ctx->esp += 4u;
+            return;
+        }
+
+        bool click_back = in.lclick && pt_in_rect(in.mx, in.my, kBackBtnX0, kBackBtnY0, kBackBtnX1, kBackBtnY1);
+        if (ready != 0 && input_en && (in.cancel || in.rclick || click_back)) {
+            g_gfx_subtab = 0;
+            call_thiscall(ctx, VA_OPT_PLAY_SFX, opt_this, { SFX_CANCEL });
+            call_thiscall(ctx, VA_OPT_SET_STATE, opt_this, { 3u, 0u, 0u, 0u });
+            g_opt_state          = 3u;
+            g_state_change_frame = g_frame_counter;
+            ctx->esp += 4u;
+            return;
+        }
+
+        if (input_en) {
+            if (in.up) {
+                select_options_tab(ctx, opt_this, kGraphicsTabIndex - 1u);
+                g_state_change_frame = g_frame_counter;
+                ctx->esp += 4u;
+                return;
+            }
+            if (in.down) {
+                select_options_tab(ctx, opt_this, kScarboroughTabIndex);
+                g_state_change_frame = g_frame_counter;
+                ctx->esp += 4u;
+                return;
+            }
+            if (in.cat_l || in.cat_r) {
+                set_graphics_subtab(ctx, opt_this, 0, false);
+                ctx->esp += 4u;
+                return;
+            }
+            if (in.confirm || in.right) {
+                enter_custom_panel(ctx, opt_this);
+                ctx->esp += 4u;
+                return;
+            }
+            // Mouse hover/click on left tabs 0..4 or 6
+            for (uint32_t i = 0; i < kNativeTabCount; ++i) {
+                if (i == kGraphicsTabIndex) continue;
+                float ty0 = kLeftTabY0 + static_cast<float>(i) * kLeftTabPitch;
+                if (pt_in_rect(in.mx, in.my, kLeftTabHitX0, ty0, kLeftTabHitX1, ty0 + kLeftTabPitch)) {
+                    if (in.moved || in.lclick) {
+                        select_options_tab(ctx, opt_this, i);
+                        if (in.lclick) {
+                            call_thiscall(ctx, VA_OPT_PLAY_SFX, opt_this, { SFX_CONFIRM });
+                            call_thiscall(ctx, VA_OPT_SET_STATE, opt_this, { 2u, 0u, 0u, 0u });
+                        }
+                        g_state_change_frame = g_frame_counter;
+                        ctx->esp += 4u;
+                        return;
+                    }
+                }
+            }
+            if (pt_in_rect(in.mx, in.my, kLeftTabHitX0, kScarbTabY0, kLeftTabHitX1, kScarbTabY1)) {
+                if (in.moved || in.lclick) {
+                    select_options_tab(ctx, opt_this, kScarboroughTabIndex);
+                    if (in.lclick) enter_custom_panel(ctx, opt_this);
+                    else g_state_change_frame = g_frame_counter;
+                    ctx->esp += 4u;
+                    return;
+                }
+            }
+            if (in.lclick) {
+                float half_w = kRightW * 0.5f;
+                // Click Game Graphics sub-tab -> switch back to native Game Graphics
+                if (pt_in_rect(in.mx, in.my, kRightX0, kGfxSubTabY0, kRightX0 + half_w, kGfxSubTabY0 + kSubTabH)) {
+                    set_graphics_subtab(ctx, opt_this, 0, false);
+                    ctx->esp += 4u;
+                    return;
+                }
+                // Click Scarborough Fixes sub-tab or Graphics left tab -> enter State 2
+                float gfx_y0 = kLeftTabY0 + static_cast<float>(kGraphicsTabIndex) * kLeftTabPitch;
+                if (pt_in_rect(in.mx, in.my, kRightX0 + half_w, kGfxSubTabY0, kRightX1, kGfxSubTabY0 + kSubTabH) ||
+                    pt_in_rect(in.mx, in.my, kLeftTabHitX0, gfx_y0, kLeftTabHitX1, gfx_y0 + kLeftTabPitch)) {
+                    enter_custom_panel(ctx, opt_this);
+                    ctx->esp += 4u;
+                    return;
+                }
+                // Click directly on a previewed setting row -> focus it in State 2
+                const TabDef& tab = kTabs[0];
+                int vis = std::min(kVisibleRows, tab.count - g_scroll[0]);
+                for (int i = 0; i < vis; ++i) {
+                    float ry0 = kGfxListY0 + i * kRowH;
+                    if (pt_in_rect(in.mx, in.my, kRightX0, ry0, kRightX1, ry0 + kRowH)) {
+                        g_cursor[0] = g_scroll[0] + i;
+                        enter_custom_panel(ctx, opt_this);
+                        ctx->esp += 4u;
+                        return;
+                    }
+                }
+            }
+        }
+        ctx->esp += 4u;
+        return;
+    }
+
+    // Case B: One of Bayonetta's 6 native tabs (0..5) is selected (with Graphics on native subtab 0)
+    if (cur < kScarboroughTabIndex) {
+        if (substate == 1u && input_en && g_frame_counter > g_state_change_frame) {
+            // Down from Tab 5 (Graphics) moves seamlessly onto embedded Tab 6 (Scarborough)
+            if (cur == kNativeTabCount - 1u && in.down) {
+                select_options_tab(ctx, opt_this, kScarboroughTabIndex);
+                g_state_change_frame = g_frame_counter;
+                ctx->esp += 4u;
+                return;
+            }
+            // Inside Graphics tab (5) State 1: Q/E/LB/RB or clicking Scarborough Fixes switches sub-tab
+            if (cur == kGraphicsTabIndex) {
+                if (in.cat_l || in.cat_r) {
+                    set_graphics_subtab(ctx, opt_this, 1, false);
+                    ctx->esp += 4u;
+                    return;
+                }
+                float half_w = kRightW * 0.5f;
+                if (in.lclick && pt_in_rect(in.mx, in.my, kRightX0 + half_w, kGfxSubTabY0, kRightX1, kGfxSubTabY0 + kSubTabH)) {
+                    g_gfx_subtab = 1;
+                    clamp_scroll_for_tab(0);
+                    enter_custom_panel(ctx, opt_this);
+                    ctx->esp += 4u;
+                    return;
+                }
+            }
+            // Mouse hover or click on embedded Tab 6 (Scarborough)
+            if (pt_in_rect(in.mx, in.my, kLeftTabHitX0, kScarbTabY0, kLeftTabHitX1, kScarbTabY1)) {
+                if (in.moved || in.lclick) {
+                    select_options_tab(ctx, opt_this, kScarboroughTabIndex);
+                    if (in.lclick) {
+                        enter_custom_panel(ctx, opt_this);
+                    } else {
+                        g_state_change_frame = g_frame_counter;
+                    }
+                    ctx->esp += 4u;
+                    return;
+                }
+            }
+        }
+        // Run Bayonetta's native State 1 untouched for Tabs 0..5
+        call_thiscall(ctx, VA_OPTIONS_SELECT_FN, opt_this);
+        g_opt_cursor = rd32(mem, opt_this + 0x60u);
+        ctx->esp += 4u;
+        return;
+    }
+
+    // Case C: Embedded Tab 6 (Scarborough) is highlighted in the left column
+    wr32(mem, VA_MOUSE_TABLE, 0u);
+    wr32(mem, VA_MOUSE_OWNER, 0u);
+    wr32(mem, opt_this + 0x64u, kScarboroughTabIndex);
+
+    if (g_frame_counter == g_state_change_frame) {
+        ctx->esp += 4u;
+        return;
+    }
+
+    // Cancel (Esc / B / Right Click / Back button click) exits native Options menu cleanly
+    bool click_back = in.lclick && pt_in_rect(in.mx, in.my, kBackBtnX0, kBackBtnY0, kBackBtnX1, kBackBtnY1);
+    if (ready != 0 && input_en && (in.cancel || in.rclick || click_back)) {
+        call_thiscall(ctx, VA_OPT_PLAY_SFX, opt_this, { SFX_CANCEL });
+        call_thiscall(ctx, VA_OPT_SET_STATE, opt_this, { 3u, 0u, 0u, 0u });
+        g_opt_state          = 3u;
+        g_state_change_frame = g_frame_counter;
+        ctx->esp += 4u;
+        return;
+    }
+
+    if (input_en) {
+        // Up returns smoothly to native Tab 5 (Graphics)
+        if (in.up) {
+            select_options_tab(ctx, opt_this, kNativeTabCount - 1u);
+            g_state_change_frame = g_frame_counter;
+            ctx->esp += 4u;
+            return;
+        }
+
+        // Q/E/LB/RB toggles Scarborough preview sub-tab (Combat & Cheats / Player & Tools)
+        if (in.cat_l || in.cat_r) {
+            g_scarb_subtab = 1 - g_scarb_subtab;
+            clamp_scroll_for_tab(get_active_custom_tab_index(kScarboroughTabIndex));
+            call_thiscall(ctx, VA_OPT_PLAY_SFX, opt_this, { SFX_CURSOR });
+            ctx->esp += 4u;
+            return;
+        }
+
+        // Confirm / Right enters State 2 (editing inside the Scarborough right-hand pane)
+        if (in.confirm || in.right) {
+            enter_custom_panel(ctx, opt_this);
+            ctx->esp += 4u;
+            return;
+        }
+
+        // Mouse hover/click on native Tabs 0..5 returns seamlessly to that native tab
+        for (uint32_t i = 0; i < kNativeTabCount; ++i) {
+            float ty0 = kLeftTabY0 + static_cast<float>(i) * kLeftTabPitch;
+            float ty1 = ty0 + kLeftTabPitch;
+            if (pt_in_rect(in.mx, in.my, kLeftTabHitX0, ty0, kLeftTabHitX1, ty1)) {
+                if (in.moved || in.lclick) {
+                    select_options_tab(ctx, opt_this, i);
+                    if (in.lclick) {
+                        call_thiscall(ctx, VA_OPT_PLAY_SFX, opt_this, { SFX_CONFIRM });
+                        call_thiscall(ctx, VA_OPT_SET_STATE, opt_this, { 2u, 0u, 0u, 0u });
+                    }
+                    g_state_change_frame = g_frame_counter;
+                    ctx->esp += 4u;
+                    return;
+                }
+            }
+        }
+
+        // Clicking on Tab 6 or anywhere in the Scarborough right-hand preview pane enters State 2
+        if (in.lclick) {
+            if (pt_in_rect(in.mx, in.my, kLeftTabHitX0, kScarbTabY0, kLeftTabHitX1, kScarbTabY1)) {
+                enter_custom_panel(ctx, opt_this);
+                ctx->esp += 4u;
+                return;
+            }
+            float half_w = kRightW * 0.5f;
+            for (int t = 0; t < 2; ++t) {
+                float sx0 = kRightX0 + t * half_w;
+                if (pt_in_rect(in.mx, in.my, sx0, kScarbSubTabY0, sx0 + half_w, kScarbSubTabY0 + kSubTabH)) {
+                    g_scarb_subtab = t;
+                    clamp_scroll_for_tab(get_active_custom_tab_index(kScarboroughTabIndex));
+                    enter_custom_panel(ctx, opt_this);
+                    ctx->esp += 4u;
+                    return;
+                }
+            }
+            int tab_idx = get_active_custom_tab_index(kScarboroughTabIndex);
+            const TabDef& tab = kTabs[tab_idx];
+            int vis = std::min(kVisibleRows, tab.count - g_scroll[tab_idx]);
+            for (int i = 0; i < vis; ++i) {
+                float ry0 = kScarbListY0 + i * kRowH;
+                if (pt_in_rect(in.mx, in.my, kRightX0, ry0, kRightX1, ry0 + kRowH)) {
+                    g_cursor[tab_idx] = g_scroll[tab_idx] + i;
+                    enter_custom_panel(ctx, opt_this);
+                    ctx->esp += 4u;
+                    return;
+                }
+            }
+        }
+    }
+
+    ctx->esp += 4u;
+}
+
+// State 2: Editing Right Sub-Panel (0x00b3de20)
+void hook_options_state2(CpuCtx* ctx) {
+    uint32_t opt_this = ctx->ecx;
+    uint8_t* mem      = ctx->mem;
+    g_opt_this           = opt_this;
+    g_opt_state          = 2u;
+    g_options_seen_frame = g_frame_counter;
+    g_opt_alpha          = 1.0f;
+
+    uint32_t lay = rd32(mem, opt_this + 0x88u);
+    uint32_t rdy = rd32(mem, opt_this + 0x84u);
+    uint32_t cur = rd32(mem, opt_this + 0x60u);
+    g_opt_visible = (lay != 0 && rdy != 0);
+    g_opt_cursor  = cur;
+
+    const OptionsInputSnapshot& in = poll_options_input(mem);
+
+    // Native Tabs 0..4 always run Bayonetta's original sub-panel untouched
+    if (cur < kGraphicsTabIndex) {
+        g_opt_in_custom_pane = false;
+        call_thiscall(ctx, VA_OPTIONS_SUBPANEL_FN, opt_this);
+        ctx->esp += 4u;
+        return;
+    }
+
+    // Native Graphics Tab (5) on Game Graphics sub-tab (0): run Bayonetta's native Graphics panel,
+    // and allow Q/E/LB/RB or clicking "Scarborough Fixes" when not in a confirmation modal!
+    if (cur == kGraphicsTabIndex && g_gfx_subtab == 0) {
+        g_opt_in_custom_pane = false;
+        if (g_frame_counter > g_state_change_frame) {
+            uint32_t sub = rd32(mem, opt_this + 0x8cu);
+            bool gfx_browsing = is_valid_guest_ptr(sub) && rd32(mem, sub + 0x20u) == 2u;
+            if (gfx_browsing) {
+                float half_w = kRightW * 0.5f;
+                bool click_fixes = in.lclick &&
+                                   pt_in_rect(in.mx, in.my, kRightX0 + half_w, kGfxSubTabY0, kRightX1, kGfxSubTabY0 + kSubTabH);
+                if (in.cat_l || in.cat_r || click_fixes) {
+                    set_graphics_subtab(ctx, opt_this, 1, true);
+                    ctx->esp += 4u;
+                    return;
+                }
+            }
+        }
+        call_thiscall(ctx, VA_OPTIONS_SUBPANEL_FN, opt_this);
+        ctx->esp += 4u;
+        return;
+    }
+
+    // Focus is inside a Scarborough-rendered right pane:
+    //   - cur == 5 (Graphics) with g_gfx_subtab == 1 -> kTabs[0] (Graphics & Fixes)
+    //   - cur == 6 (Scarborough)                     -> kTabs[1..2] (Combat & Cheats / Player & Tools)
+    const bool in_gfx_fixes = (cur == kGraphicsTabIndex);
+    const float sub_y0      = in_gfx_fixes ? kGfxSubTabY0 : kScarbSubTabY0;
+    const float list_y0     = in_gfx_fixes ? kGfxListY0   : kScarbListY0;
+    g_opt_in_custom_pane    = true;
+    wr32(mem, VA_MOUSE_TABLE, 0u);
+    wr32(mem, VA_MOUSE_OWNER, 0u);
+
+    // Honor native forced-close requests (e.g. closing Pause menu via Start)
+    if (call_thiscall(ctx, VA_OPT_CHECK_CLOSE, VA_OPT_CLOSE_MGR) != 0) {
+        g_gfx_subtab = 0;
+        call_thiscall(ctx, VA_OPT_EXIT_SUB, VA_OPT_CLOSE_MGR);
+        call_thiscall(ctx, VA_OPT_SET_STATE, opt_this, { 3u, 0u, 0u, 0u });
+        g_opt_in_custom_pane = false;
+        g_opt_state          = 3u;
+        g_state_change_frame = g_frame_counter;
+        ctx->esp += 4u;
+        return;
+    }
+
+    if (g_frame_counter == g_state_change_frame) {
+        ctx->esp += 4u;
+        return;
+    }
+
+    // Back / Esc / B / Right Click / Back button returns focus to the left column
+    bool click_back = in.lclick && pt_in_rect(in.mx, in.my, kBackBtnX0, kBackBtnY0, kBackBtnX1, kBackBtnY1);
+    if (in.cancel || in.rclick || click_back) {
+        if (in_gfx_fixes) g_gfx_subtab = 0;
+        exit_custom_panel_to_left(ctx, opt_this, true);
+        ctx->esp += 4u;
+        return;
+    }
+
+    // Clicking another left tab switches cleanly back to State 1 on that tab
+    if (in.lclick) {
+        for (uint32_t i = 0; i < kNativeTabCount; ++i) {
+            if (i == cur) continue;
+            float ty0 = kLeftTabY0 + static_cast<float>(i) * kLeftTabPitch;
+            if (pt_in_rect(in.mx, in.my, kLeftTabHitX0, ty0, kLeftTabHitX1, ty0 + kLeftTabPitch)) {
+                g_gfx_subtab = 0;
+                exit_custom_panel_to_left(ctx, opt_this, false);
+                select_options_tab(ctx, opt_this, i);
+                ctx->esp += 4u;
+                return;
+            }
+        }
+        if (cur != kScarboroughTabIndex &&
+            pt_in_rect(in.mx, in.my, kLeftTabHitX0, kScarbTabY0, kLeftTabHitX1, kScarbTabY1)) {
+            g_gfx_subtab = 0;
+            exit_custom_panel_to_left(ctx, opt_this, false);
+            select_options_tab(ctx, opt_this, kScarboroughTabIndex);
+            ctx->esp += 4u;
+            return;
+        }
+    }
+
+    // Sub-tab switching (Q / E / Tab / LB / RB or clicking the 2-tab bar)
+    const float half_w = kRightW * 0.5f;
+    if (in_gfx_fixes) {
+        bool click_game_gfx = in.lclick && pt_in_rect(in.mx, in.my, kRightX0, sub_y0, kRightX0 + half_w, sub_y0 + kSubTabH);
+        if (in.cat_l || in.cat_r || click_game_gfx) {
+            set_graphics_subtab(ctx, opt_this, 0, true);
+            ctx->esp += 4u;
+            return;
+        }
+    } else {
+        if (in.cat_l || in.cat_r) {
+            g_scarb_subtab = 1 - g_scarb_subtab;
+            clamp_scroll_for_tab(get_active_custom_tab_index(cur));
+            call_thiscall(ctx, VA_OPT_PLAY_SFX, opt_this, { SFX_CURSOR });
+        }
+        if (in.lclick) {
+            for (int t = 0; t < 2; ++t) {
+                float sx0 = kRightX0 + t * half_w;
+                if (pt_in_rect(in.mx, in.my, sx0, sub_y0, sx0 + half_w, sub_y0 + kSubTabH)) {
+                    if (g_scarb_subtab != t) {
+                        g_scarb_subtab = t;
+                        clamp_scroll_for_tab(get_active_custom_tab_index(cur));
+                        call_thiscall(ctx, VA_OPT_PLAY_SFX, opt_this, { SFX_CURSOR });
+                    }
+                    ctx->esp += 4u;
+                    return;
+                }
+            }
+        }
+    }
+
+    const int tab_idx = get_active_custom_tab_index(cur);
+    const TabDef& tab = kTabs[tab_idx];
+    int& row_cur = g_cursor[tab_idx];
+    int& row_scr = g_scroll[tab_idx];
+
+    // Up / Down navigation (native Bayonetta repeat)
+    if (in.up) {
+        row_cur = (row_cur - 1 + tab.count) % tab.count;
+        call_thiscall(ctx, VA_OPT_PLAY_SFX, opt_this, { SFX_CURSOR });
+    } else if (in.down) {
+        row_cur = (row_cur + 1) % tab.count;
+        call_thiscall(ctx, VA_OPT_PLAY_SFX, opt_this, { SFX_CURSOR });
+    }
+
+    // Mouse wheel scroll
+    if (in.wheel != 0 && tab.count > kVisibleRows) {
+        int max_scr = std::max(0, tab.count - kVisibleRows);
+        int next_scr = std::clamp(row_scr - in.wheel, 0, max_scr);
+        if (next_scr != row_scr) {
+            row_scr = next_scr;
+            row_cur = std::clamp(row_cur, row_scr, row_scr + kVisibleRows - 1);
+            call_thiscall(ctx, VA_OPT_PLAY_SFX, opt_this, { SFX_CURSOR });
+        }
+    }
+
+    clamp_scroll_for_tab(tab_idx);
+
+    // Mouse hover & click on visible rows
+    int vis = std::min(kVisibleRows, tab.count - row_scr);
+    for (int i = 0; i < vis; ++i) {
+        float ry0 = list_y0 + i * kRowH;
+        if (pt_in_rect(in.mx, in.my, kRightX0, ry0, kRightX1, ry0 + kRowH)) {
+            int idx = row_scr + i;
+            if (in.moved && row_cur != idx) {
+                row_cur = idx;
+                call_thiscall(ctx, VA_OPT_PLAY_SFX, opt_this, { SFX_CURSOR });
+            }
+            if (in.lclick) {
+                row_cur = idx;
+                const MenuItemDef& clicked = tab.items[row_cur];
+                clicked.adjust(0);
+                call_thiscall(ctx, VA_OPT_PLAY_SFX, opt_this, { SFX_CONFIRM });
+                ctx->esp += 4u;
+                return;
+            }
+            break;
+        }
+    }
+
+    // Left / Right / Confirm value adjustment
+    const MenuItemDef& item = tab.items[row_cur];
+    if (in.left && !item.is_action) {
         item.adjust(-1);
-        g_pending_sfx = SFX_CURSOR;
-    }
-    if (edge_or_repeat(right, g_nav.prev_right, g_nav.hold_right) && !item.is_action) {
+        call_thiscall(ctx, VA_OPT_PLAY_SFX, opt_this, { SFX_CURSOR });
+    } else if (in.right && !item.is_action) {
         item.adjust(+1);
-        g_pending_sfx = SFX_CURSOR;
-    }
-    if (ok && !g_nav.prev_ok) {
+        call_thiscall(ctx, VA_OPT_PLAY_SFX, opt_this, { SFX_CURSOR });
+    } else if (in.confirm) {
         item.adjust(0);
-        g_pending_sfx = SFX_CONFIRM;
+        call_thiscall(ctx, VA_OPT_PLAY_SFX, opt_this, { SFX_CONFIRM });
     }
-    g_nav.prev_ok = ok;
-    (void)ctx;
+
+    ctx->esp += 4u;
+}
+
+// State 3: Fade Out / Close (0x00b3d940)
+void hook_options_state3(CpuCtx* ctx) {
+    uint32_t opt_this = ctx->ecx;
+    g_opt_this           = opt_this;
+    g_opt_state          = 3u;
+    g_opt_in_custom_pane = false;
+    g_options_seen_frame = g_frame_counter;
+
+    call_thiscall(ctx, VA_OPTIONS_EXIT_FN, opt_this);
+
+    if (ctx && ctx->mem && is_valid_guest_ptr(opt_this)) {
+        uint32_t lay = rd32(ctx->mem, opt_this + 0x88u);
+        if (lay == 0) {
+            g_opt_visible = false;
+            g_opt_alpha   = 0.0f;
+            g_gfx_subtab  = 0;
+        } else {
+            g_opt_alpha = std::clamp(rdf32(ctx->mem, opt_this + 0x98u), 0.0f, 1.0f);
+        }
+    }
+    ctx->esp += 4u;
+}
+
+// State 4: Done (0x00b3dae0)
+void hook_options_state4(CpuCtx* ctx) {
+    g_opt_state          = 4u;
+    g_opt_visible        = false;
+    g_opt_in_custom_pane = false;
+    g_gfx_subtab         = 0;
+    g_opt_alpha          = 0.0f;
+    call_thiscall(ctx, VA_OPTIONS_DONE_FN, ctx->ecx);
+    ctx->esp += 4u;
 }
 
 // ============================================================================
@@ -966,12 +1631,6 @@ void apply_engine_mods(CpuCtx* ctx, uint32_t fb_w, uint32_t fb_h) {
 
     // 4. Game Speed / Turbo Multiplier (0xef6588)
     float speed = kGameSpeeds[std::clamp(g_settings.game_speed_idx, 0, kNumGameSpeeds - 1)];
-    if (g_menu_open.load(std::memory_order_relaxed)) {
-        // Gently pause simulation while submenu is open during active gameplay
-        if (!mods_is_options_menu_active() && is_valid_guest_ptr(rd32(mem, VA_PLAYER_PTR))) {
-            speed = 0.0f;
-        }
-    }
     wrf32(mem, VA_GAME_SPEED, speed);
 
     // 5. Camera Speed (0x5a97fc0)
@@ -1058,13 +1717,6 @@ void apply_engine_mods(CpuCtx* ctx, uint32_t fb_w, uint32_t fb_h) {
     }
     g_refill_req = false;
 
-    // 12. Play queued native Bayonetta UI SFX safely on game thread
-    if (g_pending_sfx) {
-        uint32_t s = g_pending_sfx;
-        g_pending_sfx = 0;
-        play_native_sfx(ctx, s);
-    }
-
     if (g_toast_frames > 0) --g_toast_frames;
 }
 
@@ -1079,36 +1731,42 @@ inline uint32_t pack_rgba(uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
            static_cast<uint32_t>(r);
 }
 
+inline uint32_t scale_alpha(uint32_t rgba, float factor) {
+    uint8_t a = static_cast<uint8_t>(rgba >> 24);
+    uint8_t na = static_cast<uint8_t>(std::clamp(static_cast<float>(a) * factor, 0.0f, 255.0f));
+    return (rgba & 0x00FFFFFFu) | (static_cast<uint32_t>(na) << 24);
+}
+
 struct UiBuilder {
     std::vector<NativeUiVertex>& verts;
     float fb_w, fb_h;
-    // Uniformly scaled 1280x720 virtual UI coordinate frame centered on screen
-    float scale, ox, oy;
+    UiViewport vp;
+    float alpha = 1.0f;
 
-    UiBuilder(std::vector<NativeUiVertex>& v, uint32_t w, uint32_t h)
-        : verts(v), fb_w(static_cast<float>(w)), fb_h(static_cast<float>(h)) {
-        scale = std::min(fb_w / 1280.0f, fb_h / 720.0f);
-        ox = (fb_w - 1280.0f * scale) * 0.5f;
-        oy = (fb_h - 720.0f  * scale) * 0.5f;
-    }
+    UiBuilder(std::vector<NativeUiVertex>& v, uint32_t w, uint32_t h, float master_alpha)
+        : verts(v),
+          fb_w(static_cast<float>(w)),
+          fb_h(static_cast<float>(h)),
+          vp(compute_ui_viewport(static_cast<float>(w), static_cast<float>(h))),
+          alpha(std::clamp(master_alpha, 0.0f, 1.0f)) {}
 
-    float to_ndc_x(float vx) const { return ((ox + vx * scale) / fb_w) * 2.0f - 1.0f; }
-    float to_ndc_y(float vy) const { return ((oy + vy * scale) / fb_h) * 2.0f - 1.0f; }
+    float to_ndc_x(float vx) const { return ((vp.ox + vx * vp.sx) / fb_w) * 2.0f - 1.0f; }
+    float to_ndc_y(float vy) const { return ((vp.oy + vy * vp.sy) / fb_h) * 2.0f - 1.0f; }
 
     void quad_raw(float nx0, float ny0, float nx1, float ny1,
                   float u0, float v0, float u1, float v1,
                   uint32_t c_tl, uint32_t c_tr, uint32_t c_bl, uint32_t c_br,
                   uint32_t textured) {
+        c_tl = scale_alpha(c_tl, alpha);
+        c_tr = scale_alpha(c_tr, alpha);
+        c_bl = scale_alpha(c_bl, alpha);
+        c_br = scale_alpha(c_br, alpha);
         NativeUiVertex tl{ nx0, ny0, u0, v0, c_tl, textured };
         NativeUiVertex tr{ nx1, ny0, u1, v0, c_tr, textured };
         NativeUiVertex bl{ nx0, ny1, u0, v1, c_bl, textured };
         NativeUiVertex br{ nx1, ny1, u1, v1, c_br, textured };
         verts.push_back(tl); verts.push_back(tr); verts.push_back(br);
         verts.push_back(tl); verts.push_back(br); verts.push_back(bl);
-    }
-
-    void fullscreen_rect(uint32_t col) {
-        quad_raw(-1.0f, -1.0f, 1.0f, 1.0f, 0, 0, 0, 0, col, col, col, col, 0);
     }
 
     void rect(float x, float y, float w, float h, uint32_t col) {
@@ -1126,6 +1784,14 @@ struct UiBuilder {
                  0, 0, 0, 0, col_t, col_t, col_b, col_b, 0);
     }
 
+    // Soft horizontally feathered band (transparent -> center_col -> transparent)
+    void rect_feathered_h(float x, float y, float w, float h, uint32_t center_col) {
+        uint32_t edge_col = center_col & 0x00FFFFFFu;
+        float half = w * 0.5f;
+        rect_grad_h(x,        y, half, h, edge_col, center_col);
+        rect_grad_h(x + half, y, half, h, center_col, edge_col);
+    }
+
     void border(float x, float y, float w, float h, float t, uint32_t col) {
         rect(x, y, w, t, col);
         rect(x, y + h - t, w, t, col);
@@ -1134,16 +1800,80 @@ struct UiBuilder {
     }
 
     void diamond(float cx, float cy, float r, uint32_t col) {
+        uint32_t c = scale_alpha(col, alpha);
         float x0 = to_ndc_x(cx),     y0 = to_ndc_y(cy - r);
         float x1 = to_ndc_x(cx + r), y1 = to_ndc_y(cy);
         float x2 = to_ndc_x(cx),     y2 = to_ndc_y(cy + r);
         float x3 = to_ndc_x(cx - r), y3 = to_ndc_y(cy);
-        NativeUiVertex top{ x0, y0, 0, 0, col, 0 };
-        NativeUiVertex rgt{ x1, y1, 0, 0, col, 0 };
-        NativeUiVertex bot{ x2, y2, 0, 0, col, 0 };
-        NativeUiVertex lft{ x3, y3, 0, 0, col, 0 };
+        NativeUiVertex top{ x0, y0, 0, 0, c, 0 };
+        NativeUiVertex rgt{ x1, y1, 0, 0, c, 0 };
+        NativeUiVertex bot{ x2, y2, 0, 0, c, 0 };
+        NativeUiVertex lft{ x3, y3, 0, 0, c, 0 };
         verts.push_back(top); verts.push_back(rgt); verts.push_back(bot);
         verts.push_back(top); verts.push_back(bot); verts.push_back(lft);
+    }
+
+    void tri(float x0, float y0, float x1, float y1, float x2, float y2, uint32_t col) {
+        uint32_t c = scale_alpha(col, alpha);
+        verts.push_back(NativeUiVertex{ to_ndc_x(x0), to_ndc_y(y0), 0, 0, c, 0 });
+        verts.push_back(NativeUiVertex{ to_ndc_x(x1), to_ndc_y(y1), 0, 0, c, 0 });
+        verts.push_back(NativeUiVertex{ to_ndc_x(x2), to_ndc_y(y2), 0, 0, c, 0 });
+    }
+
+    void line_seg(float x0, float y0, float x1, float y1, float thickness, uint32_t col) {
+        float dx = x1 - x0;
+        float dy = y1 - y0;
+        float len = std::sqrt(dx * dx + dy * dy);
+        if (len < 0.001f) return;
+        float nx = (-dy / len) * (thickness * 0.5f);
+        float ny = ( dx / len) * (thickness * 0.5f);
+        uint32_t c = scale_alpha(col, alpha);
+        NativeUiVertex a{ to_ndc_x(x0 + nx), to_ndc_y(y0 + ny), 0, 0, c, 0 };
+        NativeUiVertex b{ to_ndc_x(x1 + nx), to_ndc_y(y1 + ny), 0, 0, c, 0 };
+        NativeUiVertex d{ to_ndc_x(x1 - nx), to_ndc_y(y1 - ny), 0, 0, c, 0 };
+        NativeUiVertex e{ to_ndc_x(x0 - nx), to_ndc_y(y0 - ny), 0, 0, c, 0 };
+        verts.push_back(a); verts.push_back(b); verts.push_back(d);
+        verts.push_back(a); verts.push_back(d); verts.push_back(e);
+    }
+
+    // Crisp gothic Umbran Compass / 8-point Star Sigil icon matching Bayonetta's left-tab icon weight
+    void draw_scarborough_icon_raw(float cx, float cy, float rx, float ry, uint32_t col) {
+        constexpr int kSegs = 16;
+        constexpr float kPi = 3.1415926535f;
+        // Outer hollow medallion ring
+        for (int i = 0; i < kSegs; ++i) {
+            float a0 = (2.0f * kPi * i) / kSegs;
+            float a1 = (2.0f * kPi * (i + 1)) / kSegs;
+            line_seg(cx + std::cos(a0) * rx * 0.72f, cy + std::sin(a0) * ry * 0.72f,
+                     cx + std::cos(a1) * rx * 0.72f, cy + std::sin(a1) * ry * 0.72f,
+                     2.3f, col);
+        }
+        // 4 cardinal compass spikes (top, right, bottom, left)
+        const float tip_x = rx * 1.04f, tip_y = ry * 1.04f;
+        const float mid_x = rx * 0.24f, mid_y = ry * 0.24f;
+        tri(cx, cy - tip_y, cx + mid_x, cy, cx - mid_x, cy, col);
+        tri(cx, cy + tip_y, cx - mid_x, cy, cx + mid_x, cy, col);
+        tri(cx + tip_x, cy, cx, cy + mid_y, cx, cy - mid_y, col);
+        tri(cx - tip_x, cy, cx, cy - mid_y, cx, cy + mid_y, col);
+        // 4 diagonal star needles
+        const float diag = 0.70710678f;
+        for (int s = 0; s < 4; ++s) {
+            float sx_dir = (s == 0 || s == 3) ? 1.0f : -1.0f;
+            float sy_dir = (s < 2) ? -1.0f : 1.0f;
+            line_seg(cx + sx_dir * rx * 0.25f * diag, cy + sy_dir * ry * 0.25f * diag,
+                     cx + sx_dir * rx * 0.90f * diag, cy + sy_dir * ry * 0.90f * diag,
+                     2.4f, col);
+        }
+        // Hollow dark core jewel for gothic clockwork look
+        diamond(cx, cy, 4.2f, pack_rgba(18, 12, 10, static_cast<uint8_t>(col >> 24)));
+        diamond(cx, cy, 2.0f, col);
+    }
+
+    void draw_scarborough_icon(float cx, float cy, uint32_t col) {
+        uint8_t a = static_cast<uint8_t>(col >> 24);
+        uint32_t shadow = pack_rgba(0, 0, 0, static_cast<uint8_t>(a * 0.75f));
+        draw_scarborough_icon_raw(cx + 1.6f, cy + 1.8f, 18.5f, 16.5f, shadow);
+        draw_scarborough_icon_raw(cx,        cy,        18.5f, 16.5f, col);
     }
 
     float measure_text(const char* s, float px_size) const {
@@ -1194,6 +1924,28 @@ struct UiBuilder {
         float w = measure_text(s, px_size);
         text(s, rx - w, y, px_size, col);
     }
+
+    int text_wrapped(const char* s, float x, float y, float max_w, float line_h, float px_size, uint32_t col) {
+        if (!s || !*s) return 0;
+        std::istringstream iss(s);
+        std::string word, line;
+        int lines = 0;
+        while (iss >> word) {
+            std::string cand = line.empty() ? word : (line + " " + word);
+            if (!line.empty() && measure_text(cand.c_str(), px_size) > max_w) {
+                text(line.c_str(), x, y + lines * line_h, px_size, col);
+                ++lines;
+                line = word;
+            } else {
+                line = std::move(cand);
+            }
+        }
+        if (!line.empty()) {
+            text(line.c_str(), x, y + lines * line_h, px_size, col);
+            ++lines;
+        }
+        return lines;
+    }
 };
 
 } // namespace
@@ -1207,13 +1959,35 @@ void mods_init(uint8_t* guest_mem) {
     build_font_atlas();
 
     if (guest_mem) {
-        // Hook Bayonetta's native Options Menu state handler (0x00f3e88c[1] = sub_00b3dff0)
-        uint32_t orig_fn = rd32(guest_mem, VA_OPTIONS_STATE_TABLE + 4u);
-        if (orig_fn == VA_OPTIONS_SELECT_FN) {
-            uint32_t thunk = register_host_thunk("scarborough_options_hook", &hook_options_menu_select);
-            wr32(guest_mem, VA_OPTIONS_STATE_TABLE + 4u, thunk);
-            std::fprintf(stderr, "[scarborough mods] Hooked native Options menu (0x%08x -> 0x%08x)\n",
-                         VA_OPTIONS_SELECT_FN, thunk);
+        // Hook all 5 states of Bayonetta's native Options Menu (0x60300810 / 0x00f3e88c[0..4])
+        struct OptHookDef {
+            uint32_t    slot;
+            uint32_t    expected_va;
+            const char* name;
+            HostFunc    fn;
+        };
+        static constexpr OptHookDef kOptHooks[5] = {
+            { 0u, VA_OPTIONS_INIT_FN,     "scarborough_opt_state0", &hook_options_state0 },
+            { 1u, VA_OPTIONS_SELECT_FN,   "scarborough_opt_state1", &hook_options_state1 },
+            { 2u, VA_OPTIONS_SUBPANEL_FN, "scarborough_opt_state2", &hook_options_state2 },
+            { 3u, VA_OPTIONS_EXIT_FN,     "scarborough_opt_state3", &hook_options_state3 },
+            { 4u, VA_OPTIONS_DONE_FN,     "scarborough_opt_state4", &hook_options_state4 },
+        };
+        int hooked = 0;
+        for (const auto& h : kOptHooks) {
+            uint32_t table_va = VA_OPTIONS_STATE_TABLE + h.slot * 4u;
+            uint32_t orig_fn  = rd32(guest_mem, table_va);
+            if (orig_fn == h.expected_va) {
+                uint32_t thunk = register_host_thunk(h.name, h.fn);
+                wr32(guest_mem, table_va, thunk);
+                ++hooked;
+            }
+        }
+        if (hooked == 5) {
+            std::fprintf(stderr, "[scarborough mods] Embedded Scarborough tab into native Options menu (0x%08x)\n",
+                         VA_OPTIONS_STATE_TABLE);
+        } else {
+            std::fprintf(stderr, "[scarborough mods] Warning: hooked %d/5 native Options menu states\n", hooked);
         }
 
         // Hook virtual Behavior::TakeDamage (0x00457240, shared across Bayonetta + 909 enemy classes)
@@ -1232,8 +2006,12 @@ void mods_init(uint8_t* guest_mem) {
 
 void mods_on_frame(CpuCtx* ctx, uint32_t fb_w, uint32_t fb_h) {
     ++g_frame_counter;
-    poll_menu_input(ctx);
     apply_engine_mods(ctx, fb_w, fb_h);
+}
+
+void mods_on_mouse_wheel(float delta_y) {
+    if (delta_y > 0.1f)       g_mouse_wheel_steps.fetch_add(1, std::memory_order_relaxed);
+    else if (delta_y < -0.1f) g_mouse_wheel_steps.fetch_sub(1, std::memory_order_relaxed);
 }
 
 const ScarboroughSettings& mods_get_settings() { return g_settings; }
@@ -1262,7 +2040,9 @@ bool mods_is_dof_disabled() {
 }
 
 bool mods_is_menu_open() {
-    return g_menu_open.load(std::memory_order_relaxed);
+    // Scarborough settings live directly inside Bayonetta's native Options menu;
+    // never block Bayonetta's native input pipeline.
+    return false;
 }
 
 bool mods_is_options_menu_active() {
@@ -1286,179 +2066,230 @@ void mods_build_ui_vertices(uint32_t fb_w, uint32_t fb_h, std::vector<NativeUiVe
     out_verts.clear();
     if (fb_w == 0 || fb_h == 0) return;
 
-    bool open = g_menu_open.load(std::memory_order_relaxed);
-    bool in_options = mods_is_options_menu_active();
-    if (!open && !in_options) return;
+    if (!mods_is_options_menu_active() || !g_opt_visible || g_opt_alpha <= 0.01f) {
+        return;
+    }
 
-    UiBuilder ui(out_verts, fb_w, fb_h);
+    UiBuilder ui(out_verts, fb_w, fb_h, g_opt_alpha);
 
-    // Bayonetta Umbran Gold / Obsidian Palette
-    const uint32_t col_gold_bright = pack_rgba(248, 220, 142, 255);
-    const uint32_t col_gold_mid    = pack_rgba(208, 168,  86, 255);
-    const uint32_t col_gold_dim    = pack_rgba(128,  98,  48, 220);
-    const uint32_t col_ivory       = pack_rgba(238, 232, 218, 245);
-    const uint32_t col_pewter      = pack_rgba(154, 146, 138, 230);
-    const uint32_t col_panel_top   = pack_rgba( 17,  13,  22, 240);
-    const uint32_t col_panel_bot   = pack_rgba( 10,   8,  14, 245);
-    const uint32_t col_crimson_glow= pack_rgba(110,  24,  48, 135);
+    // Bayonetta Native Umbran Champagne-Bronze / Gold / Ivory Palette
+    const uint32_t col_gold_bright   = pack_rgba(255, 232, 162, 255);
+    const uint32_t col_gold_mid      = pack_rgba(218, 178, 102, 245);
+    const uint32_t col_gold_dim      = pack_rgba(140, 108,  56, 200);
+    const uint32_t col_native_tab    = pack_rgba(216, 178, 134, 242); // Matches unselected native tabs
+    const uint32_t col_native_dim    = pack_rgba(179, 141, 103, 222); // Exact sampled State 2 dimmed tab RGB
+    const uint32_t col_ivory         = pack_rgba(236, 228, 212, 242);
+    const uint32_t col_ivory_soft    = pack_rgba(214, 206, 192, 210);
+    const uint32_t col_pewter        = pack_rgba(156, 148, 138, 210);
+    const uint32_t col_dim_txt       = pack_rgba(128, 120, 112, 155);
+
+    const bool gfx_selected   = (g_opt_cursor == kGraphicsTabIndex);
+    const bool scarb_selected = (g_opt_cursor == kScarboroughTabIndex);
+    const bool in_state2      = (g_opt_state == 2u);
+    const float pulse         = 0.86f + 0.14f * std::sin(static_cast<float>(g_frame_counter) * 0.09f);
 
     // ------------------------------------------------------------------------
-    // Case A: Native Options Menu is visible -> draw native Scarborough entry badge
+    // 1. Left Category Column: Seamless Dark Panel Extension + 7th Native Tab ("Scarborough")
+    //    Matches Bayonetta's 6 native tabs: icon cx=167, left-aligned text x=202.5, cy=494
     // ------------------------------------------------------------------------
-    if (!open && in_options) {
-        float bx = 370.0f, by = 560.0f, bw = 540.0f, bh = 44.0f;
-        float pulse = 0.78f + 0.22f * std::sin(static_cast<float>(g_frame_counter) * 0.08f);
-        uint32_t border_c = pack_rgba(224, 184, 96, static_cast<uint8_t>(220 * pulse));
+    {
+        // Softly feathered dark-obsidian extension beneath Bayonetta's left card (y=464..530)
+        // so "Scarborough" sits naturally inside the dark rounded panel.
+        const uint32_t card_dark = pack_rgba(14, 9, 8, 165);
+        const uint32_t card_edge = pack_rgba(14, 9, 8, 0);
+        const float ey0 = 464.0f, ey1 = 524.0f;
+        // Core body
+        ui.rect_grad_v(kLeftCardX0 + 10.0f, ey0, (kLeftCardX1 - kLeftCardX0) - 20.0f, ey1 - ey0,
+                       pack_rgba(14, 9, 8, 95), card_dark);
+        // Soft left & right vertical fades
+        ui.rect_grad_h(kLeftCardX0 - 4.0f,  ey0, 14.0f, ey1 - ey0, card_edge, card_dark);
+        ui.rect_grad_h(kLeftCardX1 - 10.0f, ey0, 14.0f, ey1 - ey0, card_dark, card_edge);
+        // Rounded tapered bottom edge
+        ui.rect_grad_v(kLeftCardX0 + 16.0f, ey1, (kLeftCardX1 - kLeftCardX0) - 32.0f, 10.0f, card_dark, card_edge);
+    }
 
-        ui.rect_grad_h(bx, by, bw, bh, pack_rgba(20, 15, 26, 228), pack_rgba(32, 22, 34, 228));
-        ui.border(bx, by, bw, bh, 1.5f, border_c);
-        ui.diamond(bx + 18.0f, by + bh * 0.5f, 5.5f, col_gold_bright);
-        ui.diamond(bx + bw - 18.0f, by + bh * 0.5f, 5.5f, col_gold_bright);
-        ui.text_centered("[ RB / TAB ]   SCARBOROUGH  SETTINGS", bx + bw * 0.5f, by + 10.0f, 20.0f, col_gold_bright);
+    const bool scarb_active_s2 = (scarb_selected && in_state2 && g_opt_in_custom_pane);
+    uint32_t tab_col = col_native_tab;
+    if (scarb_selected && !in_state2) {
+        // Highlighted in left column (State 1): soft golden selection glow matching native highlight
+        uint8_t glow_a = static_cast<uint8_t>(138.0f * pulse);
+        ui.rect_feathered_h(kLeftTabHitX0 + 2.0f, kScarbTabY0 + 3.0f,
+                            (kLeftTabHitX1 - kLeftTabHitX0) - 4.0f, (kScarbTabY1 - kScarbTabY0) - 6.0f,
+                            pack_rgba(162, 114, 42, glow_a));
+        ui.rect_feathered_h(kLeftTabHitX0 + 8.0f, kScarbTabY0 + 3.0f,
+                            (kLeftTabHitX1 - kLeftTabHitX0) - 16.0f, 1.4f,
+                            pack_rgba(250, 224, 146, static_cast<uint8_t>(215.0f * pulse)));
+        ui.rect_feathered_h(kLeftTabHitX0 + 8.0f, kScarbTabY1 - 4.4f,
+                            (kLeftTabHitX1 - kLeftTabHitX0) - 16.0f, 1.4f,
+                            pack_rgba(216, 174, 88, static_cast<uint8_t>(190.0f * pulse)));
+        tab_col = col_gold_bright;
+    } else if (scarb_active_s2) {
+        // Active tab indicator while editing Scarborough settings in State 2
+        ui.rect_feathered_h(kLeftTabHitX0 + 6.0f, kScarbTabY0 + 5.0f,
+                            (kLeftTabHitX1 - kLeftTabHitX0) - 12.0f, (kScarbTabY1 - kScarbTabY0) - 10.0f,
+                            pack_rgba(132, 94, 38, 82));
+        ui.rect_feathered_h(kLeftTabHitX0 + 18.0f, kScarbTabY1 - 5.0f,
+                            (kLeftTabHitX1 - kLeftTabHitX0) - 36.0f, 1.4f, col_gold_mid);
+        tab_col = col_gold_bright;
+    } else if (in_state2) {
+        // Dimmed in State 2 identically to the 6 native tabs above it
+        tab_col = col_native_dim;
+    }
+
+    ui.draw_scarborough_icon(kLeftIconCx, kScarbTabCy, tab_col);
+    ui.text("Scarborough", kLeftTextX, kScarbTabCy - 17.5f, 35.0f, tab_col);
+
+    // ------------------------------------------------------------------------
+    // Helper lambda to draw a clean 2-tab sub-category switcher bar
+    // ------------------------------------------------------------------------
+    auto draw_two_subtabs = [&](float y0, const char* label0, const char* label1, int active_idx, bool focused) {
+        const float half_w = kRightW * 0.5f;
+        const char* labels[2] = { label0, label1 };
+        for (int t = 0; t < 2; ++t) {
+            float tx = kRightX0 + t * half_w;
+            bool active = (t == active_idx);
+            if (active) {
+                uint8_t fill_top = focused ? 105 : 58;
+                uint8_t fill_bot = focused ? 138 : 74;
+                ui.rect_grad_v(tx + 3.0f, y0, half_w - 6.0f, kSubTabH,
+                               pack_rgba(128, 92, 36, fill_top), pack_rgba(74, 48, 22, fill_bot));
+                ui.rect(tx + 12.0f, y0 + kSubTabH - 2.0f, half_w - 24.0f, 2.0f,
+                        focused ? col_gold_bright : col_gold_mid);
+                if (focused) {
+                    ui.diamond(tx + 16.0f,          y0 + kSubTabH * 0.5f, 3.8f, col_gold_bright);
+                    ui.diamond(tx + half_w - 16.0f, y0 + kSubTabH * 0.5f, 3.8f, col_gold_bright);
+                }
+            } else {
+                ui.rect(tx + 3.0f, y0, half_w - 6.0f, kSubTabH, pack_rgba(18, 14, 24, focused ? 115 : 75));
+                ui.rect(tx + 12.0f, y0 + kSubTabH - 1.0f, half_w - 24.0f, 1.0f, pack_rgba(140, 108, 56, 95));
+            }
+            uint32_t txt_c = active ? (focused ? col_gold_bright : col_gold_mid)
+                                    : (focused ? col_pewter : col_dim_txt);
+            ui.text_centered(labels[t], tx + half_w * 0.5f, y0 + 7.0f, 18.0f, txt_c);
+        }
+        ui.rect_feathered_h(kRightX0, y0 + kSubTabH + 4.0f, kRightW, 1.2f,
+                            pack_rgba(208, 168, 86, focused ? 165 : 95));
+    };
+
+    // ------------------------------------------------------------------------
+    // Helper lambda to draw a custom settings list (rows + scrollbar + toast + desc)
+    // ------------------------------------------------------------------------
+    auto draw_custom_list = [&](int tab_idx, float list_y0, bool focused,
+                                const char* preview_l1, const char* preview_l2,
+                                const char* focused_hint) {
+        const TabDef& tab = kTabs[tab_idx];
+        const int cur = std::clamp(g_cursor[tab_idx], 0, tab.count - 1);
+        const int scr = std::clamp(g_scroll[tab_idx], 0, std::max(0, tab.count - kVisibleRows));
+        const int vis = std::min(kVisibleRows, tab.count - scr);
+
+        for (int i = 0; i < vis; ++i) {
+            int idx = scr + i;
+            const MenuItemDef& item = tab.items[idx];
+            bool sel = focused && (idx == cur);
+            float ry = list_y0 + i * kRowH;
+
+            if (sel) {
+                ui.rect_grad_h(kRightX0, ry + 1.0f, kRightW, kRowH - 3.0f,
+                               pack_rgba(168, 120, 44, static_cast<uint8_t>(142.0f * pulse)),
+                               pack_rgba( 74,  28, 42, static_cast<uint8_t>(112.0f * pulse)));
+                ui.rect(kRightX0, ry + 1.0f, kRightW, 1.4f, col_gold_bright);
+                ui.rect(kRightX0, ry + kRowH - 3.4f, kRightW, 1.4f, col_gold_mid);
+                ui.diamond(kRightX0 + 13.0f, ry + kRowH * 0.5f - 1.0f, 4.5f, col_gold_bright);
+            } else {
+                uint8_t row_bg_a = focused ? ((i % 2 == 0) ? 72 : 52) : ((i % 2 == 0) ? 46 : 32);
+                ui.rect(kRightX0, ry + 1.0f, kRightW, kRowH - 3.0f, pack_rgba(16, 12, 22, row_bg_a));
+                ui.rect(kRightX0, ry + kRowH - 2.2f, kRightW, 1.0f, pack_rgba(140, 108, 56, focused ? 52 : 34));
+            }
+
+            uint32_t lbl_col = sel ? col_gold_bright : (focused ? col_ivory : col_ivory_soft);
+            ui.text(item.label, kRightX0 + 28.0f, ry + 10.0f, 19.5f, lbl_col);
+
+            std::string val = item.get_value();
+            uint32_t val_col = focused ? col_ivory : col_ivory_soft;
+            if (item.is_action) {
+                val = "[ " + val + " ]";
+                val_col = sel ? col_gold_bright : col_gold_mid;
+            } else {
+                if (val == "On") val_col = focused ? col_gold_bright : col_gold_mid;
+                else if (val == "Off" || val == "None") val_col = sel ? col_ivory : col_pewter;
+                else val_col = sel ? col_gold_bright : (focused ? col_ivory : col_ivory_soft);
+                if (sel) val = "<   " + val + "   >";
+            }
+            ui.text_right(val.c_str(), kRightX1 - 16.0f, ry + 10.0f, 19.5f, val_col);
+        }
+
+        // Slim Native Gold Scrollbar when list exceeds 7 visible rows
+        if (tab.count > kVisibleRows) {
+            float sb_x = kRightX1 + 10.0f;
+            float sb_y = list_y0 + 2.0f;
+            float sb_h = kVisibleRows * kRowH - 6.0f;
+            ui.rect(sb_x, sb_y, 5.0f, sb_h, pack_rgba(32, 26, 40, focused ? 165 : 105));
+            ui.border(sb_x, sb_y, 5.0f, sb_h, 1.0f, col_gold_dim);
+            float thumb_h = std::max(28.0f, sb_h * (static_cast<float>(kVisibleRows) / static_cast<float>(tab.count)));
+            float max_scr = static_cast<float>(tab.count - kVisibleRows);
+            float thumb_y = sb_y + (sb_h - thumb_h) * (static_cast<float>(scr) / std::max(1.0f, max_scr));
+            ui.rect(sb_x + 1.0f, thumb_y, 3.0f, thumb_h, focused ? col_gold_bright : col_gold_mid);
+        }
+
+        // Optional Toast Notification Banner
+        if (g_toast_frames > 0 && !g_toast_text.empty()) {
+            float t_alpha = std::min(1.0f, static_cast<float>(g_toast_frames) / 25.0f);
+            uint8_t a8 = static_cast<uint8_t>(220.0f * t_alpha);
+            float ty = list_y0 + kVisibleRows * kRowH + 8.0f;
+            ui.rect_grad_h(kRightX0 + 80.0f, ty, kRightW - 160.0f, 28.0f,
+                           pack_rgba(116, 26, 50, a8), pack_rgba(146, 102, 34, a8));
+            ui.border(kRightX0 + 80.0f, ty, kRightW - 160.0f, 28.0f, 1.0f, pack_rgba(248, 220, 142, a8));
+            ui.text_centered(g_toast_text.c_str(), kRightX0 + kRightW * 0.5f, ty + 4.0f, 16.5f,
+                             pack_rgba(255, 242, 200, static_cast<uint8_t>(255.0f * t_alpha)));
+        }
+
+        // Bottom Description Band (y=558..618)
+        const float desc_x = 168.0f;
+        const float desc_w = 1020.0f;
+        if (focused) {
+            int lines = ui.text_wrapped(tab.items[cur].desc, desc_x, 558.0f, desc_w, 22.0f, 17.5f, col_ivory);
+            float hint_y = (lines > 1) ? 604.0f : 588.0f;
+            ui.text(focused_hint, desc_x, hint_y, 15.0f, col_gold_mid);
+        } else {
+            ui.text(preview_l1, desc_x, 560.0f, 17.5f, col_ivory);
+            ui.text(preview_l2, desc_x, 588.0f, 15.5f, col_gold_mid);
+        }
+    };
+
+    // ------------------------------------------------------------------------
+    // 2. Native Graphics Tab (cursor == 5):
+    //    Hosts "Game Graphics" (native) + "Scarborough Fixes" (Graphics & Fixes)
+    // ------------------------------------------------------------------------
+    if (gfx_selected) {
+        draw_two_subtabs(kGfxSubTabY0, "Game Graphics", "Scarborough Fixes", g_gfx_subtab, in_state2);
+        // Subtle Q/E / LB/RB badge on the right end of the bar when on native Game Graphics
+        if (g_gfx_subtab == 0) {
+            ui.text_right("Q / E  or  LB / RB", kRightX1 - 6.0f, kGfxSubTabY0 - 20.0f, 13.5f,
+                          in_state2 ? col_gold_mid : col_dim_txt);
+            return;
+        }
+        // Scarborough Fixes sub-tab is active inside the native Graphics tab!
+        draw_custom_list(
+            0, kGfxListY0, in_state2 && g_opt_in_custom_pane,
+            "Configure ultrawide aspect ratio, camera FOV, Vulkan V-Sync, ambient occlusion, and HUD visibility.",
+            "Press Enter / A to edit, or Q / E (LB / RB) to switch back to Game Graphics.",
+            "Q / E or LB / RB: Game Graphics     LEFT / RIGHT: Change     ENTER / A: Toggle");
         return;
     }
 
     // ------------------------------------------------------------------------
-    // Case B: Native Scarborough Submenu (Bayonetta Gothic-Gold Panel)
+    // 3. Embedded Scarborough Tab (cursor == 6):
+    //    Hosts "Combat & Cheats" and "Player & Tools"
     // ------------------------------------------------------------------------
-    ui.fullscreen_rect(pack_rgba(5, 4, 9, 178));
-
-    const float px = 148.0f, py = 58.0f, pw = 984.0f, ph = 604.0f;
-
-    // Outer drop shadow & gothic obsidian panel body
-    ui.rect(px + 6.0f, py + 8.0f, pw, ph, pack_rgba(0, 0, 0, 140));
-    ui.rect_grad_v(px, py, pw, ph, col_panel_top, col_panel_bot);
-
-    // Subtle crimson-gold atmospheric accent band across header
-    ui.rect_grad_h(px + 3.0f, py + 3.0f, pw - 6.0f, 64.0f,
-                   pack_rgba(46, 16, 28, 155), pack_rgba(28, 18, 34, 130));
-
-    // Ornate double antique-gold border + corner diamonds
-    ui.border(px, py, pw, ph, 2.0f, col_gold_mid);
-    ui.border(px + 5.0f, py + 5.0f, pw - 10.0f, ph - 10.0f, 1.0f, col_gold_dim);
-    ui.diamond(px + 5.0f,      py + 5.0f,      6.5f, col_gold_bright);
-    ui.diamond(px + pw - 5.0f, py + 5.0f,      6.5f, col_gold_bright);
-    ui.diamond(px + 5.0f,      py + ph - 5.0f, 6.5f, col_gold_bright);
-    ui.diamond(px + pw - 5.0f, py + ph - 5.0f, 6.5f, col_gold_bright);
-
-    // Header Title + Version / Renderer tag
-    ui.text("SCARBOROUGH", px + 34.0f, py + 17.0f, 30.0f, col_gold_bright);
-    ui.text_right("NATIVE SUBMENU  |  VULKAN 1.3", px + pw - 34.0f, py + 24.0f, 16.0f, col_gold_mid);
-
-    // Ornamental divider under header
-    ui.rect_grad_h(px + 24.0f, py + 66.0f, pw - 48.0f, 1.5f,
-                   pack_rgba(208, 168, 86, 40), col_gold_mid);
-
-    // Category Tabs Bar
-    const float tab_y = py + 76.0f;
-    const float tab_h = 38.0f;
-    const float tab_w = (pw - 68.0f) / 3.0f;
-    for (int t = 0; t < 3; ++t) {
-        float tx = px + 34.0f + t * tab_w;
-        bool active = (t == g_active_tab);
-        if (active) {
-            ui.rect_grad_v(tx + 4.0f, tab_y, tab_w - 8.0f, tab_h,
-                           pack_rgba(126, 90, 34, 115), pack_rgba(72, 46, 20, 155));
-            ui.rect(tx + 12.0f, tab_y + tab_h - 2.5f, tab_w - 24.0f, 2.5f, col_gold_bright);
-            ui.diamond(tx + 16.0f, tab_y + tab_h * 0.5f, 4.5f, col_gold_bright);
-            ui.diamond(tx + tab_w - 16.0f, tab_y + tab_h * 0.5f, 4.5f, col_gold_bright);
-        } else {
-            ui.rect(tx + 4.0f, tab_y, tab_w - 8.0f, tab_h, pack_rgba(24, 20, 30, 130));
-            ui.rect(tx + 12.0f, tab_y + tab_h - 1.0f, tab_w - 24.0f, 1.0f, col_gold_dim);
-        }
-        ui.text_centered(kTabs[t].title, tx + tab_w * 0.5f, tab_y + 8.0f, 18.0f,
-                         active ? col_gold_bright : col_pewter);
+    if (scarb_selected) {
+        draw_two_subtabs(kScarbSubTabY0, "Combat & Cheats", "Player & Tools", g_scarb_subtab, scarb_active_s2);
+        int tab_idx = get_active_custom_tab_index(kScarboroughTabIndex);
+        draw_custom_list(
+            tab_idx, kScarbListY0, scarb_active_s2,
+            "Configure native BayoHook combat cheats, practice tools, game speed, 3rd accessory slot, and Halos.",
+            "Press Enter / A to edit, or Q / E (LB / RB) to switch between Combat & Cheats and Player & Tools.",
+            "Q / E or LB / RB: Switch Tab     LEFT / RIGHT: Change     ENTER / A: Toggle");
     }
-
-    // Option Rows Area
-    const TabDef& tab = kTabs[g_active_tab];
-    const int cur = g_cursor[g_active_tab];
-    const int scr = g_scroll[g_active_tab];
-    const float list_x = px + 34.0f;
-    const float list_y = py + 128.0f;
-    const float list_w = (tab.count > kVisibleRows) ? (pw - 86.0f) : (pw - 68.0f);
-    const float row_h  = 43.0f;
-
-    int visible = std::min(kVisibleRows, tab.count - scr);
-    for (int i = 0; i < visible; ++i) {
-        int idx = scr + i;
-        const MenuItemDef& item = tab.items[idx];
-        bool sel = (idx == cur);
-        float ry = list_y + i * row_h;
-
-        if (sel) {
-            float glow = 0.85f + 0.15f * std::sin(static_cast<float>(g_frame_counter) * 0.10f);
-            ui.rect_grad_h(list_x, ry + 1.0f, list_w, row_h - 3.0f,
-                           pack_rgba(168, 120, 44, static_cast<uint8_t>(145 * glow)),
-                           pack_rgba( 74,  28, 42, static_cast<uint8_t>(120 * glow)));
-            ui.rect(list_x, ry + 1.0f, list_w, 1.5f, col_gold_bright);
-            ui.rect(list_x, ry + row_h - 3.5f, list_w, 1.5f, col_gold_mid);
-            ui.diamond(list_x + 14.0f, ry + row_h * 0.5f - 1.0f, 5.0f, col_gold_bright);
-        } else {
-            ui.rect(list_x, ry + 1.0f, list_w, row_h - 3.0f,
-                    (i % 2 == 0) ? pack_rgba(24, 20, 30, 90) : pack_rgba(18, 15, 24, 70));
-            ui.rect(list_x, ry + row_h - 2.5f, list_w, 1.0f, pack_rgba(128, 98, 48, 45));
-        }
-
-        // Left-aligned option label
-        ui.text(item.label, list_x + 30.0f, ry + 9.0f, 20.0f, sel ? col_gold_bright : col_ivory);
-
-        // Right-aligned value with native < > chevrons
-        std::string val = item.get_value();
-        uint32_t val_col = col_ivory;
-        if (item.is_action) {
-            val = "[ " + val + " ]";
-            val_col = sel ? col_gold_bright : col_gold_mid;
-        } else {
-            if (val == "On") val_col = col_gold_bright;
-            else if (val == "Off" || val == "None") val_col = sel ? col_ivory : col_pewter;
-            else val_col = sel ? col_gold_bright : col_ivory;
-
-            if (sel) val = "<   " + val + "   >";
-        }
-        ui.text_right(val.c_str(), list_x + list_w - 20.0f, ry + 9.0f, 20.0f, val_col);
-    }
-
-    // Native Gold Scrollbar (when tab has more than kVisibleRows items)
-    if (tab.count > kVisibleRows) {
-        float sb_x = list_x + list_w + 12.0f;
-        float sb_y = list_y + 2.0f;
-        float sb_h = kVisibleRows * row_h - 6.0f;
-        ui.rect(sb_x, sb_y, 6.0f, sb_h, pack_rgba(40, 32, 48, 180));
-        ui.border(sb_x, sb_y, 6.0f, sb_h, 1.0f, col_gold_dim);
-        float thumb_h = std::max(28.0f, sb_h * (static_cast<float>(kVisibleRows) / static_cast<float>(tab.count)));
-        float max_scr = static_cast<float>(tab.count - kVisibleRows);
-        float thumb_y = sb_y + (sb_h - thumb_h) * (static_cast<float>(scr) / std::max(1.0f, max_scr));
-        ui.rect(sb_x + 1.0f, thumb_y, 4.0f, thumb_h, col_gold_bright);
-    }
-
-    // Optional Toast Notification Banner
-    if (g_toast_frames > 0 && !g_toast_text.empty()) {
-        float alpha = std::min(1.0f, static_cast<float>(g_toast_frames) / 25.0f);
-        uint8_t a8 = static_cast<uint8_t>(230 * alpha);
-        float ty = py + ph - 126.0f;
-        ui.rect_grad_h(px + 200.0f, ty, pw - 400.0f, 30.0f,
-                       pack_rgba(120, 26, 52, a8), pack_rgba(148, 102, 34, a8));
-        ui.border(px + 200.0f, ty, pw - 400.0f, 30.0f, 1.0f, pack_rgba(248, 220, 142, a8));
-        ui.text_centered(g_toast_text.c_str(), px + pw * 0.5f, ty + 5.0f, 17.0f,
-                         pack_rgba(255, 242, 200, static_cast<uint8_t>(255 * alpha)));
-    }
-
-    // Bottom Native Description Box
-    const float desc_x = px + 34.0f;
-    const float desc_y = py + ph - 88.0f;
-    const float desc_w = pw - 68.0f;
-    const float desc_h = 46.0f;
-    ui.rect(desc_x, desc_y, desc_w, desc_h, pack_rgba(12, 10, 18, 215));
-    ui.border(desc_x, desc_y, desc_w, desc_h, 1.0f, col_gold_dim);
-    ui.rect(desc_x, desc_y, 4.0f, desc_h, col_crimson_glow);
-    if (cur >= 0 && cur < tab.count) {
-        ui.text(tab.items[cur].desc, desc_x + 16.0f, desc_y + 12.0f, 16.5f, col_ivory);
-    }
-
-    // Bottom Native Button Legend
-    ui.text_centered("UP/DOWN: Select     LEFT/RIGHT: Change     ENTER/A: Toggle     Q/E or LB/RB: Switch Tab     ESC/B/F1: Close",
-                     px + pw * 0.5f, py + ph - 32.0f, 15.0f, col_gold_mid);
 }
 
 } // namespace scarborough

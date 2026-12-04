@@ -1,6 +1,7 @@
 #include "scarborough/runtime.h"
 #include "scarborough/dispatch.h"
 #include "scarborough/memory.h"
+#include "scarborough/mods.h"
 
 #include <SDL3/SDL.h>
 #include <cstdio>
@@ -110,6 +111,10 @@ void pump_sdl_events() {
             case SDL_EVENT_MOUSE_MOTION: {
                 uint32_t lp = (static_cast<uint32_t>(ev.motion.y) << 16) | (static_cast<uint32_t>(ev.motion.x) & 0xFFFFu);
                 g_msg_queue.push_back({ MAIN_HWND, 0x0200u /*WM_MOUSEMOVE*/, 0, lp });
+                break;
+            }
+            case SDL_EVENT_MOUSE_WHEEL: {
+                mods_on_mouse_wheel(ev.wheel.y);
                 break;
             }
             default:

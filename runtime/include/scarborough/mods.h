@@ -8,7 +8,7 @@
 namespace scarborough {
 
 // ============================================================================
-// Scarborough In-Game Native Submenu, PC Port Fixes & Native BayoHook Engine
+// Scarborough Native Options Tab, PC Port Fixes & Native BayoHook Engine
 // ============================================================================
 
 enum class DofScaleMode : int {
@@ -84,6 +84,7 @@ struct NativeUiVertex {
 // Lifecycle & per-frame hooks
 void mods_init(uint8_t* guest_mem);
 void mods_on_frame(CpuCtx* ctx, uint32_t fb_w, uint32_t fb_h);
+void mods_on_mouse_wheel(float delta_y);
 
 // Settings access & queries for d3d9.cpp / input.cpp
 const ScarboroughSettings& mods_get_settings();
@@ -105,7 +106,7 @@ struct NativeFontAtlas {
 };
 NativeFontAtlas mods_get_font_atlas();
 
-// Build all 2D vertices (triangles, 6 verts per quad) for the native Bayonetta submenu & Options prompt
+// Build all 2D vertices (triangles, 6 verts per quad) for the embedded Scarborough tab in Bayonetta's Options menu
 void mods_build_ui_vertices(uint32_t fb_w, uint32_t fb_h, std::vector<NativeUiVertex>& out_verts);
 
 } // namespace scarborough

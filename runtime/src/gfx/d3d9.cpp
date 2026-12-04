@@ -791,7 +791,7 @@ struct D3D9Device {
     std::mutex                scaled_rt_mtx;
     std::vector<D3D9Texture*> scaled_rt_textures;
 
-    // Native Vulkan 1.3 2D UI Overlay (Bayonetta Gothic-Gold Submenu)
+    // Native Vulkan 1.3 2D UI Pass (Embedded Scarborough Options Tab)
     bool                        ui_vk_init = false;
     VkImageRec                  ui_font_img{};
     VkSampler                   ui_font_sampler = VK_NULL_HANDLE;
@@ -3005,8 +3005,8 @@ void main() {
         draw_calls = 0;
         if (!vk_ready) return;
 
-        // Run Scarborough per-frame mods & native submenu logic BEFORE taking cmd_mtx
-        // (so guest SFX/camera calls never risk re-entering cmd_mtx)
+        // Run Scarborough per-frame mods BEFORE taking cmd_mtx
+        // (so guest camera calls never risk re-entering cmd_mtx)
         mods_on_frame(ctx, width, height);
 
         std::lock_guard<std::mutex> lk(cmd_mtx);
@@ -3054,7 +3054,7 @@ void main() {
         VkImageRec* bb_rec = bb ? get_surface_image(bb) : nullptr;
 
         if (bb_rec && bb_rec->image && bb_rec->cur_layout != VK_IMAGE_LAYOUT_UNDEFINED) {
-            // Composite native Bayonetta-styled Scarborough submenu / Options prompt onto 4K backbuffer
+            // Composite embedded Scarborough Options tab onto the backbuffer
             mods_build_ui_vertices(bb_rec->width, bb_rec->height, ui_verts_scratch);
             if (!ui_verts_scratch.empty()) {
                 render_native_ui_overlay(cmd, *bb_rec);
