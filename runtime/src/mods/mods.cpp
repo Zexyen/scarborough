@@ -77,6 +77,13 @@ constexpr uint32_t VA_MAX_MAGIC_ORBS      = 0x05aa74b0u; // uint32 (VA_GAMEDATA 
 constexpr uint32_t VA_HALOS               = 0x05aa74b4u; // int32 (VA_GAMEDATA + 0xf5e4)
 constexpr uint32_t VA_HALOS_TOTAL         = 0x05aa74b8u; // int32 (VA_GAMEDATA + 0xf5e8)
 constexpr uint32_t VA_ACC_SLOT_3          = 0x05aa7468u; // accessory slot[2] of 0x5aa7460[3]; 0 = empty, ids 1..12
+// Weapon sets: [3] x 0x10 bytes, +0x0 = hand weapon id, +0x4 = leg weapon id (ids 0..18; set 2 is not a player loadout)
+constexpr uint32_t VA_WEAPON_SETS         = 0x05aa741cu;
+constexpr uint32_t VA_WEAPON_SET_ACTIVE   = 0x05aa744cu; // set in Bayonetta's hands
+constexpr uint32_t VA_WEAPON_SET_PICKED   = 0x05aa7450u; // set asked for; the player object copies it to ACTIVE (0x9eb3f0)
+constexpr uint32_t VA_WEAPON_SET_FN       = 0x00433140u; // cdecl(set, slot 0 = hand / 1 = leg, id)
+constexpr uint32_t VA_WEAPON_RELOAD_FN    = 0x00433430u; // cdecl(1): reload weapon models, as the equip menu does (0xafc509)
+constexpr uint32_t VA_WEAPON_LOADER_STATE = 0x05bb8b64u; // 0 = idle
 constexpr uint32_t VA_TAKE_DAMAGE_FN      = 0x00457240u; // Behavior::TakeDamage(int32 dmg, int32 nonlethal, int32 unk)
 
 constexpr uint32_t VA_SAVE_BUSY           = 0x05bb1ac8u; // save manager busy flag (0 = idle)
@@ -113,6 +120,8 @@ ScarboroughSettings g_settings{};
 std::atomic<bool>   g_dof_dirty{ false };
 std::atomic<bool>   g_vsync_dirty{ false };
 std::atomic<int>    g_mouse_wheel_steps{ 0 };
+std::atomic<uint16_t> g_dpad_bits{ 0 };        // XInput d-pad bits last seen by the shim (1 = Up, 2 = Down, 4 = Left, 8 = Right)
+std::atomic<bool>     g_dpad_captured{ false }; // true while D-Pad Weapon Sets hides the d-pad from the game
 
 uint64_t g_frame_counter       = 0;
 bool     g_game_preserve_aspect = false; // PreserveAspect value last handed to the game (latched until restart)
@@ -190,6 +199,8 @@ void save_settings() {
     f << "one_hp_mode="     << (g_settings.one_hp_mode ? 1 : 0) << "\n";
     f << "game_speed_idx="  << g_settings.game_speed_idx << "\n";
     f << "accessory_slot3=" << g_settings.third_accessory << "\n";
+    f << "dpad_weapons="    << (g_settings.dpad_weapons ? 1 : 0) << "\n";
+    for (int i = 0; i < 4; ++i) f << "dpad_pair" << i << "=" << g_settings.dpad_pairs[i] << "\n";
 }
 
 void load_settings() {
@@ -215,6 +226,9 @@ void load_settings() {
         else if (k == "game_speed_idx") g_settings.game_speed_idx = std::clamp(v, 0, kNumGameSpeeds - 1);
         // New key: the old "third_accessory" held item quick-slot ids, which mean nothing here
         else if (k == "accessory_slot3") g_settings.third_accessory = (v < 1 || v > 12) ? -1 : v;
+        else if (k == "dpad_weapons") g_settings.dpad_weapons = (v != 0);
+        else if (k.size() == 10 && k.compare(0, 9, "dpad_pair") == 0 && k[9] >= '0' && k[9] <= '3')
+            g_settings.dpad_pairs[k[9] - '0'] = (v < 0 || v / 100 > 18 || v % 100 > 18) ? -1 : v;
     }
     g_game_preserve_aspect = (g_settings.aspect_mode == AspectMode::Standard16_9);
     // Always keep DoF scaling and Shadow Filter Sharpness enabled
@@ -650,6 +664,13 @@ static const MenuItemDef kTab2Items[] = {
             g_settings.third_accessory = kAccessories[idx].id;
             save_settings();
         },
+        false
+    },
+    {
+        "D-Pad Weapon Sets",
+        "In gameplay, hold a D-Pad direction to store the weapons you are holding on it. Tap it to load them into your other weapon set, then press the weapon swap button. Replaces the D-Pad item shortcuts.",
+        []() -> std::string { return yes_no(g_settings.dpad_weapons); },
+        [](int) { g_settings.dpad_weapons = !g_settings.dpad_weapons; save_settings(); },
         false
     },
     {
@@ -1510,6 +1531,58 @@ void hook_options_state4(CpuCtx* ctx) {
 // Apply Live PC Fixes & Native BayoHook Engine Patches Each Frame
 // ============================================================================
 
+// D-Pad Weapon Sets: hold a direction to store the active set's hand + leg weapons on it, tap to write the
+// stored pair into the other set. The game's own swap button then brings that set out. Pairs only ever come
+// from sets the player equipped in the game's menu, so nothing unowned or slot-invalid is written.
+void update_dpad_weapons(CpuCtx* ctx) {
+    constexpr int kHoldFrames = 30;
+    static constexpr const char* kDirs[4] = { "UP", "DOWN", "LEFT", "RIGHT" };
+    static int hold[4] = {};
+    uint8_t* mem = ctx->mem;
+
+    const bool live = g_settings.dpad_weapons && is_valid_guest_ptr(rd32(mem, VA_PLAYER_PTR)) &&
+                      !(rd32(mem, VA_FLAG_SYSTEM) & FLAG_SYSTEM_PAUSED);
+    g_dpad_captured.store(live, std::memory_order_relaxed);
+    if (!live) {
+        std::fill(std::begin(hold), std::end(hold), 0);
+        return;
+    }
+
+    const uint32_t pad    = g_dpad_bits.load(std::memory_order_relaxed);
+    const uint32_t active = rd32(mem, VA_WEAPON_SET_ACTIVE);
+    // Mid-swap (ACTIVE != PICKED) or with the models still loading, the "other" set may be the one in her hands
+    const bool settled = active < 2u && active == rd32(mem, VA_WEAPON_SET_PICKED) &&
+                         rd32(mem, VA_WEAPON_LOADER_STATE) == 0;
+    for (int i = 0; i < 4; ++i) {
+        if (pad & (1u << i)) {
+            if (++hold[i] == kHoldFrames && active < 2u) {
+                uint32_t hand = rd32(mem, VA_WEAPON_SETS + active * 0x10u);
+                uint32_t leg  = rd32(mem, VA_WEAPON_SETS + active * 0x10u + 0x4u);
+                if (hand <= 18u && leg <= 18u) {
+                    g_settings.dpad_pairs[i] = static_cast<int>(hand * 100u + leg);
+                    save_settings();
+                    show_toast(std::string("WEAPONS STORED ON D-PAD ") + kDirs[i]);
+                }
+            }
+            continue;
+        }
+        const bool tapped = hold[i] > 0 && hold[i] < kHoldFrames;
+        hold[i] = 0;
+        if (!tapped || !settled) continue;
+        const int pair = g_settings.dpad_pairs[i];
+        if (pair < 0) {
+            show_toast(std::string("D-PAD ") + kDirs[i] + " IS EMPTY: HOLD TO STORE");
+            continue;
+        }
+        const uint32_t other = active ^ 1u;
+        call_cdecl(ctx, VA_WEAPON_SET_FN, { other, 0u, static_cast<uint32_t>(pair / 100) });
+        call_cdecl(ctx, VA_WEAPON_SET_FN, { other, 1u, static_cast<uint32_t>(pair % 100) });
+        call_cdecl(ctx, VA_WEAPON_RELOAD_FN, { 1u });
+        show_toast(std::string("D-PAD ") + kDirs[i] + " LOADED TO SET " + (other ? "B" : "A"));
+        break; // one reload request per frame
+    }
+}
+
 void apply_engine_mods(CpuCtx* ctx) {
     if (!ctx || !ctx->mem) return;
     uint8_t* mem = ctx->mem;
@@ -1666,6 +1739,8 @@ void apply_engine_mods(CpuCtx* ctx) {
         std::memcpy(mem + VA_GAMEDATA + 0x150u, mem + VA_GAMEDATA_2 + 0x150u, 0x188 - 0x150);
         std::memcpy(mem + VA_GAMEDATA_2 + 0x188u, mem + VA_GAMEDATA + 0x188u, 0x690 - 0x188);
     }
+
+    update_dpad_weapons(ctx);
 
     // 10. Room Jump (SCARBOROUGH_ROOM_JUMP), fired once
     if (g_room_jump_room >= 0 && !(rd32(mem, VA_FLAG_SYSTEM) & FLAG_SYSTEM_PAUSED) &&
@@ -2013,6 +2088,11 @@ bool mods_is_menu_open() {
     // Scarborough settings live directly inside Bayonetta's native Options menu;
     // never block Bayonetta's native input pipeline.
     return false;
+}
+
+uint16_t mods_filter_pad_buttons(uint16_t btns) {
+    g_dpad_bits.store(btns & 0x000fu, std::memory_order_relaxed);
+    return g_dpad_captured.load(std::memory_order_relaxed) ? static_cast<uint16_t>(btns & ~0x000fu) : btns;
 }
 
 bool mods_is_options_menu_active() {

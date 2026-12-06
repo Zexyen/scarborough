@@ -57,6 +57,8 @@ struct ScarboroughSettings {
     // --- Tab 3: Player & Tools ---
     int            difficulty_ovr  = -1;    // -1 = Keep Current, 0..4 = VE/E/N/H/NSIC (session only, not saved)
     int            third_accessory = -1;    // -1 = None, else accessory id 1..12 (12 = Immortal Marionette)
+    bool           dpad_weapons    = false; // D-pad loads stored weapon pairs into the inactive weapon set
+    int            dpad_pairs[4]   = { -1, -1, -1, -1 }; // Up, Down, Left, Right: hand id * 100 + leg id, -1 = empty
 };
 
 // Lightweight 2D quad primitive rendered by our native Vulkan 1.3 UI pass
@@ -80,6 +82,8 @@ uint32_t mods_get_effective_shadow_blur_scale();
 bool     mods_is_dof_disabled();
 bool     mods_is_menu_open();
 bool     mods_is_options_menu_active();
+// Called by the XInput shim with the pad's button bits; clears the d-pad bits while D-Pad Weapon Sets owns them
+uint16_t mods_filter_pad_buttons(uint16_t btns);
 
 // Dirty flags consumed by Vulkan backend (d3d9.cpp)
 bool mods_consume_dof_dirty();
