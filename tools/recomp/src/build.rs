@@ -40,10 +40,16 @@ pub fn compile_game(root: &Path) -> Result<(), String> {
                 if i >= srcs.len() || failed.load(Ordering::SeqCst) {
                     return;
                 }
-                let ok = Command::new(&clang)
-                    // -nostdlibinc keeps clang's own headers; no -ffreestanding, which would stop memcpy and sqrt
-                    // from being treated as builtins
-                    .args(["-std=c++20", "-O1", "-fPIC", "-fno-stack-protector", "-nostdlibinc", "-nostdinc++", "-w", "-c"])
+                let mut cmd = Command::new(&clang);
+                // -nostdlibinc keeps clang's own headers; no -ffreestanding, which would stop memcpy and sqrt
+                // from being treated as builtins
+                cmd.args(["-std=c++20", "-O1", "-fPIC", "-fno-stack-protector", "-nostdlibinc", "-nostdinc++", "-w", "-c"]);
+                if cfg!(target_arch = "aarch64") {
+                    // the lifted lock-prefixed instructions are __atomic builtins, which aarch64 clang turns into calls
+                    // to libgcc's __aarch64_* helpers by default. game.so links without libgcc (-nostdlib), so inline them
+                    cmd.arg("-mno-outline-atomics");
+                }
+                let ok = cmd
                     .arg("-I").arg(root.join("runtime/freestanding"))
                     .arg("-I").arg(root.join("runtime/include"))
                     .arg("-I").arg(&gen)
