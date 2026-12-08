@@ -1,6 +1,7 @@
 #include "scarborough/runtime.h"
 #include "scarborough/dispatch.h"
 #include "scarborough/memory.h"
+#include "scarborough/mods.h"
 
 #include <atomic>
 #include <chrono>
@@ -526,6 +527,12 @@ void k32_CreateFileA(CpuCtx* ctx) {
     if (!name) { ctx->last_error = 2; ret_stdcall(ctx, 28, 0xFFFFFFFFu); return; }
 
     std::string path = translate_guest_path(name);
+    if (mods_hide_game_file(path)) {
+        std::fprintf(stderr, "[scarborough fs] CreateFileA SKIP (Skip Intro Movies): '%s'\n", path.c_str());
+        ctx->last_error = 2;
+        ret_stdcall(ctx, 28, 0xFFFFFFFFu);
+        return;
+    }
     bool want_write = (access & 0x40000000u) != 0 || (access & 0x10000000u) != 0;
     bool want_read  = (access & 0x80000000u) != 0 || (access & 0x10000000u) != 0;
     if (disp == 1 || disp == 2 || disp == 4) {
@@ -818,7 +825,7 @@ void k32_GetFileAttributesA(CpuCtx* ctx) {
     std::string p = translate_guest_path(name);
     std::error_code ec;
     auto st = std::filesystem::status(p, ec);
-    if (ec || !std::filesystem::exists(st)) {
+    if (ec || !std::filesystem::exists(st) || mods_hide_game_file(p)) {
         ctx->last_error = 2;
         ret_stdcall(ctx, 4, 0xFFFFFFFFu);
         return;
@@ -864,7 +871,8 @@ void k32_FindFirstFileA(CpuCtx* ctx) {
     std::error_code ec;
     if (std::filesystem::is_directory(dir, ec)) {
         for (const auto& ent : std::filesystem::directory_iterator(dir, ec)) {
-            if (platform_wildcard_match(glob.c_str(), ent.path().filename().string().c_str())) {
+            if (platform_wildcard_match(glob.c_str(), ent.path().filename().string().c_str()) &&
+                !mods_hide_game_file(ent.path().string())) {
                 h->find_entries.push_back(ent);
             }
         }

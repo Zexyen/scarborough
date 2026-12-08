@@ -3,6 +3,7 @@
 #include "scarborough/cpu.h"
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace scarborough {
@@ -44,6 +45,7 @@ struct ScarboroughSettings {
     int            fov_deg         = 0;     // 0 = Game Default, else 45..90 deg
     VSyncMode      vsync_mode      = VSyncMode::Mailbox;
     bool           hide_hud        = false;
+    bool           skip_intro_movies = true; // Hide the SEGA / PlatinumGames logos and the opening movie from the game
 
     // --- Tab 2: Combat & Cheats (Native BayoHook) ---
     bool           god_mode        = false; // Infinite HP / invincibility
@@ -82,6 +84,8 @@ uint32_t mods_get_effective_shadow_blur_scale();
 bool     mods_is_dof_disabled();
 bool     mods_is_menu_open();
 bool     mods_is_options_menu_active();
+// True when Skip Intro Movies hides this host file from the game's file calls (it plays as if the file were deleted)
+bool     mods_hide_game_file(const std::string& host_path);
 // Called by the XInput shim with the pad's button bits; clears the d-pad bits while D-Pad Weapon Sets owns them
 uint16_t mods_filter_pad_buttons(uint16_t btns);
 

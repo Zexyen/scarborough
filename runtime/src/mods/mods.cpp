@@ -191,6 +191,7 @@ void save_settings() {
     f << "fov_deg="         << g_settings.fov_deg << "\n";
     f << "vsync_mode="      << static_cast<int>(g_settings.vsync_mode) << "\n";
     f << "hide_hud="        << (g_settings.hide_hud ? 1 : 0) << "\n";
+    f << "skip_intro_movies=" << (g_settings.skip_intro_movies ? 1 : 0) << "\n";
     f << "god_mode="        << (g_settings.god_mode ? 1 : 0) << "\n";
     f << "inf_magic="       << (g_settings.inf_magic ? 1 : 0) << "\n";
     f << "one_hit_kill="    << (g_settings.one_hit_kill ? 1 : 0) << "\n";
@@ -217,6 +218,7 @@ void load_settings() {
         else if (k == "fov_deg")    g_settings.fov_deg = (v == 0) ? 0 : std::clamp(v, 45, 90);
         else if (k == "vsync_mode") g_settings.vsync_mode = static_cast<VSyncMode>(std::clamp(v, 0, 2));
         else if (k == "hide_hud")   g_settings.hide_hud = (v != 0);
+        else if (k == "skip_intro_movies") g_settings.skip_intro_movies = (v != 0);
         else if (k == "god_mode")   g_settings.god_mode = (v != 0);
         else if (k == "inf_magic")  g_settings.inf_magic = (v != 0);
         else if (k == "one_hit_kill") g_settings.one_hit_kill = (v != 0);
@@ -565,6 +567,13 @@ static const MenuItemDef kTab0Items[] = {
         "Hides the in-game health bar, magic gauge, and combo HUD for clean screenshots or immersive play.",
         []() -> std::string { return yes_no(g_settings.hide_hud); },
         [](int) { g_settings.hide_hud = !g_settings.hide_hud; save_settings(); },
+        false
+    },
+    {
+        "Skip Intro Movies",
+        "Skips the SEGA and PlatinumGames logos and the opening movie, so launch goes straight to the title screen. Takes effect at the next launch.",
+        []() -> std::string { return yes_no(g_settings.skip_intro_movies); },
+        [](int) { g_settings.skip_intro_movies = !g_settings.skip_intro_movies; save_settings(); },
         false
     },
 };
@@ -2093,6 +2102,16 @@ bool mods_is_menu_open() {
 uint16_t mods_filter_pad_buttons(uint16_t btns) {
     g_dpad_bits.store(btns & 0x000fu, std::memory_order_relaxed);
     return g_dpad_captured.load(std::memory_order_relaxed) ? static_cast<uint16_t>(btns & ~0x000fu) : btns;
+}
+
+bool mods_hide_game_file(const std::string& host_path) {
+    if (!g_settings.skip_intro_movies) return false;
+    // The movies played before the title screen. Deleting these is the usual way to skip them, and the game copes.
+    static constexpr const char* kIntroMovies[] = { "B_US_0000.sfd", "PlatinumGames.sfd", "syukyaku_A.sfd" };
+    const std::string name = std::filesystem::path(host_path).filename().string();
+    for (const char* movie : kIntroMovies)
+        if (SDL_strcasecmp(name.c_str(), movie) == 0) return true;
+    return false;
 }
 
 bool mods_is_options_menu_active() {
