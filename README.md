@@ -26,6 +26,11 @@ A native 64-bit **Linux & Windows** static recompilation of **Bayonetta 1 PC** (
 
 ## Quick Start (Windows x64)
 
+### From a release (no build tools needed)
+Download the `windows-x86_64.zip` from [Releases](https://github.com/Zexyen/scarborough/releases), unzip it and run `scarborough-launcher.exe`. The zip ships the lifter, the prebuilt runtime and its own clang, so the launcher lifts your `Bayonetta.exe` and compiles it into `build\game.dll` without Visual Studio, Rust, CMake, vcpkg or the Vulkan SDK installed. You still need a GPU driver with Vulkan 1.3, which current NVIDIA, AMD and Intel drivers include.
+
+The steps below build from a source checkout instead.
+
 ### Prerequisites
 - [Visual Studio 2022](https://visualstudio.microsoft.com/) (or Build Tools) with **Desktop development with C++**
 - [LunarG Vulkan SDK](https://vulkan.lunarg.com/sdk/home#windows) (provides Vulkan headers, loader, and prebuilt `shaderc`)

@@ -627,16 +627,27 @@ bool cmd_exists(const char* name) {
 }
 
 // A release folder ships the lifter and a clang (deps/llvm), so the player installs no build tools: its prebuilt
-// build/scarborough loads the build/game.so that `scarborough-recomp compile` makes from the lifted code.
+// build/scarborough loads the build/game.so (Windows: game.dll) that `scarborough-recomp compile` makes from the lifted
+// code.
+#ifdef _WIN32
+const char* const kRecompName = "scarborough-recomp.exe";
+const char* const kBundledClang = "clang.exe";
+const char* const kGameLib = "game.dll";
+#else
+const char* const kRecompName = "scarborough-recomp";
+const char* const kBundledClang = "clang++";
+const char* const kGameLib = "game.so";
+#endif
+
 bool has_bundled_tools(const fs::path& root) {
     std::error_code ec;
-    return fs::exists(root / "build" / "scarborough-recomp", ec) && fs::exists(root / "deps" / "llvm" / "bin" / "clang++", ec);
+    return fs::exists(root / "build" / kRecompName, ec) && fs::exists(root / "deps" / "llvm" / "bin" / kBundledClang, ec);
 }
 
 fs::path find_game_binary(const fs::path& root) {
     std::error_code ec;
-    // the prebuilt runtime alone is not a built game: report the missing game.so
-    if (has_bundled_tools(root) && !fs::exists(root / "build" / "game.so", ec)) return root / "build" / "game.so";
+    // the prebuilt runtime alone is not a built game: report the missing game library
+    if (has_bundled_tools(root) && !fs::exists(root / "build" / kGameLib, ec)) return root / "build" / kGameLib;
 #ifdef _WIN32
     std::vector<fs::path> locs = {
         root / "build" / "Release" / "scarborough.exe",
@@ -744,8 +755,11 @@ ValidationResult validate_setup(const std::string& game_dir, const fs::path& pro
     bool has_vcpkg = !find_vcpkg_toolchain(project_root).empty();
     const char* vk_sdk = std::getenv("VULKAN_SDK");
     bool has_vulkan = vk_sdk && vk_sdk[0] && fs::exists(vk_sdk, ec);
-    r.tools_ok = has_cargo && has_cmake && has_cxx && has_vcpkg && has_vulkan;
-    if (r.tools_ok) {
+    const bool bundled = has_bundled_tools(project_root);
+    r.tools_ok = bundled || (has_cargo && has_cmake && has_cxx && has_vcpkg && has_vulkan);
+    if (bundled) {
+        r.tools_msg = "Bundled build tools ready (lifter, clang)";
+    } else if (r.tools_ok) {
         r.tools_msg = "Build toolchain ready (cargo, cmake, MSVC / C++20, vcpkg, Vulkan SDK)";
     } else if (has_cargo && has_cmake && has_cxx && !has_vcpkg) {
         r.tools_msg = "vcpkg not found (put it in C:\\vcpkg or set VCPKG_ROOT)";
@@ -1013,7 +1027,7 @@ void run_patch_pipeline(const fs::path& root, const std::string& game_dir, Build
     fs::path exe_path = fs::path(game_dir) / "Bayonetta.exe";
     fs::path gen_dir = root / "generated";
 #ifdef _WIN32
-    fs::path recomp_bin = root / "tools" / "recomp" / "target" / "release" / "scarborough-recomp.exe";
+    fs::path recomp_bin = bundled ? root / "build" / kRecompName : root / "tools" / "recomp" / "target" / "release" / kRecompName;
     std::string cmd_lift = "\"" + recomp_bin.string() + "\" lift \"" + exe_path.string() + "\" \"" + gen_dir.string() + "\" 128";
 #else
     fs::path recomp_bin = bundled ? root / "build/scarborough-recomp" : root / "tools/recomp/target/release/scarborough-recomp";
@@ -1040,6 +1054,8 @@ void run_patch_pipeline(const fs::path& root, const std::string& game_dir, Build
     std::string gen_flag = use_ninja ? "-G Ninja -DCMAKE_BUILD_TYPE=Release " : "";
     std::string cmd_build = "cd /d \"" + root.string() + "\" && cmake -B build " + gen_flag + toolchain_flag +
                             "&& cmake --build build --config Release --target scarborough --parallel";
+    // root / ".": at a drive root "D:\" would end in \" and reach the lifter as a literal quote
+    if (bundled) cmd_build = "\"" + recomp_bin.string() + "\" compile \"" + (root / ".").string() + "\"";
     int msbuild_shards = 0;
 #else
     std::string gen_flag = cmd_exists("ninja") ? "-G Ninja " : "";
