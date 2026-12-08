@@ -1,6 +1,7 @@
 # Build outputs
 /build/
 /build-*/
+/scarborough-build.log
 /tools/recomp/target/
 
 # Generated recompiled C++ sources (built locally from user's Bayonetta.exe)

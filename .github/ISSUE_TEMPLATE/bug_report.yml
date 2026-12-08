@@ -57,9 +57,9 @@ body:
     attributes:
       label: Log
       description: >-
-        Scarborough doesn't write a log file yet. Start it from a terminal (`scarborough-launcher`, or `scarborough` for the
-        game alone) and paste or attach everything it prints, up to the problem. Setup or build: the lines the launcher shows
-        when the step fails.
+        Setup or build: attach `scarborough-build.log` from the Scarborough folder (the launcher writes it on every build).
+        The game doesn't write a log file yet: start it from a terminal (`scarborough-launcher`, or `scarborough` for the
+        game alone) and paste or attach everything it prints, up to the problem.
     validations:
       required: true
   - type: textarea
