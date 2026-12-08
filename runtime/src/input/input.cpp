@@ -275,6 +275,7 @@ void xinput_GetState(CpuCtx* ctx) {
     uint8_t lt = static_cast<uint8_t>(std::max<int>(0, SDL_GetGamepadAxis(g_pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER)) >> 7);
     uint8_t rt = static_cast<uint8_t>(std::max<int>(0, SDL_GetGamepadAxis(g_pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)) >> 7);
 
+    mods_remap_pad(btns, lt, rt);
     wr32(ctx->mem, st_va + 0, g_xinput_pkt++);
     wr16(ctx->mem, st_va + 4, mods_filter_pad_buttons(btns));
     wr8(ctx->mem,  st_va + 6, lt);
