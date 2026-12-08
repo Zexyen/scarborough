@@ -10,6 +10,10 @@
 #include <filesystem>
 #include <string>
 
+#ifdef SCARBOROUGH_GAME_DLL
+namespace scarborough { bool load_game_dll(); } // game_host_win.cpp
+#endif
+
 int main(int argc, char** argv) {
     using namespace scarborough;
 
@@ -45,6 +49,10 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "[scarborough] SDL_Init warning: %s (continuing)\n", SDL_GetError());
         }
     }
+
+#ifdef SCARBOROUGH_GAME_DLL
+    if (!load_game_dll()) return 1;
+#endif
 
     auto& mem = get_memory();
     if (!mem.init()) {
