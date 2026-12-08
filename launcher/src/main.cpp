@@ -811,11 +811,13 @@ struct BuildState {
     std::string stage_label = "PREPARING";
     std::string stage_subs[4] = { "PE32 & archives", "Rust lifter", "128 C++20 shards", "Vulkan 1.3 binary" };
     std::deque<std::string> log_lines;
+    std::ofstream log_file; // every line of the build, not only the last 14 the screen shows
     std::atomic<bool> cancel_req{ false };
 
     void push_log(const std::string& line) {
         std::lock_guard<std::mutex> lk(mtx);
         if (line.empty()) return;
+        if (log_file.is_open()) log_file << line << std::endl;
         log_lines.push_back(line);
         while (log_lines.size() > 14) log_lines.pop_front();
     }
@@ -823,6 +825,10 @@ struct BuildState {
 
 bool run_shell_command_streamed(const std::string& cmd, BuildState& st,
                                 std::function<void(const std::string&)> on_line) {
+    {
+        std::lock_guard<std::mutex> lk(st.mtx);
+        if (st.log_file.is_open()) st.log_file << "$ " << cmd << std::endl;
+    }
 #ifdef _WIN32
     SECURITY_ATTRIBUTES sa{};
     sa.nLength = sizeof(sa);
@@ -921,8 +927,13 @@ bool run_shell_command_streamed(const std::string& cmd, BuildState& st,
 }
 
 void run_patch_pipeline(const fs::path& root, const std::string& game_dir, BuildState& st) {
+    const fs::path log_path = root / "scarborough-build.log";
     {
         std::lock_guard<std::mutex> lk(st.mtx);
+        st.log_file.close();
+        st.log_file.clear();
+        st.log_file.open(log_path, std::ios::trunc);
+        if (st.log_file.is_open()) st.log_file << "Scarborough " SCARBOROUGH_VERSION " build log" << std::endl;
         st.running = true;
         st.finished = false;
         st.succeeded = false;
@@ -940,14 +951,19 @@ void run_patch_pipeline(const fs::path& root, const std::string& game_dir, Build
         st.stage_label = lbl;
         if (!sub.empty() && idx >= 0 && idx < 4) st.stage_subs[idx] = sub;
     };
+    auto fail = [&](const std::string& msg) {
+        st.push_log("[error] " + msg);
+        st.push_log("[error] Full log: " + log_path.string());
+        std::lock_guard<std::mutex> lk(st.mtx);
+        st.log_file.close(); // so it can be opened and attached while the launcher is still up
+        st.running = false; st.finished = true; st.succeeded = false; st.stage_label = "FAILED";
+    };
 
     // Stage I: Verify Steam copy
     st.push_log("[check] Verifying Bayonetta Steam installation...");
     auto val = validate_setup(game_dir, root);
     if (!val.can_build()) {
-        st.push_log("[error] Validation failed: " + (!val.exe_ok ? val.exe_msg : !val.data_ok ? val.data_msg : val.tools_msg));
-        std::lock_guard<std::mutex> lk(st.mtx);
-        st.running = false; st.finished = true; st.succeeded = false; st.stage_label = "FAILED";
+        fail("Validation failed: " + (!val.exe_ok ? val.exe_msg : !val.data_ok ? val.data_msg : val.tools_msg));
         return;
     }
     save_saved_game_dir(game_dir);
@@ -966,9 +982,7 @@ void run_patch_pipeline(const fs::path& root, const std::string& game_dir, Build
         std::lock_guard<std::mutex> lk(st.mtx);
         st.progress = std::min(0.24f, st.progress + 0.006f);
     })) {
-        st.push_log("[error] Recompiler build failed.");
-        std::lock_guard<std::mutex> lk(st.mtx);
-        st.running = false; st.finished = true; st.succeeded = false; st.stage_label = "FAILED";
+        fail("Recompiler build failed.");
         return;
     }
     set_stage(2, 0.28f, "LIFTING EXE", "Bayonetta.exe");
@@ -988,9 +1002,7 @@ void run_patch_pipeline(const fs::path& root, const std::string& game_dir, Build
         if (line.find("functions") != std::string::npos) st.stage_subs[2] = "46,764 functions";
         st.progress = std::min(0.52f, st.progress + 0.015f);
     })) {
-        st.push_log("[error] Static lifting failed.");
-        std::lock_guard<std::mutex> lk(st.mtx);
-        st.running = false; st.finished = true; st.succeeded = false; st.stage_label = "FAILED";
+        fail("Static lifting failed.");
         return;
     }
     set_stage(3, 0.54f, "COMPILING", "configuring...");
@@ -1041,9 +1053,7 @@ void run_patch_pipeline(const fs::path& root, const std::string& game_dir, Build
         }
 #endif
     })) {
-        st.push_log("[error] Native C++20 compilation failed.");
-        std::lock_guard<std::mutex> lk(st.mtx);
-        st.running = false; st.finished = true; st.succeeded = false; st.stage_label = "FAILED";
+        fail("Native C++20 compilation failed.");
         return;
     }
 
@@ -1059,6 +1069,7 @@ void run_patch_pipeline(const fs::path& root, const std::string& game_dir, Build
         st.running = false;
         st.finished = true;
         st.succeeded = true;
+        st.log_file.close();
     }
 }
 
@@ -1421,7 +1432,7 @@ int main(int argc, char** argv) {
         // SCREEN 1: TITLE (Patch-Only: Play / Patch & Rebuild / Quit)
         // ====================================================================
         if (screen == Screen::Title) {
-            std::string v1 = "Scarborough 0.1.0";
+            std::string v1 = "Scarborough " SCARBOROUGH_VERSION;
             std::string v2 = "Built from your Steam copy";
             f_sans.draw(ren, v1, WIN_W - 48.0f - f_sans.measure(v1, 15.0f), 28.0f, 15.0f, col_sepia);
             f_sans.draw(ren, v2, WIN_W - 48.0f - f_sans.measure(v2, 15.0f), 49.0f, 15.0f, col_sepia);
@@ -1687,7 +1698,7 @@ int main(int argc, char** argv) {
         // BOTTOM FOOTER BAR (All screens)
         // ====================================================================
         draw_rect_vgrad(ren, 0, WIN_H - 64, WIN_W, 64, rgba_f(0, 0, 0, 0), rgba_f(0, 0, 0, 150));
-        f_sans.draw(ren, "Scarborough 0.1.0  |  Bayonetta (Steam)  |  Vulkan 1.3  |  Native Steamworks",
+        f_sans.draw(ren, "Scarborough " SCARBOROUGH_VERSION "  |  Bayonetta (Steam)  |  Vulkan 1.3  |  Native Steamworks",
                     48.0f, WIN_H - 40.0f, 15.0f, col_sepia);
 
         // Keycap legend [Enter] Ok  [Esc] Back

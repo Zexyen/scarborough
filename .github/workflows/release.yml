@@ -142,7 +142,8 @@ jobs:
           export PKG_CONFIG_PATH="$RUNNER_TEMP/sdl3/lib/pkgconfig:$RUNNER_TEMP/shaderc/lib/pkgconfig"
           export CPATH="$RUNNER_TEMP/vulkan-headers/include"
           cmake -B build -G Ninja -DCMAKE_CXX_COMPILER="$PWD/deps/llvm/bin/clang++" \
-            -DSCARBOROUGH_GAME_SO="$PWD/build/game.so" -DSCARBOROUGH_SHADERC_PKG=shaderc_combined
+            -DSCARBOROUGH_GAME_SO="$PWD/build/game.so" -DSCARBOROUGH_SHADERC_PKG=shaderc_combined \
+            -DSCARBOROUGH_VERSION="${{ steps.version.outputs.version }}"
           cmake --build build --target scarborough scarborough-launcher -- -k 0   # every error in one run
           # only $ORIGIN: game.so and the libSDL3.so.0 shipped beside them
           patchelf --set-rpath '$ORIGIN' build/scarborough build/scarborough-launcher
@@ -250,7 +251,7 @@ jobs:
       - name: Build launcher & static recompiler
         shell: pwsh
         run: |
-          cmake -B build -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
+          cmake -B build -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DSCARBOROUGH_VERSION="${{ steps.version.outputs.version }}"
           cmake --build build --config Release --target scarborough-launcher --parallel
           Push-Location tools/recomp
           cargo build --release --locked

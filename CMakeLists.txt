@@ -11,6 +11,10 @@ option(SCARBOROUGH_CHECK_RUNTIME "Compile runtime library even before generated/
 set(SCARBOROUGH_GAME_SO "" CACHE FILEPATH "Link scarborough against this game.so instead of the lifted code in generated/")
 set(SCARBOROUGH_SHADERC_PKG "shaderc" CACHE STRING "pkg-config module for shaderc (shaderc_combined links it statically)")
 
+# The version the launcher shows. The release workflow passes the tag (v0.2.0 is shown as 0.2.0).
+set(SCARBOROUGH_VERSION "dev" CACHE STRING "Version shown by the launcher")
+string(REGEX REPLACE "^v" "" SCARBOROUGH_VERSION_SHOWN "${SCARBOROUGH_VERSION}")
+
 find_package(Threads REQUIRED)
 
 if(WIN32)
@@ -96,6 +100,7 @@ add_executable(scarborough-launcher
     ${SCARBOROUGH_WIN32_RC}
 )
 scarborough_apply_host_flags(scarborough-launcher)
+target_compile_definitions(scarborough-launcher PRIVATE SCARBOROUGH_VERSION="${SCARBOROUGH_VERSION_SHOWN}")
 target_link_libraries(scarborough-launcher PRIVATE
     ${SCARBOROUGH_SDL3_TARGET}
     ${SCARBOROUGH_FREETYPE_TARGET}
