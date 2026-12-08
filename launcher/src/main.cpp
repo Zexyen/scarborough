@@ -656,6 +656,20 @@ fs::path find_game_binary(const fs::path& root) {
     return locs[0];
 }
 
+// vcpkg's CMake toolchain file, which the Windows build takes SDL3, FreeType and libpng from; empty if vcpkg is not found.
+[[maybe_unused]] fs::path find_vcpkg_toolchain(const fs::path& root) {
+    std::error_code ec;
+    std::vector<fs::path> dirs;
+    if (const char* vr = std::getenv("VCPKG_ROOT"); vr && vr[0]) dirs.push_back(vr);
+    dirs.push_back("C:\\vcpkg");
+    dirs.push_back(root / "vcpkg");
+    for (const auto& d : dirs) {
+        fs::path tc = d / "scripts" / "buildsystems" / "vcpkg.cmake";
+        if (fs::exists(tc, ec)) return tc;
+    }
+    return {};
+}
+
 ValidationResult validate_setup(const std::string& game_dir, const fs::path& project_root) {
     ValidationResult r{};
     std::error_code ec;
@@ -726,9 +740,17 @@ ValidationResult validate_setup(const std::string& game_dir, const fs::path& pro
                   fs::exists("C:\\Program Files\\Microsoft Visual Studio\\18", ec) ||
                   fs::exists("C:\\Program Files (x86)\\Microsoft Visual Studio\\2022", ec);
     bool has_cxx = has_vs || cmd_exists("cl") || cmd_exists("clang-cl") || cmd_exists("clang++") || cmd_exists("g++");
-    r.tools_ok = has_cargo && has_cmake && has_cxx;
+    // the build's CMake configure fails without these two (issue 13)
+    bool has_vcpkg = !find_vcpkg_toolchain(project_root).empty();
+    const char* vk_sdk = std::getenv("VULKAN_SDK");
+    bool has_vulkan = vk_sdk && vk_sdk[0] && fs::exists(vk_sdk, ec);
+    r.tools_ok = has_cargo && has_cmake && has_cxx && has_vcpkg && has_vulkan;
     if (r.tools_ok) {
-        r.tools_msg = "Build toolchain ready (cargo, cmake, MSVC / C++20)";
+        r.tools_msg = "Build toolchain ready (cargo, cmake, MSVC / C++20, vcpkg, Vulkan SDK)";
+    } else if (has_cargo && has_cmake && has_cxx && !has_vcpkg) {
+        r.tools_msg = "vcpkg not found (put it in C:\\vcpkg or set VCPKG_ROOT)";
+    } else if (has_cargo && has_cmake && has_cxx) {
+        r.tools_msg = "Vulkan SDK not found (install the LunarG Vulkan SDK, then restart)";
     } else {
         r.tools_msg = "Missing build tools (need cargo, cmake, Visual Studio C++ or Clang)";
     }
@@ -1010,17 +1032,9 @@ void run_patch_pipeline(const fs::path& root, const std::string& game_dir, Build
     // Stage IV: CMake configure & compile native binary
 #ifdef _WIN32
     std::string toolchain_flag;
-    std::error_code ec;
-    auto check_vcpkg = [&](const fs::path& vp) {
-        if (!toolchain_flag.empty()) return;
-        fs::path tc = vp / "scripts" / "buildsystems" / "vcpkg.cmake";
-        if (fs::exists(tc, ec)) {
-            toolchain_flag = "-DCMAKE_TOOLCHAIN_FILE=\"" + tc.string() + "\" ";
-        }
-    };
-    if (const char* vr = std::getenv("VCPKG_ROOT"); vr && vr[0]) check_vcpkg(fs::path(vr));
-    check_vcpkg("C:\\vcpkg");
-    check_vcpkg(root / "vcpkg");
+    if (fs::path tc = find_vcpkg_toolchain(root); !tc.empty()) {
+        toolchain_flag = "-DCMAKE_TOOLCHAIN_FILE=\"" + tc.string() + "\" ";
+    }
 
     bool use_ninja = cmd_exists("ninja") && (cmd_exists("cl") || cmd_exists("clang-cl"));
     std::string gen_flag = use_ninja ? "-G Ninja -DCMAKE_BUILD_TYPE=Release " : "";
