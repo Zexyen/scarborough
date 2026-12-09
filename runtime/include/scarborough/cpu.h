@@ -7,6 +7,15 @@
 #include <bit>
 #include <limits>
 
+// The lifter writes lock-prefixed instructions as GCC/Clang __atomic builtins. MSVC has none, so it gets the two the
+// lifter uses. Guest addresses can be unaligned, which locked x86-64 instructions allow.
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <atomic>
+#define __ATOMIC_SEQ_CST 5
+template <class T> inline T __atomic_exchange_n(T* p, T v, int) { return std::atomic_ref<T>(*p).exchange(v); }
+template <class T> inline T __atomic_fetch_add(T* p, T v, int) { return std::atomic_ref<T>(*p).fetch_add(v); }
+#endif
+
 namespace scarborough {
 
 union alignas(16) XmmReg {

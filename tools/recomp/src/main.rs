@@ -14,7 +14,7 @@ fn main() {
         eprintln!("Usage:");
         eprintln!("  {} analyze <path/to/Bayonetta.exe>", args[0]);
         eprintln!("  {} lift <path/to/Bayonetta.exe> <out_dir> [num_shards]", args[0]);
-        eprintln!("  {} compile <root>    (<root>/generated -> <root>/build/game.so)", args[0]);
+        eprintln!("  {} compile <root>    (<root>/generated -> <root>/build/game.so, Windows: game.dll)", args[0]);
         std::process::exit(1);
     }
 

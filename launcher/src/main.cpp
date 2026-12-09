@@ -627,16 +627,27 @@ bool cmd_exists(const char* name) {
 }
 
 // A release folder ships the lifter and a clang (deps/llvm), so the player installs no build tools: its prebuilt
-// build/scarborough loads the build/game.so that `scarborough-recomp compile` makes from the lifted code.
+// build/scarborough loads the build/game.so (Windows: game.dll) that `scarborough-recomp compile` makes from the lifted
+// code.
+#ifdef _WIN32
+const char* const kRecompName = "scarborough-recomp.exe";
+const char* const kBundledClang = "clang.exe";
+const char* const kGameLib = "game.dll";
+#else
+const char* const kRecompName = "scarborough-recomp";
+const char* const kBundledClang = "clang++";
+const char* const kGameLib = "game.so";
+#endif
+
 bool has_bundled_tools(const fs::path& root) {
     std::error_code ec;
-    return fs::exists(root / "build" / "scarborough-recomp", ec) && fs::exists(root / "deps" / "llvm" / "bin" / "clang++", ec);
+    return fs::exists(root / "build" / kRecompName, ec) && fs::exists(root / "deps" / "llvm" / "bin" / kBundledClang, ec);
 }
 
 fs::path find_game_binary(const fs::path& root) {
     std::error_code ec;
-    // the prebuilt runtime alone is not a built game: report the missing game.so
-    if (has_bundled_tools(root) && !fs::exists(root / "build" / "game.so", ec)) return root / "build" / "game.so";
+    // the prebuilt runtime alone is not a built game: report the missing game library
+    if (has_bundled_tools(root) && !fs::exists(root / "build" / kGameLib, ec)) return root / "build" / kGameLib;
 #ifdef _WIN32
     std::vector<fs::path> locs = {
         root / "build" / "Release" / "scarborough.exe",
@@ -654,6 +665,20 @@ fs::path find_game_binary(const fs::path& root) {
         if (fs::exists(p, ec)) return p;
     }
     return locs[0];
+}
+
+// vcpkg's CMake toolchain file, which the Windows build takes SDL3, FreeType and libpng from; empty if vcpkg is not found.
+[[maybe_unused]] fs::path find_vcpkg_toolchain(const fs::path& root) {
+    std::error_code ec;
+    std::vector<fs::path> dirs;
+    if (const char* vr = std::getenv("VCPKG_ROOT"); vr && vr[0]) dirs.push_back(vr);
+    dirs.push_back("C:\\vcpkg");
+    dirs.push_back(root / "vcpkg");
+    for (const auto& d : dirs) {
+        fs::path tc = d / "scripts" / "buildsystems" / "vcpkg.cmake";
+        if (fs::exists(tc, ec)) return tc;
+    }
+    return {};
 }
 
 ValidationResult validate_setup(const std::string& game_dir, const fs::path& project_root) {
@@ -726,9 +751,20 @@ ValidationResult validate_setup(const std::string& game_dir, const fs::path& pro
                   fs::exists("C:\\Program Files\\Microsoft Visual Studio\\18", ec) ||
                   fs::exists("C:\\Program Files (x86)\\Microsoft Visual Studio\\2022", ec);
     bool has_cxx = has_vs || cmd_exists("cl") || cmd_exists("clang-cl") || cmd_exists("clang++") || cmd_exists("g++");
-    r.tools_ok = has_cargo && has_cmake && has_cxx;
-    if (r.tools_ok) {
-        r.tools_msg = "Build toolchain ready (cargo, cmake, MSVC / C++20)";
+    // the build's CMake configure fails without these two (issue 13)
+    bool has_vcpkg = !find_vcpkg_toolchain(project_root).empty();
+    const char* vk_sdk = std::getenv("VULKAN_SDK");
+    bool has_vulkan = vk_sdk && vk_sdk[0] && fs::exists(vk_sdk, ec);
+    const bool bundled = has_bundled_tools(project_root);
+    r.tools_ok = bundled || (has_cargo && has_cmake && has_cxx && has_vcpkg && has_vulkan);
+    if (bundled) {
+        r.tools_msg = "Bundled build tools ready (lifter, clang)";
+    } else if (r.tools_ok) {
+        r.tools_msg = "Build toolchain ready (cargo, cmake, MSVC / C++20, vcpkg, Vulkan SDK)";
+    } else if (has_cargo && has_cmake && has_cxx && !has_vcpkg) {
+        r.tools_msg = "vcpkg not found (put it in C:\\vcpkg or set VCPKG_ROOT)";
+    } else if (has_cargo && has_cmake && has_cxx) {
+        r.tools_msg = "Vulkan SDK not found (install the LunarG Vulkan SDK, then restart)";
     } else {
         r.tools_msg = "Missing build tools (need cargo, cmake, Visual Studio C++ or Clang)";
     }
@@ -811,11 +847,13 @@ struct BuildState {
     std::string stage_label = "PREPARING";
     std::string stage_subs[4] = { "PE32 & archives", "Rust lifter", "128 C++20 shards", "Vulkan 1.3 binary" };
     std::deque<std::string> log_lines;
+    std::ofstream log_file; // every line of the build, not only the last 14 the screen shows
     std::atomic<bool> cancel_req{ false };
 
     void push_log(const std::string& line) {
         std::lock_guard<std::mutex> lk(mtx);
         if (line.empty()) return;
+        if (log_file.is_open()) log_file << line << std::endl;
         log_lines.push_back(line);
         while (log_lines.size() > 14) log_lines.pop_front();
     }
@@ -823,6 +861,10 @@ struct BuildState {
 
 bool run_shell_command_streamed(const std::string& cmd, BuildState& st,
                                 std::function<void(const std::string&)> on_line) {
+    {
+        std::lock_guard<std::mutex> lk(st.mtx);
+        if (st.log_file.is_open()) st.log_file << "$ " << cmd << std::endl;
+    }
 #ifdef _WIN32
     SECURITY_ATTRIBUTES sa{};
     sa.nLength = sizeof(sa);
@@ -921,8 +963,13 @@ bool run_shell_command_streamed(const std::string& cmd, BuildState& st,
 }
 
 void run_patch_pipeline(const fs::path& root, const std::string& game_dir, BuildState& st) {
+    const fs::path log_path = root / "scarborough-build.log";
     {
         std::lock_guard<std::mutex> lk(st.mtx);
+        st.log_file.close();
+        st.log_file.clear();
+        st.log_file.open(log_path, std::ios::trunc);
+        if (st.log_file.is_open()) st.log_file << "Scarborough " SCARBOROUGH_VERSION " build log" << std::endl;
         st.running = true;
         st.finished = false;
         st.succeeded = false;
@@ -940,14 +987,19 @@ void run_patch_pipeline(const fs::path& root, const std::string& game_dir, Build
         st.stage_label = lbl;
         if (!sub.empty() && idx >= 0 && idx < 4) st.stage_subs[idx] = sub;
     };
+    auto fail = [&](const std::string& msg) {
+        st.push_log("[error] " + msg);
+        st.push_log("[error] Full log: " + log_path.string());
+        std::lock_guard<std::mutex> lk(st.mtx);
+        st.log_file.close(); // so it can be opened and attached while the launcher is still up
+        st.running = false; st.finished = true; st.succeeded = false; st.stage_label = "FAILED";
+    };
 
     // Stage I: Verify Steam copy
     st.push_log("[check] Verifying Bayonetta Steam installation...");
     auto val = validate_setup(game_dir, root);
     if (!val.can_build()) {
-        st.push_log("[error] Validation failed: " + (!val.exe_ok ? val.exe_msg : !val.data_ok ? val.data_msg : val.tools_msg));
-        std::lock_guard<std::mutex> lk(st.mtx);
-        st.running = false; st.finished = true; st.succeeded = false; st.stage_label = "FAILED";
+        fail("Validation failed: " + (!val.exe_ok ? val.exe_msg : !val.data_ok ? val.data_msg : val.tools_msg));
         return;
     }
     save_saved_game_dir(game_dir);
@@ -966,9 +1018,7 @@ void run_patch_pipeline(const fs::path& root, const std::string& game_dir, Build
         std::lock_guard<std::mutex> lk(st.mtx);
         st.progress = std::min(0.24f, st.progress + 0.006f);
     })) {
-        st.push_log("[error] Recompiler build failed.");
-        std::lock_guard<std::mutex> lk(st.mtx);
-        st.running = false; st.finished = true; st.succeeded = false; st.stage_label = "FAILED";
+        fail("Recompiler build failed.");
         return;
     }
     set_stage(2, 0.28f, "LIFTING EXE", "Bayonetta.exe");
@@ -977,7 +1027,7 @@ void run_patch_pipeline(const fs::path& root, const std::string& game_dir, Build
     fs::path exe_path = fs::path(game_dir) / "Bayonetta.exe";
     fs::path gen_dir = root / "generated";
 #ifdef _WIN32
-    fs::path recomp_bin = root / "tools" / "recomp" / "target" / "release" / "scarborough-recomp.exe";
+    fs::path recomp_bin = bundled ? root / "build" / kRecompName : root / "tools" / "recomp" / "target" / "release" / kRecompName;
     std::string cmd_lift = "\"" + recomp_bin.string() + "\" lift \"" + exe_path.string() + "\" \"" + gen_dir.string() + "\" 128";
 #else
     fs::path recomp_bin = bundled ? root / "build/scarborough-recomp" : root / "tools/recomp/target/release/scarborough-recomp";
@@ -988,9 +1038,7 @@ void run_patch_pipeline(const fs::path& root, const std::string& game_dir, Build
         if (line.find("functions") != std::string::npos) st.stage_subs[2] = "46,764 functions";
         st.progress = std::min(0.52f, st.progress + 0.015f);
     })) {
-        st.push_log("[error] Static lifting failed.");
-        std::lock_guard<std::mutex> lk(st.mtx);
-        st.running = false; st.finished = true; st.succeeded = false; st.stage_label = "FAILED";
+        fail("Static lifting failed.");
         return;
     }
     set_stage(3, 0.54f, "COMPILING", "configuring...");
@@ -998,22 +1046,16 @@ void run_patch_pipeline(const fs::path& root, const std::string& game_dir, Build
     // Stage IV: CMake configure & compile native binary
 #ifdef _WIN32
     std::string toolchain_flag;
-    std::error_code ec;
-    auto check_vcpkg = [&](const fs::path& vp) {
-        if (!toolchain_flag.empty()) return;
-        fs::path tc = vp / "scripts" / "buildsystems" / "vcpkg.cmake";
-        if (fs::exists(tc, ec)) {
-            toolchain_flag = "-DCMAKE_TOOLCHAIN_FILE=\"" + tc.string() + "\" ";
-        }
-    };
-    if (const char* vr = std::getenv("VCPKG_ROOT"); vr && vr[0]) check_vcpkg(fs::path(vr));
-    check_vcpkg("C:\\vcpkg");
-    check_vcpkg(root / "vcpkg");
+    if (fs::path tc = find_vcpkg_toolchain(root); !tc.empty()) {
+        toolchain_flag = "-DCMAKE_TOOLCHAIN_FILE=\"" + tc.string() + "\" ";
+    }
 
     bool use_ninja = cmd_exists("ninja") && (cmd_exists("cl") || cmd_exists("clang-cl"));
     std::string gen_flag = use_ninja ? "-G Ninja -DCMAKE_BUILD_TYPE=Release " : "";
     std::string cmd_build = "cd /d \"" + root.string() + "\" && cmake -B build " + gen_flag + toolchain_flag +
                             "&& cmake --build build --config Release --target scarborough --parallel";
+    // root / ".": at a drive root "D:\" would end in \" and reach the lifter as a literal quote
+    if (bundled) cmd_build = "\"" + recomp_bin.string() + "\" compile \"" + (root / ".").string() + "\"";
     int msbuild_shards = 0;
 #else
     std::string gen_flag = cmd_exists("ninja") ? "-G Ninja " : "";
@@ -1041,9 +1083,7 @@ void run_patch_pipeline(const fs::path& root, const std::string& game_dir, Build
         }
 #endif
     })) {
-        st.push_log("[error] Native C++20 compilation failed.");
-        std::lock_guard<std::mutex> lk(st.mtx);
-        st.running = false; st.finished = true; st.succeeded = false; st.stage_label = "FAILED";
+        fail("Native C++20 compilation failed.");
         return;
     }
 
@@ -1059,6 +1099,7 @@ void run_patch_pipeline(const fs::path& root, const std::string& game_dir, Build
         st.running = false;
         st.finished = true;
         st.succeeded = true;
+        st.log_file.close();
     }
 }
 
@@ -1421,7 +1462,7 @@ int main(int argc, char** argv) {
         // SCREEN 1: TITLE (Patch-Only: Play / Patch & Rebuild / Quit)
         // ====================================================================
         if (screen == Screen::Title) {
-            std::string v1 = "Scarborough 0.1.0";
+            std::string v1 = "Scarborough " SCARBOROUGH_VERSION;
             std::string v2 = "Built from your Steam copy";
             f_sans.draw(ren, v1, WIN_W - 48.0f - f_sans.measure(v1, 15.0f), 28.0f, 15.0f, col_sepia);
             f_sans.draw(ren, v2, WIN_W - 48.0f - f_sans.measure(v2, 15.0f), 49.0f, 15.0f, col_sepia);
@@ -1687,7 +1728,7 @@ int main(int argc, char** argv) {
         // BOTTOM FOOTER BAR (All screens)
         // ====================================================================
         draw_rect_vgrad(ren, 0, WIN_H - 64, WIN_W, 64, rgba_f(0, 0, 0, 0), rgba_f(0, 0, 0, 150));
-        f_sans.draw(ren, "Scarborough 0.1.0  |  Bayonetta (Steam)  |  Vulkan 1.3  |  Native Steamworks",
+        f_sans.draw(ren, "Scarborough " SCARBOROUGH_VERSION "  |  Bayonetta (Steam)  |  Vulkan 1.3  |  Native Steamworks",
                     48.0f, WIN_H - 40.0f, 15.0f, col_sepia);
 
         // Keycap legend [Enter] Ok  [Esc] Back

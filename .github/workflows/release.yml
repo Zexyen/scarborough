@@ -1,5 +1,5 @@
 # Builds the Scarborough release folder for Linux (x86-64 and aarch64) and publishes it as a tarball and an AppImage,
-# and a Windows (x86-64) zip of the launcher (job windows).
+# and for Windows (x86-64) as a zip (job windows, cross-built on Linux; job windows-test runs it on Windows).
 #
 #   git tag v0.2.0 && git push origin v0.2.0     -> builds, then makes the v0.2.0 release with both attached
 #   Actions > Release > Run workflow, or a PR    -> builds only; the archives are kept as workflow artifacts
@@ -36,6 +36,10 @@ env:
   LLVM_VERSION: 23.1.4
   SHADERC_TAG: v2026.5
   VULKAN_HEADERS_TAG: vulkan-sdk-1.4.341.0
+  LLVM_MINGW_TAG: '20260922'   # its LLVM major must be LLVM_VERSION's (compiler-rt for the bundled clang.exe)
+  FREETYPE_TAG: VER-2-13-3
+  ZLIB_TAG: v1.3.1
+  LIBPNG_TAG: v1.6.47
   APPIMAGETOOL_TAG: '1.9.1'
   APPIMAGE_RUNTIME_TAG: '20251108'
 
@@ -142,7 +146,8 @@ jobs:
           export PKG_CONFIG_PATH="$RUNNER_TEMP/sdl3/lib/pkgconfig:$RUNNER_TEMP/shaderc/lib/pkgconfig"
           export CPATH="$RUNNER_TEMP/vulkan-headers/include"
           cmake -B build -G Ninja -DCMAKE_CXX_COMPILER="$PWD/deps/llvm/bin/clang++" \
-            -DSCARBOROUGH_GAME_SO="$PWD/build/game.so" -DSCARBOROUGH_SHADERC_PKG=shaderc_combined
+            -DSCARBOROUGH_GAME_SO="$PWD/build/game.so" -DSCARBOROUGH_SHADERC_PKG=shaderc_combined \
+            -DSCARBOROUGH_VERSION="${{ steps.version.outputs.version }}"
           cmake --build build --target scarborough scarborough-launcher -- -k 0   # every error in one run
           # only $ORIGIN: game.so and the libSDL3.so.0 shipped beside them
           patchelf --set-rpath '$ORIGIN' build/scarborough build/scarborough-launcher
@@ -225,10 +230,213 @@ jobs:
             dist/*.tar.gz
             dist/*.AppImage
 
-  # Windows (x86-64): a .zip of the source tree with the launcher and the lifter built here. Unlike the Linux folder it
-  # has no prebuilt runtime or compiler: the player's PC needs Visual Studio, CMake and vcpkg (README).
+  # Windows (x86-64): the same folder as a .zip, everything in it cross-built here with llvm-mingw (as Witch-Time does):
+  #   scarborough-launcher.exe, SDL3.dll         the launcher, at the top where players find it
+  #   build/scarborough.exe, SDL3.dll            the runtime; it loads build/game.dll (runtime/src/game_host_win.cpp)
+  #   build/scarborough-recomp.exe               the lifter, which compiles what it lifts into build/game.dll
+  #   deps/llvm/                                 clang.exe + ld.lld.exe from LLVM's Windows release, with compiler-rt's
+  #                                              builtins and the UCRT import library for the MinGW target
+  # so a player's PC needs no Visual Studio, CMake, vcpkg, Rust or Vulkan SDK, only a GPU driver with Vulkan.
   windows:
-    runs-on: windows-latest
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version
+        id: version
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then v="$GITHUB_REF_NAME"; else v="dev-${GITHUB_SHA::7}"; fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "name=Scarborough-$v-windows-x86_64" >> "$GITHUB_OUTPUT"
+
+      - name: Packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build zip
+
+      # the cross compiler for everything built here: clang, lld and mingw-w64 for the UCRT
+      - name: llvm-mingw cache
+        id: llvm-mingw
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/llvm-mingw
+          key: llvm-mingw-${{ env.LLVM_MINGW_TAG }}-ucrt-ubuntu-22.04
+      - name: llvm-mingw
+        if: steps.llvm-mingw.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/llvm-mingw"
+          curl -sSfL "https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW_TAG/llvm-mingw-$LLVM_MINGW_TAG-ucrt-ubuntu-22.04-x86_64.tar.xz" |
+            tar -xJ --strip-components=1 -C "$RUNNER_TEMP/llvm-mingw"
+      - name: Cross toolchain file
+        run: |
+          m="$RUNNER_TEMP/llvm-mingw"
+          echo "$m/bin" >> "$GITHUB_PATH"
+          cat > "$RUNNER_TEMP/mingw.cmake" <<EOF
+          set(CMAKE_SYSTEM_NAME Windows)
+          set(CMAKE_SYSTEM_PROCESSOR x86_64)
+          set(CMAKE_C_COMPILER $m/bin/x86_64-w64-mingw32-clang)
+          set(CMAKE_CXX_COMPILER $m/bin/x86_64-w64-mingw32-clang++)
+          set(CMAKE_RC_COMPILER $m/bin/x86_64-w64-mingw32-windres)
+          set(CMAKE_FIND_ROOT_PATH $m/x86_64-w64-mingw32)
+          set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+          set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+          set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+          set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+          EOF
+
+      # the compiler players get: clang.exe, ld.lld.exe and clang's headers from LLVM's Windows release; from llvm-mingw
+      # (same LLVM major) compiler-rt's builtins for the MinGW target and the UCRT import library game.dll links against
+      - name: LLVM for Windows cache
+        id: llvm-win
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/llvm-win
+          key: llvm-win-${{ env.LLVM_VERSION }}-${{ env.LLVM_MINGW_TAG }}-trim1
+      - name: LLVM for Windows
+        if: steps.llvm-win.outputs.cache-hit != 'true'
+        run: |
+          v="$LLVM_VERSION"; major="${v%%.*}"; d="$RUNNER_TEMP/llvm-win"; top="clang+llvm-$v-x86_64-pc-windows-msvc"
+          mkdir -p "$d"
+          curl -sSfL "https://github.com/llvm/llvm-project/releases/download/llvmorg-$v/$top.tar.xz" |
+            tar -xJ --strip-components=1 -C "$d" --wildcards "$top/bin/clang.exe" "$top/bin/ld.lld.exe" \
+              "$top/lib/clang/$major/include/*"
+          curl -sSfL -o "$d/LICENSE.TXT" "https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-$v/llvm/LICENSE.TXT"
+          mkdir -p "$d/lib/clang/$major/lib/windows"
+          cp "$RUNNER_TEMP"/llvm-mingw/lib/clang/$major/lib/windows/libclang_rt.builtins-x86_64.a "$d/lib/clang/$major/lib/windows/"
+          cp "$RUNNER_TEMP/llvm-mingw/x86_64-w64-mingw32/lib/libucrtbase.a" "$d/lib/"
+          du -sh "$d"
+
+      - name: SDL3
+        run: |
+          git clone --depth 1 --branch "$SDL_TAG" https://github.com/libsdl-org/SDL.git "$RUNNER_TEMP/sdl"
+          # (a build directory named sdl-* beside sdl trips SDL's source_group())
+          cmake -S "$RUNNER_TEMP/sdl" -B "$RUNNER_TEMP/b-sdl3" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$RUNNER_TEMP/mingw.cmake" \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/sdl3" -DSDL_SHARED=ON -DSDL_STATIC=OFF \
+            -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF
+          cmake --build "$RUNNER_TEMP/b-sdl3"
+          cmake --install "$RUNNER_TEMP/b-sdl3"
+
+      - name: Vulkan-Headers
+        run: git clone --depth 1 --branch "$VULKAN_HEADERS_TAG" https://github.com/KhronosGroup/Vulkan-Headers.git "$RUNNER_TEMP/vulkan-headers"
+
+      # the import library for vulkan-1.dll (the loader every GPU driver installs), from the loader's own export list
+      - name: Vulkan import library
+        run: |
+          mkdir -p "$RUNNER_TEMP/vulkan/lib"
+          curl -sSfL -o "$RUNNER_TEMP/vulkan/vulkan-1.def" "https://raw.githubusercontent.com/KhronosGroup/Vulkan-Loader/$VULKAN_HEADERS_TAG/loader/vulkan-1.def"
+          llvm-dlltool -m i386:x86-64 -D vulkan-1.dll -d "$RUNNER_TEMP/vulkan/vulkan-1.def" -l "$RUNNER_TEMP/vulkan/lib/libvulkan-1.a"
+
+      # FreeType, zlib and libpng for the launcher, static and nothing optional
+      - name: FreeType, zlib, libpng cache
+        id: libs
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/freetype
+            ${{ runner.temp }}/png
+          key: ft-${{ env.FREETYPE_TAG }}-zlib-${{ env.ZLIB_TAG }}-png-${{ env.LIBPNG_TAG }}-llvm-mingw-${{ env.LLVM_MINGW_TAG }}-1
+      - name: FreeType, zlib, libpng
+        if: steps.libs.outputs.cache-hit != 'true'
+        run: |
+          t="$RUNNER_TEMP"; tc=(-G Ninja -DCMAKE_TOOLCHAIN_FILE="$t/mingw.cmake" -DCMAKE_BUILD_TYPE=Release)
+          git clone --depth 1 --branch "$FREETYPE_TAG" https://github.com/freetype/freetype.git "$t/freetype-src"
+          cmake -S "$t/freetype-src" -B "$t/freetype-build" "${tc[@]}" -DCMAKE_INSTALL_PREFIX="$t/freetype" -DBUILD_SHARED_LIBS=OFF \
+            -DFT_DISABLE_ZLIB=ON -DFT_DISABLE_BZIP2=ON -DFT_DISABLE_PNG=ON -DFT_DISABLE_HARFBUZZ=ON -DFT_DISABLE_BROTLI=ON
+          cmake --build "$t/freetype-build" && cmake --install "$t/freetype-build"
+          cp "$t/freetype-src/docs/FTL.TXT" "$t/freetype/"
+          git clone --depth 1 --branch "$ZLIB_TAG" https://github.com/madler/zlib.git "$t/zlib-src"
+          cmake -S "$t/zlib-src" -B "$t/zlib-build" "${tc[@]}" -DCMAKE_INSTALL_PREFIX="$t/png" -DZLIB_BUILD_EXAMPLES=OFF
+          cmake --build "$t/zlib-build" && cmake --install "$t/zlib-build"
+          rm -f "$t"/png/lib/libzlib.dll.a "$t"/png/bin/libzlib.dll   # static only: nothing more to ship
+          git clone --depth 1 --branch "$LIBPNG_TAG" https://github.com/pnggroup/libpng.git "$t/png-src"
+          cmake -S "$t/png-src" -B "$t/png-build" "${tc[@]}" -DCMAKE_INSTALL_PREFIX="$t/png" -DPNG_SHARED=OFF -DPNG_STATIC=ON \
+            -DPNG_TESTS=OFF -DPNG_TOOLS=OFF -DZLIB_LIBRARY="$t/png/lib/libzlibstatic.a" -DZLIB_INCLUDE_DIR="$t/png/include"
+          cmake --build "$t/png-build" && cmake --install "$t/png-build"
+          cp "$t/png-src/LICENSE" "$t/png/LICENSE-libpng.txt"
+          cp "$t/zlib-src/LICENSE" "$t/png/LICENSE-zlib.txt"
+
+      # shaderc, static with glslang and SPIRV-Tools inside, linked into the runtime as on Linux
+      - name: shaderc cache
+        id: shaderc
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/shaderc
+          key: shaderc-${{ env.SHADERC_TAG }}-llvm-mingw-${{ env.LLVM_MINGW_TAG }}-1
+      - name: shaderc
+        if: steps.shaderc.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch "$SHADERC_TAG" https://github.com/google/shaderc.git "$RUNNER_TEMP/shaderc-src"
+          (cd "$RUNNER_TEMP/shaderc-src" && ./utils/git-sync-deps)
+          cmake -S "$RUNNER_TEMP/shaderc-src" -B "$RUNNER_TEMP/shaderc-build" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$RUNNER_TEMP/mingw.cmake" \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/shaderc" -DSHADERC_SKIP_TESTS=ON \
+            -DSHADERC_SKIP_EXAMPLES=ON -DSHADERC_SKIP_COPYRIGHT_CHECK=ON -DSHADERC_ENABLE_SHARED_CRT=OFF \
+            -DSPIRV_SKIP_EXECUTABLES=ON -DENABLE_GLSLANG_BINARIES=OFF
+          cmake --build "$RUNNER_TEMP/shaderc-build"
+          cmake --install "$RUNNER_TEMP/shaderc-build"
+          cp "$RUNNER_TEMP/shaderc-src/LICENSE" "$RUNNER_TEMP/shaderc/LICENSE"
+
+      # the lifter, for Windows (what players run)
+      - name: Lifter
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER: x86_64-w64-mingw32-clang
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          rustup target add x86_64-pc-windows-gnullvm
+          cargo build --release --locked --manifest-path tools/recomp/Cargo.toml --target x86_64-pc-windows-gnullvm
+
+      # the launcher and the runtime (SCARBOROUGH_GAME_DLL: it loads build/game.dll at startup), libc++ linked in
+      # (-static), so only SDL3.dll ships beside them
+      - name: Launcher and runtime
+        run: |
+          t="$RUNNER_TEMP"
+          export CPATH="$t/shaderc/include"
+          cmake -S . -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE="$t/mingw.cmake" -DCMAKE_BUILD_TYPE=Release \
+            -DSDL3_DIR="$t/sdl3/lib/cmake/SDL3" \
+            -DFREETYPE_LIBRARY="$t/freetype/lib/libfreetype.a" -DFREETYPE_INCLUDE_DIRS="$t/freetype/include/freetype2" \
+            -DPNG_LIBRARY="$t/png/lib/libpng16.a" -DPNG_PNG_INCLUDE_DIR="$t/png/include" \
+            -DZLIB_LIBRARY="$t/png/lib/libzlibstatic.a" -DZLIB_INCLUDE_DIR="$t/png/include" \
+            -DVulkan_INCLUDE_DIR="$t/vulkan-headers/include" -DVulkan_LIBRARY="$t/vulkan/lib/libvulkan-1.a" \
+            -DVulkan_shaderc_combined_LIBRARY="$t/shaderc/lib/libshaderc_combined.a" \
+            -DSCARBOROUGH_GAME_DLL=ON -DSCARBOROUGH_VERSION="${{ steps.version.outputs.version }}"
+          cmake --build build --target scarborough scarborough-launcher -- -k 0   # every error in one run
+          for b in scarborough scarborough-launcher; do
+            llvm-readobj --coff-imports "build/$b.exe" | grep 'Name:' | sort -u
+          done
+
+      - name: Package
+        run: |
+          name="${{ steps.version.outputs.name }}"
+          p="dist/$name"; t="$RUNNER_TEMP"
+          mkdir -p "$p/build" "$p/deps" "$p/licenses"
+          git archive HEAD | tar -x -C "$p"
+          (cd "$p" && rm -rf $TRIM)
+          cp build/scarborough-launcher.exe "$t/sdl3/bin/SDL3.dll" "$p/"
+          cp build/scarborough.exe "$t/sdl3/bin/SDL3.dll" "$p/build/"
+          cp tools/recomp/target/x86_64-pc-windows-gnullvm/release/scarborough-recomp.exe "$p/build/"
+          llvm-strip "$p"/*.exe "$p"/*.dll "$p"/build/*.exe "$p"/build/*.dll
+          cp -a "$t/llvm-win" "$p/deps/llvm"
+          cp "$t/sdl/LICENSE.txt" "$p/licenses/SDL3.txt"
+          cp "$t/llvm-win/LICENSE.TXT" "$p/licenses/LLVM.txt"
+          cp "$t/shaderc/LICENSE" "$p/licenses/shaderc.txt"
+          cp "$t/freetype/FTL.TXT" "$p/licenses/FreeType-FTL.txt"
+          cp "$t/png/LICENSE-libpng.txt" "$p/licenses/libpng.txt"
+          cp "$t/png/LICENSE-zlib.txt" "$p/licenses/zlib.txt"
+          cp "$t/llvm-mingw/x86_64-w64-mingw32/share/mingw32/COPYING.MinGW-w64-runtime.txt" "$p/licenses/MinGW-w64-runtime.txt"
+          (cd dist && zip -q -r -9 "$name.zip" "$name" && sha256sum "$name.zip" > "$name.zip.sha256")
+          ls -la dist "$p" "$p/build"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.version.outputs.name }}
+          path: |
+            dist/*.zip
+            dist/*.sha256
+
+  # the zip as a player unpacks it, on Windows: its own lifter and clang.exe compile the stand-in code into game.dll, and
+  # its runtime loads that game.dll and starts (up to the game folder, which is not there)
+  windows-test:
+    needs: windows
+    runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
 
@@ -240,43 +448,33 @@ jobs:
           echo "version=$v" >> "$GITHUB_OUTPUT"
           echo "name=Scarborough-$v-windows-x86_64" >> "$GITHUB_OUTPUT"
 
-      - name: Install LunarG Vulkan SDK
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ steps.version.outputs.name }}
+          path: dist
+
+      # the runner has no GPU driver, so no vulkan-1.dll for scarborough.exe to start with: the SDK's loader stands in
+      - name: Vulkan loader
         shell: pwsh
         run: |
           curl.exe -fsSL -o C:\vulkan-sdk.exe https://sdk.lunarg.com/sdk/download/latest/windows/vulkan-sdk.exe
           Start-Process -FilePath C:\vulkan-sdk.exe -ArgumentList "--root", "C:\VulkanSDK", "--accept-licenses", "--default-answer", "--confirm-command", "install" -Wait -NoNewWindow
-          "VULKAN_SDK=C:\VulkanSDK" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-      - name: Build launcher & static recompiler
-        shell: pwsh
+      - name: Smoke test of the folder
+        shell: bash
         run: |
-          cmake -B build -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
-          cmake --build build --config Release --target scarborough-launcher --parallel
-          Push-Location tools/recomp
-          cargo build --release --locked
-          Pop-Location
-
-      - name: Stage & zip Windows release
-        shell: pwsh
-        run: |
-          $name = "${{ steps.version.outputs.name }}"
-          $stage = Join-Path $env:TEMP $name
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          robocopy . $stage /E /XD build dist .git .github tools\recomp\target | Out-Null
-          if ($LASTEXITCODE -ge 8) { exit $LASTEXITCODE }
-          Copy-Item build\Release\scarborough-launcher.exe $stage\
-          Copy-Item build\Release\*.dll $stage\
-          $recompDest = Join-Path $stage "tools\recomp\target\release"
-          New-Item -ItemType Directory -Force -Path $recompDest | Out-Null
-          Copy-Item tools\recomp\target\release\scarborough-recomp.exe $recompDest\
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Compress-Archive -Path $stage -DestinationPath "dist\$name.zip" -Force
-          exit 0
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ steps.version.outputs.name }}
-          path: dist/*.zip
+          name="${{ steps.version.outputs.name }}"
+          (cd dist && sha256sum -c "$name.zip.sha256" && unzip -q "$name.zip")
+          p="$PWD/dist/$name"
+          if [ ! -f /c/Windows/System32/vulkan-1.dll ]; then
+            cp "$(find /c/VulkanSDK -iname vulkan-1.dll | head -1)" "$p/build/"   # this copy only, not the zip
+          fi
+          mkdir "$p/generated" && cp runtime/src/game_stub.cpp "$p/generated/"
+          "$p/build/scarborough-recomp.exe" compile "$p"
+          out="$("$p/build/scarborough.exe" --headless --game-dir 'C:\no-game' 2>&1 || true)"
+          echo "$out"
+          grep -q 'Loaded .*game.dll' <<< "$out"
+          grep -q 'Failed to load' <<< "$out"
 
       - name: Release
         if: github.ref_type == 'tag'

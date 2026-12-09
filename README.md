@@ -18,7 +18,7 @@ A native 64-bit **Linux & Windows** static recompilation of **Bayonetta 1 PC** (
   - Bridges Bayonetta's 32-bit `steam_api.dll` ABI directly to the host's native 64-bit Steam client (`~/.steam/sdk64/steamclient.so` on Linux, `steamclient64.dll` via Steam Registry on Windows) for AppID `460790` — achievements, stats, leaderboards, cloud saves, and real Steam callbacks work natively (with automatic offline fallback via `SCARBOROUGH_OFFLINE=1`).
 - **PC Port Fixes & Native BayoHook Submenu (`runtime/src/mods/mods.cpp`)**
   - **Zero ImGui, zero launcher settings:** all graphics fixes and BayoHook features live in-game inside a native Bayonetta gothic-gold submenu (accessible from the native **Options** menu via `Tab` / `RB`, or anywhere via `F1` / `L3+R3`, complete with Bayonetta's own native UI sound effects).
-  - **Graphics & Fixes:** Scales Bayonetta's hardcoded 720p DoF/Bloom pyramid (`320x176` -> `32x16`) up to 4x native resolution, Shadow Filter sharpness, true Hor+ Ultrawide aspect ratio (applied at launch), Camera FOV, Vulkan Present / V-Sync mode (`Mailbox` / `FIFO` / `Immediate`), and native Hide HUD (`GRAPHIC_NO_DISP_HUD`). Shadow quality and SSAO use the game's own Graphics options.
+  - **Graphics & Fixes:** Scales Bayonetta's hardcoded 720p DoF/Bloom pyramid (`320x176` -> `32x16`) up to 4x native resolution, Shadow Filter sharpness, true Hor+ Ultrawide aspect ratio (applied at launch), Camera FOV, Vulkan Present / V-Sync mode (`Mailbox` / `FIFO` / `Immediate`), native Hide HUD (`GRAPHIC_NO_DISP_HUD`), and Skip Intro Movies (on by default: the SEGA and PlatinumGames logos and the opening movie). Shadow quality and SSAO use the game's own Graphics options.
   - **Combat & Cheats (Native BayoHook):** God Mode, Infinite Magic, Game Speed (Turbo / Slow-Mo `0.25x`–`2.00x`), 1 HP Challenge, One-Hit Kill, Enemies Don't Die, and Deal No Damage (via virtual `Behavior::TakeDamage` hook).
   - **Player & Tools:** 3rd Accessory Slot, D-Pad Weapon Sets (store weapon pairs on the D-Pad and load them into your other set mid-fight), Difficulty Override, Refill HP & Magic, and Halo grants. Camera speed uses the game's own Camera option.
 - **Patch-Only Native Launcher (`launcher/src/main.cpp`)**
@@ -26,12 +26,17 @@ A native 64-bit **Linux & Windows** static recompilation of **Bayonetta 1 PC** (
 
 ## Quick Start (Windows x64)
 
+### From a release (no build tools needed)
+Download the `windows-x86_64.zip` from [Releases](https://github.com/Zexyen/scarborough/releases), unzip it and run `scarborough-launcher.exe`. The zip ships the lifter, the prebuilt runtime and its own clang, so the launcher lifts your `Bayonetta.exe` and compiles it into `build\game.dll` without Visual Studio, Rust, CMake, vcpkg or the Vulkan SDK installed. You still need a GPU driver with Vulkan 1.3, which current NVIDIA, AMD and Intel drivers include.
+
+The steps below build from a source checkout instead.
+
 ### Prerequisites
 - [Visual Studio 2022](https://visualstudio.microsoft.com/) (or Build Tools) with **Desktop development with C++**
 - [LunarG Vulkan SDK](https://vulkan.lunarg.com/sdk/home#windows) (provides Vulkan headers, loader, and prebuilt `shaderc`)
 - [Rust](https://rustup.rs/) (`cargo`)
 - [CMake](https://cmake.org/) 3.22+
-- [vcpkg](https://github.com/microsoft/vcpkg) (set `VCPKG_ROOT` — `vcpkg.json` installs `sdl3`, `freetype`, and `libpng` automatically; or pass `-DVCPKG_MANIFEST_FEATURES=bundled-shaderc` to build without the Vulkan SDK)
+- [vcpkg](https://github.com/microsoft/vcpkg) (clone it to `C:\vcpkg` and run `bootstrap-vcpkg.bat` there, or set `VCPKG_ROOT` to where it is — `vcpkg.json` installs `sdl3`, `freetype`, and `libpng` automatically; or pass `-DVCPKG_MANIFEST_FEATURES=bundled-shaderc` to build without the Vulkan SDK)
 
 ### Build & Patch via the Native Launcher
 ```powershell

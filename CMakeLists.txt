@@ -1,5 +1,8 @@
 cmake_minimum_required(VERSION 3.22)
 project(scarborough LANGUAGES CXX)
+if(WIN32)
+    enable_language(RC) # launcher/win32/scarborough.rc (MSVC's generators compile it without this, Ninja does not)
+endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -9,7 +12,14 @@ option(SCARBOROUGH_CHECK_RUNTIME "Compile runtime library even before generated/
 # Release packaging (Linux): the runtime is prebuilt and linked against this game.so, and the player's PC builds the real
 # one with `scarborough-recomp compile`. Takes precedence over generated/.
 set(SCARBOROUGH_GAME_SO "" CACHE FILEPATH "Link scarborough against this game.so instead of the lifted code in generated/")
+# Release packaging (Windows): the same split as SCARBOROUGH_GAME_SO, with game.dll loaded at start-up from beside
+# scarborough.exe (runtime/src/game_host_win.cpp), since a DLL cannot import from the program that loads it.
+option(SCARBOROUGH_GAME_DLL "Windows: build scarborough.exe to load build/game.dll instead of the lifted code in generated/" OFF)
 set(SCARBOROUGH_SHADERC_PKG "shaderc" CACHE STRING "pkg-config module for shaderc (shaderc_combined links it statically)")
+
+# The version the launcher shows. The release workflow passes the tag (v0.2.0 is shown as 0.2.0).
+set(SCARBOROUGH_VERSION "dev" CACHE STRING "Version shown by the launcher")
+string(REGEX REPLACE "^v" "" SCARBOROUGH_VERSION_SHOWN "${SCARBOROUGH_VERSION}")
 
 find_package(Threads REQUIRED)
 
@@ -63,6 +73,10 @@ else()
 endif()
 
 function(scarborough_apply_host_flags target)
+    if(MINGW)
+        # the toolchain's C++ runtime linked in (llvm-mingw's libc++ and libunwind): only SDL3.dll ships beside it
+        target_link_options(${target} PRIVATE -static)
+    endif()
     if(MSVC)
         target_compile_definitions(${target} PRIVATE
             _CRT_SECURE_NO_WARNINGS
@@ -96,6 +110,7 @@ add_executable(scarborough-launcher
     ${SCARBOROUGH_WIN32_RC}
 )
 scarborough_apply_host_flags(scarborough-launcher)
+target_compile_definitions(scarborough-launcher PRIVATE SCARBOROUGH_VERSION="${SCARBOROUGH_VERSION_SHOWN}")
 target_link_libraries(scarborough-launcher PRIVATE
     ${SCARBOROUGH_SDL3_TARGET}
     ${SCARBOROUGH_FREETYPE_TARGET}
@@ -122,7 +137,7 @@ set(SCARBOROUGH_RUNTIME_SOURCES
     runtime/src/mods/mods.cpp
 )
 
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/generated/sources.cmake" OR SCARBOROUGH_CHECK_RUNTIME OR SCARBOROUGH_GAME_SO)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/generated/sources.cmake" OR SCARBOROUGH_CHECK_RUNTIME OR SCARBOROUGH_GAME_SO OR SCARBOROUGH_GAME_DLL)
     add_library(scarborough_runtime OBJECT ${SCARBOROUGH_RUNTIME_SOURCES})
     target_include_directories(scarborough_runtime PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime/include"
@@ -138,7 +153,15 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/generated/sources.cmake" OR SCARBOROUGH_C
     )
 endif()
 
-if(SCARBOROUGH_GAME_SO)
+if(SCARBOROUGH_GAME_DLL)
+    if(NOT WIN32)
+        message(FATAL_ERROR "SCARBOROUGH_GAME_DLL is for Windows; Linux uses SCARBOROUGH_GAME_SO")
+    endif()
+    add_executable(scarborough runtime/src/main.cpp runtime/src/game_host_win.cpp ${SCARBOROUGH_WIN32_RC})
+    scarborough_apply_host_flags(scarborough)
+    target_compile_definitions(scarborough PRIVATE SCARBOROUGH_GAME_DLL)
+    target_link_libraries(scarborough PRIVATE scarborough_runtime)
+elseif(SCARBOROUGH_GAME_SO)
     add_executable(scarborough runtime/src/main.cpp)
     scarborough_apply_host_flags(scarborough)
     # ENABLE_EXPORTS: game.so calls back into the runtime (dispatch_call, register_guest_function)
