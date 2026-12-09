@@ -1550,10 +1550,18 @@ fn write_if_changed(path: &Path, content: &str) -> Result<bool, String> {
     Ok(true)
 }
 
+/// Functions the runtime hooks (register_guest_hook) although the game calls them directly: every call and jump to one
+/// goes through dispatch, so the hook sees it. They are still lifted and registered as usual.
+const HOOKED_FUNCS: &[u32] = &[
+    0x0043ad90, // scene colour blend; the "Disable Gradient" setting (runtime/src/mods/mods.cpp)
+];
+
 pub fn lift_all(pe: &PeImage, analysis: &AnalysisResult, out_dir: &Path, num_shards: usize) -> Result<(), String> {
     fs::create_dir_all(out_dir).map_err(|e| format!("Failed to create {}: {}", out_dir.display(), e))?;
 
     let all_funcs: BTreeSet<u32> = analysis.functions.keys().copied().collect();
+    // what may be called by name; the rest goes through dispatch
+    let direct_funcs: BTreeSet<u32> = all_funcs.iter().copied().filter(|va| !HOOKED_FUNCS.contains(va)).collect();
     let mut unhandled: BTreeMap<String, usize> = BTreeMap::new();
 
     // 1. Emit recomp_decls.h
@@ -1645,7 +1653,7 @@ pub fn lift_all(pe: &PeImage, analysis: &AnalysisResult, out_dir: &Path, num_sha
                 if labels.contains(&iva) {
                     writeln!(src, "L_{:08x}:", iva).unwrap();
                 }
-                lift_instr(instr, fi, &all_funcs, pe, &mut src, &mut unhandled);
+                lift_instr(instr, fi, &direct_funcs, pe, &mut src, &mut unhandled);
                 let next_va = instr.next_ip32();
                 // Check if fallthrough goes to a non-adjacent VA (if next_va is earlier or skipped)
                 let falls_through = !matches!(
@@ -1661,8 +1669,10 @@ pub fn lift_all(pe: &PeImage, analysis: &AnalysisResult, out_dir: &Path, num_sha
                     if next_in_map != Some(next_va) {
                         if fi.instructions.contains_key(&next_va) {
                             writeln!(src, "  goto L_{:08x};", next_va).unwrap();
-                        } else if all_funcs.contains(&next_va) {
+                        } else if direct_funcs.contains(&next_va) {
                             writeln!(src, "  sub_{:08x}(ctx); return;", next_va).unwrap();
+                        } else if all_funcs.contains(&next_va) {
+                            writeln!(src, "  dispatch_tail(ctx, 0x{:08x}u); return;", next_va).unwrap();
                         }
                     }
                 }
