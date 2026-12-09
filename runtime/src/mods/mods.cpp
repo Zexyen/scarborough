@@ -89,6 +89,16 @@ constexpr uint32_t VA_TAKE_DAMAGE_FN      = 0x00457240u; // Behavior::TakeDamage
 // ecx+0x70 (its patch at 0x0043b06f, the only store to it; nothing after it in the function reads it back). The lifter
 // calls it through dispatch (HOOKED_FUNCS in tools/recomp/src/lifter.rs), so this hook sees every call.
 constexpr uint32_t VA_GRADIENT_BLEND_FN   = 0x0043ad90u;
+// Applies a pending frame rate request (0x51adefc) by setting or clearing the 30 fps bit of the system flags. BayoHook's
+// "60 FPS Cutscenes" patches both of its branches (0x0045b4a7, 0x0045b4ba) so it always clears the bit. HOOKED_FUNCS.
+constexpr uint32_t VA_FPS_APPLY_FN        = 0x0045b4a0u;
+constexpr uint32_t VA_FPS_PENDING         = 0x051adefcu;
+constexpr uint32_t FLAG_SYSTEM_30FPS      = 0x00200000u; // bit of VA_FLAG_SYSTEM
+// cdecl(float fill, ...): draws a gauge. The mash prompt update (0x004a8bc0) calls it from 0x004a8f12 with
+// fill = [esi+0x28] / [esi+0x30] + [esi+0x2c]. BayoHook's "Easier Mashing" sets the divisor [esi+0x30] to 1.5 just
+// before that divide (its detour at 0x004a8eff). HOOKED_FUNCS.
+constexpr uint32_t VA_GAUGE_DRAW_FN       = 0x00424b50u;
+constexpr uint32_t VA_MASH_GAUGE_RET      = 0x004a8f17u; // return address of the mash prompt's call
 
 constexpr uint32_t VA_SAVE_BUSY           = 0x05bb1ac8u; // save manager busy flag (0 = idle)
 
@@ -159,6 +169,8 @@ uint32_t    g_room_jump_phase  = 0;
 bool        g_hud_flag_forced  = false;
 GuestFunc   g_orig_take_damage = nullptr;
 GuestFunc   g_orig_gradient_blend = nullptr;
+GuestFunc   g_orig_fps_apply   = nullptr;
+GuestFunc   g_orig_gauge_draw  = nullptr;
 
 constexpr float kGameSpeeds[] = { 0.25f, 0.50f, 0.75f, 1.00f, 1.10f, 1.20f, 1.25f, 1.50f, 2.00f };
 constexpr const char* kGameSpeedLabels[] = {
@@ -212,6 +224,8 @@ void save_settings() {
     f << "hide_hud="        << (g_settings.hide_hud ? 1 : 0) << "\n";
     f << "skip_intro_movies=" << (g_settings.skip_intro_movies ? 1 : 0) << "\n";
     f << "disable_gradient=" << (g_settings.disable_gradient ? 1 : 0) << "\n";
+    f << "cutscenes_60fps=" << (g_settings.cutscenes_60fps ? 1 : 0) << "\n";
+    f << "easier_mashing=" << (g_settings.easier_mashing ? 1 : 0) << "\n";
     f << "god_mode="        << (g_settings.god_mode ? 1 : 0) << "\n";
     f << "inf_magic="       << (g_settings.inf_magic ? 1 : 0) << "\n";
     f << "one_hit_kill="    << (g_settings.one_hit_kill ? 1 : 0) << "\n";
@@ -241,6 +255,8 @@ void load_settings() {
         else if (k == "hide_hud")   g_settings.hide_hud = (v != 0);
         else if (k == "skip_intro_movies") g_settings.skip_intro_movies = (v != 0);
         else if (k == "disable_gradient") g_settings.disable_gradient = (v != 0);
+        else if (k == "cutscenes_60fps") g_settings.cutscenes_60fps = (v != 0);
+        else if (k == "easier_mashing") g_settings.easier_mashing = (v != 0);
         else if (k == "god_mode")   g_settings.god_mode = (v != 0);
         else if (k == "inf_magic")  g_settings.inf_magic = (v != 0);
         else if (k == "one_hit_kill") g_settings.one_hit_kill = (v != 0);
@@ -527,6 +543,22 @@ void hook_gradient_blend(CpuCtx* __restrict ctx) {
     if (g_settings.disable_gradient) wr32(ctx->mem, self + 0x70u, 0u); // 0.0f
 }
 
+void hook_fps_apply(CpuCtx* __restrict ctx) {
+    if (!g_settings.cutscenes_60fps) { g_orig_fps_apply(ctx); return; }
+    wr32(ctx->mem, VA_FPS_PENDING, 0u);
+    wr32(ctx->mem, VA_FLAG_SYSTEM, rd32(ctx->mem, VA_FLAG_SYSTEM) & ~FLAG_SYSTEM_30FPS);
+    ctx->esp += 4u; // ret
+}
+
+void hook_gauge_draw(CpuCtx* __restrict ctx) {
+    if (g_settings.easier_mashing && rd32(ctx->mem, ctx->esp) == VA_MASH_GAUGE_RET) {
+        const uint32_t mash = ctx->esi; // the caller's mash prompt slot
+        wrf32(ctx->mem, mash + 0x30u, 1.5f);
+        wrf32(ctx->mem, ctx->esp + 4u, rdf32(ctx->mem, mash + 0x28u) / 1.5f + rdf32(ctx->mem, mash + 0x2cu));
+    }
+    g_orig_gauge_draw(ctx);
+}
+
 // ============================================================================
 // Scarborough Options Tab Item Definitions (3 Sub-Categories)
 // ============================================================================
@@ -616,6 +648,13 @@ static const MenuItemDef kTab0Items[] = {
         [](int) { g_settings.disable_gradient = !g_settings.disable_gradient; save_settings(); },
         false
     },
+    {
+        "60 FPS Cutscenes",
+        "Plays cutscenes at 60 fps instead of 30, like BayoHook's 60 FPS Cutscenes. Applies from the next cutscene.",
+        []() -> std::string { return yes_no(g_settings.cutscenes_60fps); },
+        [](int) { g_settings.cutscenes_60fps = !g_settings.cutscenes_60fps; save_settings(); },
+        false
+    },
 };
 
 static const MenuItemDef kTab1Items[] = {
@@ -692,6 +731,13 @@ static const MenuItemDef kTab1Items[] = {
             if (g_settings.deal_no_damage) g_settings.one_hit_kill = false;
             save_settings();
         },
+        false
+    },
+    {
+        "Easier Mashing",
+        "Button mash prompts need far fewer presses, like BayoHook's Easier Mashing.",
+        []() -> std::string { return yes_no(g_settings.easier_mashing); },
+        [](int) { g_settings.easier_mashing = !g_settings.easier_mashing; save_settings(); },
         false
     },
 };
@@ -2160,6 +2206,10 @@ void mods_init(uint8_t* guest_mem) {
         if (!g_orig_gradient_blend) {
             register_guest_hook(VA_GRADIENT_BLEND_FN, nullptr); // not lifted: leave the slot as it was
         }
+        g_orig_fps_apply = register_guest_hook(VA_FPS_APPLY_FN, &hook_fps_apply);
+        if (!g_orig_fps_apply) register_guest_hook(VA_FPS_APPLY_FN, nullptr);
+        g_orig_gauge_draw = register_guest_hook(VA_GAUGE_DRAW_FN, &hook_gauge_draw);
+        if (!g_orig_gauge_draw) register_guest_hook(VA_GAUGE_DRAW_FN, nullptr);
     }
     std::fprintf(stderr, "[scarborough mods] Initialized (DoF=%d, Aspect=%d, FOV=%d, VSync=%d)\n",
                  static_cast<int>(g_settings.dof_mode),

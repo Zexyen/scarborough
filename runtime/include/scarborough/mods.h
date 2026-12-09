@@ -48,6 +48,7 @@ struct ScarboroughSettings {
     bool           hide_hud        = false;
     bool           skip_intro_movies = true; // Hide the SEGA / PlatinumGames logos and the opening movie from the game
     bool           disable_gradient = false; // BayoHook's "Disable Gradient": no colour gradient over the 3D scene
+    bool           cutscenes_60fps = false; // BayoHook's "60 FPS Cutscenes": the game never drops to 30 fps
 
     // --- Tab 2: Combat & Cheats (Native BayoHook) ---
     bool           god_mode        = false; // Infinite HP / invincibility
@@ -56,6 +57,7 @@ struct ScarboroughSettings {
     bool           enemies_no_die  = false; // Practice mode: enemies cannot die
     bool           deal_no_damage  = false; // Practice mode: attacks deal 0 HP damage
     bool           one_hp_mode     = false; // 1 HP no-hit challenge mode
+    bool           easier_mashing  = false; // BayoHook's "Easier Mashing": mash prompts need far fewer presses
     int            game_speed_idx  = 3;     // Index into {0.25, 0.5, 0.75, 1.0, 1.1, 1.2, 1.25, 1.5, 2.0}
 
     // --- Tab 3: Player & Tools ---
