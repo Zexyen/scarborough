@@ -1,6 +1,7 @@
 #pragma once
 
 #include "scarborough/cpu.h"
+#include "scarborough/pad_remap.h"
 
 #include <cstdint>
 #include <string>
@@ -61,6 +62,9 @@ struct ScarboroughSettings {
     int            third_accessory = -1;    // -1 = None, else accessory id 1..12 (12 = Immortal Marionette)
     bool           dpad_weapons    = false; // D-pad loads stored weapon pairs into the inactive weapon set
     int            dpad_pairs[4]   = { -1, -1, -1, -1 }; // Up, Down, Left, Right: hand id * 100 + leg id, -1 = empty
+
+    // --- Controller tab: Button Mapping ---
+    PadMap         pad_map         = { PadA, PadB, PadX, PadY, PadLB, PadRB, PadLT, PadRT, PadL3, PadR3, PadBack };
 };
 
 // Lightweight 2D quad primitive rendered by our native Vulkan 1.3 UI pass
@@ -88,6 +92,8 @@ bool     mods_is_options_menu_active();
 bool     mods_hide_game_file(const std::string& host_path);
 // Called by the XInput shim with the pad's button bits; clears the d-pad bits while D-Pad Weapon Sets owns them
 uint16_t mods_filter_pad_buttons(uint16_t btns);
+// Called by the XInput shim first: applies the Button Mapping (except inside the Options menu)
+void     mods_remap_pad(uint16_t& btns, uint8_t& lt, uint8_t& rt);
 
 // Dirty flags consumed by Vulkan backend (d3d9.cpp)
 bool mods_consume_dof_dirty();

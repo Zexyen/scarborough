@@ -104,6 +104,7 @@ constexpr uint32_t SFX_CURSOR  = 0x1fu;
 constexpr uint32_t SFX_CANCEL  = 0x20u;
 
 constexpr uint32_t kNativeTabCount      = 6u; // Bayonetta native tabs 0..5
+constexpr uint32_t kControllerTabIndex  = 0u; // Native Controller tab (hosts Controller + Button Mapping)
 constexpr uint32_t kGraphicsTabIndex    = 5u; // Native Graphics tab (hosts Game Graphics + Scarborough Fixes)
 constexpr uint32_t kScarboroughTabIndex = 6u; // Embedded 7th tab (hosts Combat & Cheats + Player & Tools)
 
@@ -136,10 +137,10 @@ bool     g_opt_visible         = false;
 bool     g_opt_in_custom_pane  = false; // true when editing Scarborough Fixes (tab 5) or Scarborough (tab 6) in State 2
 float    g_opt_alpha           = 0.0f;
 
-int      g_gfx_subtab          = 0;     // Inside native Graphics tab (5): 0=Game Graphics, 1=Scarborough Fixes
+int      g_host_subtab         = 0;     // Inside a host tab (Controller 0 / Graphics 5): 0=native panel, 1=our list
 int      g_scarb_subtab        = 0;     // Inside Scarborough tab (6):     0=Combat & Cheats, 1=Player & Tools
-int      g_cursor[3]           = { 0, 0, 0 }; // 0=Graphics & Fixes, 1=Combat & Cheats, 2=Player & Tools
-int      g_scroll[3]           = { 0, 0, 0 };
+int      g_cursor[4]           = { 0, 0, 0, 0 }; // kTabs index: Graphics & Fixes, Combat & Cheats, Player & Tools, Button Mapping
+int      g_scroll[4]           = { 0, 0, 0, 0 };
 
 std::string g_toast_text;
 int         g_toast_frames     = 0;
@@ -175,6 +176,19 @@ constexpr AccessoryChoice kAccessories[] = {
 };
 constexpr int kNumAccessories = static_cast<int>(sizeof(kAccessories) / sizeof(kAccessories[0]));
 
+// Button Mapping: settings.ini key, row label and value name per PadInput
+constexpr const char* kPadKeys[kPadInputCount]   = { "a", "b", "x", "y", "lb", "rb", "lt", "rt", "l3", "r3", "back" };
+constexpr const char* kPadRows[kPadInputCount]   = { "A Button", "B Button", "X Button", "Y Button", "Left Bumper (LB)",
+                                                     "Right Bumper (RB)", "Left Trigger (LT)", "Right Trigger (RT)",
+                                                     "Left Stick Click (L3)", "Right Stick Click (R3)", "Back Button" };
+// Default actions from the Bayonetta PC manual
+constexpr const char* kPadValues[kPadInputCount] = { "A (Jump)", "B (Kick)", "X (Shoot)", "Y (Punch)", "LB (Taunt)",
+                                                     "RB (Lock On)", "LT (Change Weapons)", "RT (Evade)",
+                                                     "L3 (Drop Weapon)", "R3 (Reset Camera)", "Back (Game Menu)" };
+// Bayonetta 2's default (Type A) shoulders: lock on moves to LT and change weapons to RB. Its Umbran Climax (LB)
+// has no Bayonetta 1 action and its D-pad Down taunt would take D-pad Down from the menus, so taunt stays on LB.
+constexpr PadMap kPadLayoutBayo2 = { PadA, PadB, PadX, PadY, PadLB, PadLT, PadRB, PadRT, PadL3, PadR3, PadBack };
+
 // ============================================================================
 // INI Persistence (~/.config/scarborough/settings.ini)
 // ============================================================================
@@ -202,6 +216,7 @@ void save_settings() {
     f << "accessory_slot3=" << g_settings.third_accessory << "\n";
     f << "dpad_weapons="    << (g_settings.dpad_weapons ? 1 : 0) << "\n";
     for (int i = 0; i < 4; ++i) f << "dpad_pair" << i << "=" << g_settings.dpad_pairs[i] << "\n";
+    for (int i = 0; i < kPadInputCount; ++i) f << "pad_map_" << kPadKeys[i] << "=" << int{g_settings.pad_map[i]} << "\n";
 }
 
 void load_settings() {
@@ -231,6 +246,11 @@ void load_settings() {
         else if (k == "dpad_weapons") g_settings.dpad_weapons = (v != 0);
         else if (k.size() == 10 && k.compare(0, 9, "dpad_pair") == 0 && k[9] >= '0' && k[9] <= '3')
             g_settings.dpad_pairs[k[9] - '0'] = (v < 0 || v / 100 > 18 || v % 100 > 18) ? -1 : v;
+        else if (k.compare(0, 8, "pad_map_") == 0) {
+            for (int i = 0; i < kPadInputCount; ++i)
+                if (k.compare(8, std::string::npos, kPadKeys[i]) == 0)
+                    g_settings.pad_map[i] = static_cast<int8_t>((v < PadNone || v >= kPadInputCount) ? i : v);
+        }
     }
     g_game_preserve_aspect = (g_settings.aspect_mode == AspectMode::Standard16_9);
     // Always keep DoF scaling and Shadow Filter Sharpness enabled
@@ -422,8 +442,8 @@ constexpr float kRightX0        = 490.0f;
 constexpr float kRightX1        = 1188.0f;
 constexpr float kRightW         = kRightX1 - kRightX0; // 698.0f
 constexpr float kSubTabH        = 34.0f;
-constexpr float kGfxSubTabY0    = 66.0f;  // Cleanly above Bayonetta's native Graphics list (y=125)
-constexpr float kGfxListY0      = 116.0f; // Matches native Graphics list vertical alignment
+constexpr float kHostSubTabY0    = 66.0f;  // Cleanly above Bayonetta's native Graphics list (y=125)
+constexpr float kHostListY0      = 116.0f; // Matches native Graphics list vertical alignment
 constexpr float kScarbSubTabY0  = 112.0f;
 constexpr float kScarbListY0    = 158.0f;
 constexpr float kRowH           = 46.0f;
@@ -757,16 +777,67 @@ static const MenuItemDef kTab2Items[] = {
     },
 };
 
+// One Button Mapping row per physical input: Left/Right/Confirm cycles what the game sees when it is pressed
+template <int I> std::string pad_row_value() {
+    int8_t to = g_settings.pad_map[I];
+    return (to < 0) ? "Nothing" : kPadValues[to];
+}
+template <int I> void pad_row_adjust(int d) {
+    int v = g_settings.pad_map[I] + 1; // 0 = Nothing, 1..kPadInputCount = PadA..PadBack
+    v = (v + (d == 0 ? 1 : d) + kPadInputCount + 1) % (kPadInputCount + 1);
+    g_settings.pad_map[I] = static_cast<int8_t>(v - 1);
+    save_settings();
+}
+#define PAD_ROW(I) { kPadRows[I], \
+    "Pick which button the game sees when you press this one, or Nothing. If no button is left on A or B, the A or B button keeps doing it.", \
+    &pad_row_value<I>, &pad_row_adjust<I>, false }
+
+static const MenuItemDef kTab3Items[] = {
+    {
+        "Layout",
+        "Bayonetta 2 moves Lock On to LT and Change Weapons to RB. Taunt stays on LB. Edit the rows below for your own layout.",
+        []() -> std::string {
+            if (std::memcmp(g_settings.pad_map, ScarboroughSettings{}.pad_map, sizeof(PadMap)) == 0) return "Default";
+            if (std::memcmp(g_settings.pad_map, kPadLayoutBayo2, sizeof(PadMap)) == 0) return "Bayonetta 2";
+            return "Custom";
+        },
+        [](int) {
+            // Two presets, so any press flips between them (Custom goes to Default)
+            bool is_default = std::memcmp(g_settings.pad_map, ScarboroughSettings{}.pad_map, sizeof(PadMap)) == 0;
+            std::memcpy(g_settings.pad_map, is_default ? kPadLayoutBayo2 : ScarboroughSettings{}.pad_map, sizeof(PadMap));
+            save_settings();
+        },
+        false
+    },
+    PAD_ROW(PadA), PAD_ROW(PadB), PAD_ROW(PadX), PAD_ROW(PadY), PAD_ROW(PadLB), PAD_ROW(PadRB),
+    PAD_ROW(PadLT), PAD_ROW(PadRT), PAD_ROW(PadL3), PAD_ROW(PadR3), PAD_ROW(PadBack),
+    {
+        "Reset Button Mapping",
+        "Puts every button back to the game's default layout.",
+        []() -> std::string { return "RESET"; },
+        [](int d) {
+            if (d == 0) {
+                std::memcpy(g_settings.pad_map, ScarboroughSettings{}.pad_map, sizeof(g_settings.pad_map));
+                save_settings();
+                show_toast("BUTTON MAPPING RESET");
+            }
+        },
+        true
+    },
+};
+#undef PAD_ROW
+
 struct TabDef {
     const char*        title;
     const MenuItemDef* items;
     int                count;
 };
 
-static const TabDef kTabs[3] = {
+static const TabDef kTabs[4] = {
     { "Graphics & Fixes", kTab0Items, static_cast<int>(sizeof(kTab0Items) / sizeof(kTab0Items[0])) },
     { "Combat & Cheats",  kTab1Items, static_cast<int>(sizeof(kTab1Items) / sizeof(kTab1Items[0])) },
     { "Player & Tools",   kTab2Items, static_cast<int>(sizeof(kTab2Items) / sizeof(kTab2Items[0])) },
+    { "Button Mapping",   kTab3Items, static_cast<int>(sizeof(kTab3Items) / sizeof(kTab3Items[0])) },
 };
 
 // ============================================================================
@@ -890,10 +961,17 @@ const OptionsInputSnapshot& poll_options_input(uint8_t* mem) {
     return g_edge.cached;
 }
 
-// Helper: map current left-column tab + subtab to kTabs index (0=Graphics & Fixes, 1=Combat & Cheats, 2=Player & Tools)
+// Native tabs whose right pane has a second sub-tab drawn by us (g_host_subtab == 1)
+inline bool is_host_tab(uint32_t tab) {
+    return tab == kControllerTabIndex || tab == kGraphicsTabIndex;
+}
+
+// Helper: map current left-column tab + subtab to kTabs index
+// (0=Graphics & Fixes, 1=Combat & Cheats, 2=Player & Tools, 3=Button Mapping)
 int get_active_custom_tab_index(uint32_t left_cursor) {
-    if (left_cursor == kGraphicsTabIndex) return 0; // Scarborough Fixes inside native Graphics tab
-    return (g_scarb_subtab == 0) ? 1 : 2;           // Combat & Cheats / Player & Tools inside Scarborough tab
+    if (left_cursor == kGraphicsTabIndex) return 0;   // Scarborough Fixes inside native Graphics tab
+    if (left_cursor == kControllerTabIndex) return 3; // Button Mapping inside native Controller tab
+    return (g_scarb_subtab == 0) ? 1 : 2;             // Combat & Cheats / Player & Tools inside Scarborough tab
 }
 
 void select_options_tab(CpuCtx* ctx, uint32_t opt_this, uint32_t new_tab) {
@@ -902,8 +980,8 @@ void select_options_tab(CpuCtx* ctx, uint32_t opt_this, uint32_t new_tab) {
     wr32(mem, opt_this + 0x64u, prev);
     wr32(mem, opt_this + 0x60u, new_tab);
     g_opt_cursor = new_tab;
-    if (new_tab != kGraphicsTabIndex) {
-        g_gfx_subtab = 0;
+    if (new_tab != prev) {
+        g_host_subtab = 0;
     }
 
     call_thiscall(ctx, VA_OPT_PLAY_SFX, opt_this, { SFX_CURSOR });
@@ -915,7 +993,7 @@ void select_options_tab(CpuCtx* ctx, uint32_t opt_this, uint32_t new_tab) {
         call_thiscall(ctx, VA_OPT_HIDE_DESC, VA_OPT_DESC_MGR);
         // Cleanly destroy any active native right sub-panel without spawning an invalid ID
         call_cdecl(ctx, VA_OPT_DESTROY_OBJ, { opt_this + 0x8cu });
-    } else if (new_tab == kGraphicsTabIndex && g_gfx_subtab == 1) {
+    } else if (is_host_tab(new_tab) && g_host_subtab == 1) {
         call_thiscall(ctx, VA_OPT_HIDE_DESC, VA_OPT_DESC_MGR);
         call_cdecl(ctx, VA_OPT_DESTROY_OBJ, { opt_this + 0x8cu });
     } else {
@@ -948,8 +1026,8 @@ void exit_custom_panel_to_left(CpuCtx* ctx, uint32_t opt_this, bool play_cancel_
         call_thiscall(ctx, VA_OPT_HIDE_SPRITE, opt_this, { 4u });
         call_thiscall(ctx, VA_OPT_HIDE_SPRITE, opt_this, { 6u });
         call_thiscall(ctx, VA_OPT_HIDE_DESC, VA_OPT_DESC_MGR);
-    } else if (cur == kGraphicsTabIndex) {
-        if (g_gfx_subtab == 1) {
+    } else if (is_host_tab(cur)) {
+        if (g_host_subtab == 1) {
             call_thiscall(ctx, VA_OPT_HIDE_DESC, VA_OPT_DESC_MGR);
         } else {
             call_thiscall(ctx, VA_OPT_SPAWN_RIGHT, opt_this);
@@ -972,21 +1050,22 @@ void clamp_scroll_for_tab(int t) {
     scr = std::clamp(scr, 0, std::max(0, tab.count - kVisibleRows));
 }
 
-// Switch between Game Graphics (0) and Scarborough Fixes (1) inside native Graphics tab (cursor == 5)
-void set_graphics_subtab(CpuCtx* ctx, uint32_t opt_this, int new_subtab, bool in_state2) {
-    if (g_gfx_subtab == new_subtab) return;
-    g_gfx_subtab = new_subtab;
+// Switch between the native panel (0) and our list (1) inside a host tab: Controller (0) / Button Mapping (1)
+// or Game Graphics (0) / Scarborough Fixes (1)
+void set_host_subtab(CpuCtx* ctx, uint32_t opt_this, int new_subtab, bool in_state2) {
+    if (g_host_subtab == new_subtab) return;
+    g_host_subtab = new_subtab;
     call_thiscall(ctx, VA_OPT_PLAY_SFX, opt_this, { SFX_CURSOR });
     if (new_subtab == 1) {
-        // Switch to Scarborough Fixes: destroy native Graphics panel & clear its description
+        // Switch to our list: destroy the native panel & clear its description
         call_cdecl(ctx, VA_OPT_DESTROY_OBJ, { opt_this + 0x8cu });
         call_thiscall(ctx, VA_OPT_HIDE_DESC, VA_OPT_DESC_MGR);
         wr32(ctx->mem, VA_MOUSE_TABLE, 0u);
         wr32(ctx->mem, VA_MOUSE_OWNER, 0u);
-        clamp_scroll_for_tab(0);
+        clamp_scroll_for_tab(get_active_custom_tab_index(rd32(ctx->mem, opt_this + 0x60u)));
         g_opt_in_custom_pane = in_state2;
     } else {
-        // Switch back to Bayonetta's native Game Graphics panel
+        // Switch back to Bayonetta's native panel
         g_opt_in_custom_pane = false;
         call_thiscall(ctx, VA_OPT_SPAWN_RIGHT, opt_this);
         if (in_state2) {
@@ -1004,7 +1083,7 @@ void hook_options_state0(CpuCtx* ctx) {
     g_opt_this           = opt_this;
     g_opt_state          = 0u;
     g_opt_in_custom_pane = false;
-    g_gfx_subtab         = 0;
+    g_host_subtab         = 0;
     g_options_seen_frame = g_frame_counter;
 
     call_thiscall(ctx, VA_OPTIONS_INIT_FN, opt_this);
@@ -1037,17 +1116,18 @@ void hook_options_state1(CpuCtx* ctx) {
     g_opt_visible     = (lay != 0 && ready != 0);
     g_opt_cursor      = cur;
 
-    if (cur != kGraphicsTabIndex) {
-        g_gfx_subtab = 0;
+    if (!is_host_tab(cur)) {
+        g_host_subtab = 0;
     }
 
     const OptionsInputSnapshot& in = poll_options_input(mem);
 
-    // Case A: Native Graphics Tab (5) while previewing Scarborough Fixes sub-tab (g_gfx_subtab == 1)
-    if (cur == kGraphicsTabIndex && g_gfx_subtab == 1) {
+    // Case A: Native Controller (0) or Graphics (5) tab while previewing our sub-tab (g_host_subtab == 1)
+    if (is_host_tab(cur) && g_host_subtab == 1) {
+        const int list_tab = get_active_custom_tab_index(cur);
         wr32(mem, VA_MOUSE_TABLE, 0u);
         wr32(mem, VA_MOUSE_OWNER, 0u);
-        wr32(mem, opt_this + 0x64u, kGraphicsTabIndex);
+        wr32(mem, opt_this + 0x64u, cur);
 
         if (g_frame_counter == g_state_change_frame) {
             ctx->esp += 4u;
@@ -1056,7 +1136,7 @@ void hook_options_state1(CpuCtx* ctx) {
 
         bool click_back = in.lclick && pt_in_rect(in.mx, in.my, kBackBtnX0, kBackBtnY0, kBackBtnX1, kBackBtnY1);
         if (ready != 0 && input_en && (in.cancel || in.rclick || click_back)) {
-            g_gfx_subtab = 0;
+            g_host_subtab = 0;
             call_thiscall(ctx, VA_OPT_PLAY_SFX, opt_this, { SFX_CANCEL });
             call_thiscall(ctx, VA_OPT_SET_STATE, opt_this, { 3u, 0u, 0u, 0u });
             g_opt_state          = 3u;
@@ -1066,20 +1146,20 @@ void hook_options_state1(CpuCtx* ctx) {
         }
 
         if (input_en) {
-            if (in.up) {
-                select_options_tab(ctx, opt_this, kGraphicsTabIndex - 1u);
+            if (in.up && cur > 0u) {
+                select_options_tab(ctx, opt_this, cur - 1u);
                 g_state_change_frame = g_frame_counter;
                 ctx->esp += 4u;
                 return;
             }
             if (in.down) {
-                select_options_tab(ctx, opt_this, kScarboroughTabIndex);
+                select_options_tab(ctx, opt_this, cur + 1u); // Graphics + 1 = embedded Scarborough tab
                 g_state_change_frame = g_frame_counter;
                 ctx->esp += 4u;
                 return;
             }
             if (in.cat_l || in.cat_r) {
-                set_graphics_subtab(ctx, opt_this, 0, false);
+                set_host_subtab(ctx, opt_this, 0, false);
                 ctx->esp += 4u;
                 return;
             }
@@ -1088,9 +1168,9 @@ void hook_options_state1(CpuCtx* ctx) {
                 ctx->esp += 4u;
                 return;
             }
-            // Mouse hover/click on left tabs 0..4 or 6
+            // Mouse hover/click on the other left tabs (0..5) or 6
             for (uint32_t i = 0; i < kNativeTabCount; ++i) {
-                if (i == kGraphicsTabIndex) continue;
+                if (i == cur) continue;
                 float ty0 = kLeftTabY0 + static_cast<float>(i) * kLeftTabPitch;
                 if (pt_in_rect(in.mx, in.my, kLeftTabHitX0, ty0, kLeftTabHitX1, ty0 + kLeftTabPitch)) {
                     if (in.moved || in.lclick) {
@@ -1116,27 +1196,27 @@ void hook_options_state1(CpuCtx* ctx) {
             }
             if (in.lclick) {
                 float half_w = kRightW * 0.5f;
-                // Click Game Graphics sub-tab -> switch back to native Game Graphics
-                if (pt_in_rect(in.mx, in.my, kRightX0, kGfxSubTabY0, kRightX0 + half_w, kGfxSubTabY0 + kSubTabH)) {
-                    set_graphics_subtab(ctx, opt_this, 0, false);
+                // Click the native sub-tab -> switch back to the native panel
+                if (pt_in_rect(in.mx, in.my, kRightX0, kHostSubTabY0, kRightX0 + half_w, kHostSubTabY0 + kSubTabH)) {
+                    set_host_subtab(ctx, opt_this, 0, false);
                     ctx->esp += 4u;
                     return;
                 }
-                // Click Scarborough Fixes sub-tab or Graphics left tab -> enter State 2
-                float gfx_y0 = kLeftTabY0 + static_cast<float>(kGraphicsTabIndex) * kLeftTabPitch;
-                if (pt_in_rect(in.mx, in.my, kRightX0 + half_w, kGfxSubTabY0, kRightX1, kGfxSubTabY0 + kSubTabH) ||
-                    pt_in_rect(in.mx, in.my, kLeftTabHitX0, gfx_y0, kLeftTabHitX1, gfx_y0 + kLeftTabPitch)) {
+                // Click our sub-tab or this tab in the left column -> enter State 2
+                float host_y0 = kLeftTabY0 + static_cast<float>(cur) * kLeftTabPitch;
+                if (pt_in_rect(in.mx, in.my, kRightX0 + half_w, kHostSubTabY0, kRightX1, kHostSubTabY0 + kSubTabH) ||
+                    pt_in_rect(in.mx, in.my, kLeftTabHitX0, host_y0, kLeftTabHitX1, host_y0 + kLeftTabPitch)) {
                     enter_custom_panel(ctx, opt_this);
                     ctx->esp += 4u;
                     return;
                 }
                 // Click directly on a previewed setting row -> focus it in State 2
-                const TabDef& tab = kTabs[0];
-                int vis = std::min(kVisibleRows, tab.count - g_scroll[0]);
+                const TabDef& tab = kTabs[list_tab];
+                int vis = std::min(kVisibleRows, tab.count - g_scroll[list_tab]);
                 for (int i = 0; i < vis; ++i) {
-                    float ry0 = kGfxListY0 + i * kRowH;
+                    float ry0 = kHostListY0 + i * kRowH;
                     if (pt_in_rect(in.mx, in.my, kRightX0, ry0, kRightX1, ry0 + kRowH)) {
-                        g_cursor[0] = g_scroll[0] + i;
+                        g_cursor[list_tab] = g_scroll[list_tab] + i;
                         enter_custom_panel(ctx, opt_this);
                         ctx->esp += 4u;
                         return;
@@ -1158,17 +1238,17 @@ void hook_options_state1(CpuCtx* ctx) {
                 ctx->esp += 4u;
                 return;
             }
-            // Inside Graphics tab (5) State 1: Q/E/LB/RB or clicking Scarborough Fixes switches sub-tab
-            if (cur == kGraphicsTabIndex) {
+            // Inside a host tab (Controller / Graphics) State 1: Q/E/LB/RB or clicking our sub-tab switches sub-tab
+            if (is_host_tab(cur)) {
                 if (in.cat_l || in.cat_r) {
-                    set_graphics_subtab(ctx, opt_this, 1, false);
+                    set_host_subtab(ctx, opt_this, 1, false);
                     ctx->esp += 4u;
                     return;
                 }
                 float half_w = kRightW * 0.5f;
-                if (in.lclick && pt_in_rect(in.mx, in.my, kRightX0 + half_w, kGfxSubTabY0, kRightX1, kGfxSubTabY0 + kSubTabH)) {
-                    g_gfx_subtab = 1;
-                    clamp_scroll_for_tab(0);
+                if (in.lclick && pt_in_rect(in.mx, in.my, kRightX0 + half_w, kHostSubTabY0, kRightX1, kHostSubTabY0 + kSubTabH)) {
+                    g_host_subtab = 1;
+                    clamp_scroll_for_tab(get_active_custom_tab_index(cur));
                     enter_custom_panel(ctx, opt_this);
                     ctx->esp += 4u;
                     return;
@@ -1312,8 +1392,17 @@ void hook_options_state2(CpuCtx* ctx) {
 
     const OptionsInputSnapshot& in = poll_options_input(mem);
 
-    // Native Tabs 0..4 always run Bayonetta's original sub-panel untouched
-    if (cur < kGraphicsTabIndex) {
+    // Native Tabs 1..4 always run Bayonetta's original sub-panel untouched
+    if (cur < kScarboroughTabIndex && !is_host_tab(cur)) {
+        g_opt_in_custom_pane = false;
+        call_thiscall(ctx, VA_OPTIONS_SUBPANEL_FN, opt_this);
+        ctx->esp += 4u;
+        return;
+    }
+
+    // Native Controller Tab (0) on its native sub-tab: run Bayonetta's Controller panel untouched (its Controls
+    // viewer and Default Setting prompt own LB/RB and Confirm). Button Mapping is reached from the left column.
+    if (cur == kControllerTabIndex && g_host_subtab == 0) {
         g_opt_in_custom_pane = false;
         call_thiscall(ctx, VA_OPTIONS_SUBPANEL_FN, opt_this);
         ctx->esp += 4u;
@@ -1322,7 +1411,7 @@ void hook_options_state2(CpuCtx* ctx) {
 
     // Native Graphics Tab (5) on Game Graphics sub-tab (0): run Bayonetta's native Graphics panel,
     // and allow Q/E/LB/RB or clicking "Scarborough Fixes" when not in a confirmation modal!
-    if (cur == kGraphicsTabIndex && g_gfx_subtab == 0) {
+    if (cur == kGraphicsTabIndex && g_host_subtab == 0) {
         g_opt_in_custom_pane = false;
         if (g_frame_counter > g_state_change_frame) {
             uint32_t sub = rd32(mem, opt_this + 0x8cu);
@@ -1331,12 +1420,12 @@ void hook_options_state2(CpuCtx* ctx) {
             if (gfx_browsing) {
                 float half_w = kRightW * 0.5f;
                 bool click_fixes = in.lclick &&
-                                   pt_in_rect(in.mx, in.my, kRightX0 + half_w, kGfxSubTabY0, kRightX1, kGfxSubTabY0 + kSubTabH);
+                                   pt_in_rect(in.mx, in.my, kRightX0 + half_w, kHostSubTabY0, kRightX1, kHostSubTabY0 + kSubTabH);
                 // 0x408140 = "any row edited but not applied"; switching would destroy the panel and drop those
                 // edits, so make the user back out natively (which shows the Apply prompt) first.
                 if ((in.cat_l || in.cat_r || click_fixes) &&
                     call_thiscall(ctx, 0x00408140u, rd32(mem, sub + 0x80u)) == 0) {
-                    set_graphics_subtab(ctx, opt_this, 1, true);
+                    set_host_subtab(ctx, opt_this, 1, true);
                     ctx->esp += 4u;
                     return;
                 }
@@ -1348,18 +1437,19 @@ void hook_options_state2(CpuCtx* ctx) {
     }
 
     // Focus is inside a Scarborough-rendered right pane:
-    //   - cur == 5 (Graphics) with g_gfx_subtab == 1 -> kTabs[0] (Graphics & Fixes)
-    //   - cur == 6 (Scarborough)                     -> kTabs[1..2] (Combat & Cheats / Player & Tools)
-    const bool in_gfx_fixes = (cur == kGraphicsTabIndex);
-    const float sub_y0      = in_gfx_fixes ? kGfxSubTabY0 : kScarbSubTabY0;
-    const float list_y0     = in_gfx_fixes ? kGfxListY0   : kScarbListY0;
+    //   - cur == 0 (Controller) with g_host_subtab == 1 -> kTabs[3] (Button Mapping)
+    //   - cur == 5 (Graphics) with g_host_subtab == 1   -> kTabs[0] (Graphics & Fixes)
+    //   - cur == 6 (Scarborough)                       -> kTabs[1..2] (Combat & Cheats / Player & Tools)
+    const bool in_host      = is_host_tab(cur);
+    const float sub_y0      = in_host ? kHostSubTabY0 : kScarbSubTabY0;
+    const float list_y0     = in_host ? kHostListY0   : kScarbListY0;
     g_opt_in_custom_pane    = true;
     wr32(mem, VA_MOUSE_TABLE, 0u);
     wr32(mem, VA_MOUSE_OWNER, 0u);
 
     // Honor native forced-close requests (e.g. closing Pause menu via Start)
     if (call_thiscall(ctx, VA_OPT_CHECK_CLOSE, VA_OPT_CLOSE_MGR) != 0) {
-        g_gfx_subtab = 0;
+        g_host_subtab = 0;
         call_thiscall(ctx, VA_OPT_EXIT_SUB, VA_OPT_CLOSE_MGR);
         call_thiscall(ctx, VA_OPT_SET_STATE, opt_this, { 3u, 0u, 0u, 0u });
         g_opt_in_custom_pane = false;
@@ -1377,7 +1467,7 @@ void hook_options_state2(CpuCtx* ctx) {
     // Back / Esc / B / Right Click / Back button returns focus to the left column
     bool click_back = in.lclick && pt_in_rect(in.mx, in.my, kBackBtnX0, kBackBtnY0, kBackBtnX1, kBackBtnY1);
     if (in.cancel || in.rclick || click_back) {
-        if (in_gfx_fixes) g_gfx_subtab = 0;
+        if (in_host) g_host_subtab = 0;
         exit_custom_panel_to_left(ctx, opt_this, true);
         ctx->esp += 4u;
         return;
@@ -1389,7 +1479,7 @@ void hook_options_state2(CpuCtx* ctx) {
             if (i == cur) continue;
             float ty0 = kLeftTabY0 + static_cast<float>(i) * kLeftTabPitch;
             if (pt_in_rect(in.mx, in.my, kLeftTabHitX0, ty0, kLeftTabHitX1, ty0 + kLeftTabPitch)) {
-                g_gfx_subtab = 0;
+                g_host_subtab = 0;
                 exit_custom_panel_to_left(ctx, opt_this, false);
                 select_options_tab(ctx, opt_this, i);
                 ctx->esp += 4u;
@@ -1398,7 +1488,7 @@ void hook_options_state2(CpuCtx* ctx) {
         }
         if (cur != kScarboroughTabIndex &&
             pt_in_rect(in.mx, in.my, kLeftTabHitX0, kScarbTabY0, kLeftTabHitX1, kScarbTabY1)) {
-            g_gfx_subtab = 0;
+            g_host_subtab = 0;
             exit_custom_panel_to_left(ctx, opt_this, false);
             select_options_tab(ctx, opt_this, kScarboroughTabIndex);
             ctx->esp += 4u;
@@ -1408,10 +1498,10 @@ void hook_options_state2(CpuCtx* ctx) {
 
     // Sub-tab switching (Q / E / Tab / LB / RB or clicking the 2-tab bar)
     const float half_w = kRightW * 0.5f;
-    if (in_gfx_fixes) {
-        bool click_game_gfx = in.lclick && pt_in_rect(in.mx, in.my, kRightX0, sub_y0, kRightX0 + half_w, sub_y0 + kSubTabH);
-        if (in.cat_l || in.cat_r || click_game_gfx) {
-            set_graphics_subtab(ctx, opt_this, 0, true);
+    if (in_host) {
+        bool click_native = in.lclick && pt_in_rect(in.mx, in.my, kRightX0, sub_y0, kRightX0 + half_w, sub_y0 + kSubTabH);
+        if (in.cat_l || in.cat_r || click_native) {
+            set_host_subtab(ctx, opt_this, 0, true);
             ctx->esp += 4u;
             return;
         }
@@ -1517,7 +1607,7 @@ void hook_options_state3(CpuCtx* ctx) {
         if (lay == 0) {
             g_opt_visible = false;
             g_opt_alpha   = 0.0f;
-            g_gfx_subtab  = 0;
+            g_host_subtab  = 0;
         } else {
             g_opt_alpha = std::clamp(rdf32(ctx->mem, opt_this + 0x98u), 0.0f, 1.0f);
         }
@@ -1530,7 +1620,7 @@ void hook_options_state4(CpuCtx* ctx) {
     g_opt_state          = 4u;
     g_opt_visible        = false;
     g_opt_in_custom_pane = false;
-    g_gfx_subtab         = 0;
+    g_host_subtab         = 0;
     g_opt_alpha          = 0.0f;
     call_thiscall(ctx, VA_OPTIONS_DONE_FN, ctx->ecx);
     ctx->esp += 4u;
@@ -2104,6 +2194,16 @@ uint16_t mods_filter_pad_buttons(uint16_t btns) {
     return g_dpad_captured.load(std::memory_order_relaxed) ? static_cast<uint16_t>(btns & ~0x000fu) : btns;
 }
 
+void mods_remap_pad(uint16_t& btns, uint8_t& lt, uint8_t& rt) {
+    // The Options menu keeps the default layout so its A / B prompts stay true while you edit the map.
+    // Only switch while nothing remappable is held, or a held button would turn into a fresh press of another.
+    static bool remap_on = true;
+    const bool want = !mods_is_options_menu_active();
+    if (want != remap_on && (btns & kPadRemappableBits) == 0 && lt <= kPadTriggerThreshold && rt <= kPadTriggerThreshold)
+        remap_on = want;
+    if (remap_on) remap_pad(g_settings.pad_map, btns, lt, rt);
+}
+
 bool mods_hide_game_file(const std::string& host_path) {
     if (!g_settings.skip_intro_movies) return false;
     // The movies played before the title screen. Deleting these is the usual way to skip them, and the game copes.
@@ -2157,6 +2257,7 @@ void mods_build_ui_vertices(uint32_t fb_w, uint32_t fb_h, std::vector<NativeUiVe
     const uint32_t col_dim_txt       = pack_rgba(128, 120, 112, 155);
 
     const bool gfx_selected   = (g_opt_cursor == kGraphicsTabIndex);
+    const bool ctrl_selected  = (g_opt_cursor == kControllerTabIndex);
     const bool scarb_selected = (g_opt_cursor == kScarboroughTabIndex);
     const bool in_state2      = (g_opt_state == 2u);
     const float pulse         = 0.86f + 0.14f * std::sin(static_cast<float>(g_frame_counter) * 0.09f);
@@ -2330,20 +2431,41 @@ void mods_build_ui_vertices(uint32_t fb_w, uint32_t fb_h, std::vector<NativeUiVe
     };
 
     // ------------------------------------------------------------------------
-    // 2. Native Graphics Tab (cursor == 5):
+    // 2a. Native Controller Tab (cursor == 0):
+    //     Hosts "Controller" (native) + "Button Mapping"
+    // ------------------------------------------------------------------------
+    if (ctrl_selected) {
+        // In the native panel's State 2 the bar takes no input, so only light it up while Button Mapping has focus
+        draw_two_subtabs(kHostSubTabY0, "Controller", "Button Mapping", g_host_subtab, in_state2 && g_host_subtab == 1);
+        if (g_host_subtab == 0) {
+            // The native Controller panel keeps LB/RB in State 2, so only advertise the switch in the left column
+            if (!in_state2)
+                ui.text_right("Q / E  or  LB / RB", kRightX1 - 6.0f, kHostSubTabY0 - 20.0f, 13.5f, col_dim_txt);
+            return;
+        }
+        draw_custom_list(
+            3, kHostListY0, in_state2 && g_opt_in_custom_pane,
+            "Choose what each controller button does. The Options menu always uses the default layout.",
+            "Press Enter / A to edit, or Q / E (LB / RB) to switch back to Controller.",
+            "Q / E or LB / RB: Controller     LEFT / RIGHT: Change     ENTER / A: Next");
+        return;
+    }
+
+    // ------------------------------------------------------------------------
+    // 2b. Native Graphics Tab (cursor == 5):
     //    Hosts "Game Graphics" (native) + "Scarborough Fixes" (Graphics & Fixes)
     // ------------------------------------------------------------------------
     if (gfx_selected) {
-        draw_two_subtabs(kGfxSubTabY0, "Game Graphics", "Scarborough Fixes", g_gfx_subtab, in_state2);
+        draw_two_subtabs(kHostSubTabY0, "Game Graphics", "Scarborough Fixes", g_host_subtab, in_state2);
         // Subtle Q/E / LB/RB badge on the right end of the bar when on native Game Graphics
-        if (g_gfx_subtab == 0) {
-            ui.text_right("Q / E  or  LB / RB", kRightX1 - 6.0f, kGfxSubTabY0 - 20.0f, 13.5f,
+        if (g_host_subtab == 0) {
+            ui.text_right("Q / E  or  LB / RB", kRightX1 - 6.0f, kHostSubTabY0 - 20.0f, 13.5f,
                           in_state2 ? col_gold_mid : col_dim_txt);
             return;
         }
         // Scarborough Fixes sub-tab is active inside the native Graphics tab!
         draw_custom_list(
-            0, kGfxListY0, in_state2 && g_opt_in_custom_pane,
+            0, kHostListY0, in_state2 && g_opt_in_custom_pane,
             "Configure ultrawide aspect ratio, camera FOV, Vulkan V-Sync, and HUD visibility.",
             "Press Enter / A to edit, or Q / E (LB / RB) to switch back to Game Graphics.",
             "Q / E or LB / RB: Game Graphics     LEFT / RIGHT: Change     ENTER / A: Toggle");
