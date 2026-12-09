@@ -47,6 +47,7 @@ struct ScarboroughSettings {
     VSyncMode      vsync_mode      = VSyncMode::Mailbox;
     bool           hide_hud        = false;
     bool           skip_intro_movies = true; // Hide the SEGA / PlatinumGames logos and the opening movie from the game
+    bool           disable_gradient = false; // BayoHook's "Disable Gradient": no colour gradient over the 3D scene
 
     // --- Tab 2: Combat & Cheats (Native BayoHook) ---
     bool           god_mode        = false; // Infinite HP / invincibility

@@ -85,6 +85,10 @@ constexpr uint32_t VA_WEAPON_SET_FN       = 0x00433140u; // cdecl(set, slot 0 = 
 constexpr uint32_t VA_WEAPON_RELOAD_FN    = 0x00433430u; // cdecl(1): reload weapon models, as the equip menu does (0xafc509)
 constexpr uint32_t VA_WEAPON_LOADER_STATE = 0x05bb8b64u; // 0 = idle
 constexpr uint32_t VA_TAKE_DAMAGE_FN      = 0x00457240u; // Behavior::TakeDamage(int32 dmg, int32 nonlethal, int32 unk)
+// thiscall: blends two keyframes of scene colour parameters into ecx. BayoHook's "Disable Gradient" zeroes the float at
+// ecx+0x70 (its patch at 0x0043b06f, the only store to it; nothing after it in the function reads it back). The lifter
+// calls it through dispatch (HOOKED_FUNCS in tools/recomp/src/lifter.rs), so this hook sees every call.
+constexpr uint32_t VA_GRADIENT_BLEND_FN   = 0x0043ad90u;
 
 constexpr uint32_t VA_SAVE_BUSY           = 0x05bb1ac8u; // save manager busy flag (0 = idle)
 
@@ -154,6 +158,7 @@ int64_t     g_room_jump_room   = -1;    // SCARBOROUGH_ROOM_JUMP=<room hex>[:<ph
 uint32_t    g_room_jump_phase  = 0;
 bool        g_hud_flag_forced  = false;
 GuestFunc   g_orig_take_damage = nullptr;
+GuestFunc   g_orig_gradient_blend = nullptr;
 
 constexpr float kGameSpeeds[] = { 0.25f, 0.50f, 0.75f, 1.00f, 1.10f, 1.20f, 1.25f, 1.50f, 2.00f };
 constexpr const char* kGameSpeedLabels[] = {
@@ -206,6 +211,7 @@ void save_settings() {
     f << "vsync_mode="      << static_cast<int>(g_settings.vsync_mode) << "\n";
     f << "hide_hud="        << (g_settings.hide_hud ? 1 : 0) << "\n";
     f << "skip_intro_movies=" << (g_settings.skip_intro_movies ? 1 : 0) << "\n";
+    f << "disable_gradient=" << (g_settings.disable_gradient ? 1 : 0) << "\n";
     f << "god_mode="        << (g_settings.god_mode ? 1 : 0) << "\n";
     f << "inf_magic="       << (g_settings.inf_magic ? 1 : 0) << "\n";
     f << "one_hit_kill="    << (g_settings.one_hit_kill ? 1 : 0) << "\n";
@@ -234,6 +240,7 @@ void load_settings() {
         else if (k == "vsync_mode") g_settings.vsync_mode = static_cast<VSyncMode>(std::clamp(v, 0, 2));
         else if (k == "hide_hud")   g_settings.hide_hud = (v != 0);
         else if (k == "skip_intro_movies") g_settings.skip_intro_movies = (v != 0);
+        else if (k == "disable_gradient") g_settings.disable_gradient = (v != 0);
         else if (k == "god_mode")   g_settings.god_mode = (v != 0);
         else if (k == "inf_magic")  g_settings.inf_magic = (v != 0);
         else if (k == "one_hit_kill") g_settings.one_hit_kill = (v != 0);
@@ -514,6 +521,12 @@ void hook_take_damage(CpuCtx* __restrict ctx) {
     }
 }
 
+void hook_gradient_blend(CpuCtx* __restrict ctx) {
+    const uint32_t self = ctx->ecx; // this
+    g_orig_gradient_blend(ctx);
+    if (g_settings.disable_gradient) wr32(ctx->mem, self + 0x70u, 0u); // 0.0f
+}
+
 // ============================================================================
 // Scarborough Options Tab Item Definitions (3 Sub-Categories)
 // ============================================================================
@@ -594,6 +607,13 @@ static const MenuItemDef kTab0Items[] = {
         "Skips the SEGA and PlatinumGames logos and the opening movie, so launch goes straight to the title screen. Takes effect at the next launch.",
         []() -> std::string { return yes_no(g_settings.skip_intro_movies); },
         [](int) { g_settings.skip_intro_movies = !g_settings.skip_intro_movies; save_settings(); },
+        false
+    },
+    {
+        "Disable Gradient",
+        "Removes the colour gradient the game draws over the 3D scene, like BayoHook's Disable Gradient.",
+        []() -> std::string { return yes_no(g_settings.disable_gradient); },
+        [](int) { g_settings.disable_gradient = !g_settings.disable_gradient; save_settings(); },
         false
     },
 };
@@ -2135,6 +2155,10 @@ void mods_init(uint8_t* guest_mem) {
         g_orig_take_damage = register_guest_hook(VA_TAKE_DAMAGE_FN, &hook_take_damage);
         if (g_orig_take_damage) {
             std::fprintf(stderr, "[scarborough mods] Hooked Behavior::TakeDamage (0x%08x)\n", VA_TAKE_DAMAGE_FN);
+        }
+        g_orig_gradient_blend = register_guest_hook(VA_GRADIENT_BLEND_FN, &hook_gradient_blend);
+        if (!g_orig_gradient_blend) {
+            register_guest_hook(VA_GRADIENT_BLEND_FN, nullptr); // not lifted: leave the slot as it was
         }
     }
     std::fprintf(stderr, "[scarborough mods] Initialized (DoF=%d, Aspect=%d, FOV=%d, VSync=%d)\n",
