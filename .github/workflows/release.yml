@@ -468,7 +468,8 @@ jobs:
         shell: bash
         run: |
           name="${{ steps.version.outputs.name }}"
-          (cd dist && sha256sum -c "$name.zip.sha256" && unzip -q "$name.zip")
+          # Expand-Archive, not unzip: Git Bash on the runner image does not always ship unzip
+          (cd dist && sha256sum -c "$name.zip.sha256" && powershell -NoProfile -Command "Expand-Archive -LiteralPath '$name.zip' -DestinationPath .")
           p="$PWD/dist/$name"
           if [ ! -f /c/Windows/System32/vulkan-1.dll ]; then
             cp "$(find /c/VulkanSDK -iname vulkan-1.dll | head -1)" "$p/build/"   # this copy only, not the zip
