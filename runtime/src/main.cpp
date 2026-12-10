@@ -28,20 +28,29 @@ namespace scarborough { bool load_game_dll(); } // game_host_win.cpp
 
 // The game's output goes to scarborough.log in the Scarborough folder (beside build/ and scarborough-build.log), as in
 // the sibling recomps: the launcher starts the game with no terminal, and the log is what a bug report needs. Output the
-// caller already captures (a pipe or a file: `> log.txt`, CI, test harnesses) stays where it goes.
+// caller already captures (a pipe or a file: `> log.txt`, CI, test harnesses) stays where it goes: with stderr captured
+// nothing changes, and stdout captured on its own stays where it is.
 static void log_to_file() {
     namespace fs = std::filesystem;
     std::error_code ec;
     fs::path dir;
 #ifdef _WIN32
-    const DWORD type = GetFileType(GetStdHandle(STD_ERROR_HANDLE));
-    if (type == FILE_TYPE_PIPE || type == FILE_TYPE_DISK) return;
+    auto captured = [](DWORD std_handle) {
+        const DWORD type = GetFileType(GetStdHandle(std_handle));
+        return type == FILE_TYPE_PIPE || type == FILE_TYPE_DISK;
+    };
+    if (captured(STD_ERROR_HANDLE)) return;
+    const bool keep_out = captured(STD_OUTPUT_HANDLE);
     wchar_t exe[MAX_PATH * 4];
     const DWORD n = GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(sizeof(exe) / sizeof(exe[0])));
     if (n > 0 && n < sizeof(exe) / sizeof(exe[0])) dir = fs::path(std::wstring(exe, n)).parent_path();
 #else
-    struct stat st{};
-    if (fstat(2, &st) == 0 && (S_ISFIFO(st.st_mode) || S_ISREG(st.st_mode))) return;
+    auto captured = [](int fd) {
+        struct stat st{};
+        return fstat(fd, &st) == 0 && (S_ISFIFO(st.st_mode) || S_ISREG(st.st_mode));
+    };
+    if (captured(2)) return;
+    const bool keep_out = captured(1);
     dir = fs::read_symlink("/proc/self/exe", ec).parent_path();
 #endif
     // build/scarborough, or build/Release/scarborough.exe from a Visual Studio build
@@ -59,12 +68,15 @@ static void log_to_file() {
     }
     std::fprintf(stderr, "[scarborough] Output goes to %ls\n", path.c_str());
     std::fflush(nullptr);
-    // both appending, so neither writes over the other's lines
     if (!_wfreopen(path.c_str(), L"a", stderr)) return;
-    _wfreopen(path.c_str(), L"a", stdout);
-    // for what writes to the handles and not the C streams
+    // SetStdHandle: for what writes to the handles and not the C streams
     SetStdHandle(STD_ERROR_HANDLE, reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(stderr))));
-    SetStdHandle(STD_OUTPUT_HANDLE, reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(stdout))));
+    if (!keep_out && _wfreopen(path.c_str(), L"a", stdout)) {
+        // one file object for both, with one offset: a raw write to either handle would otherwise land at its own stale
+        // offset and write over the other stream's lines ("a" is only the CRT seeking to the end before its own writes)
+        _dup2(_fileno(stderr), _fileno(stdout));
+        SetStdHandle(STD_OUTPUT_HANDLE, reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(stdout))));
+    }
 #else
     auto create = [](const fs::path& p) { return open(p.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); };
     int fd = create(path);
@@ -74,13 +86,13 @@ static void log_to_file() {
     }
     std::fprintf(stderr, "[scarborough] Output goes to %s\n", path.c_str());
     std::fflush(nullptr);
-    dup2(fd, 1);
+    if (!keep_out) dup2(fd, 1);
     dup2(fd, 2);
     close(fd);
 #endif
     // the last lines before a crash must reach the file
     std::setvbuf(stderr, nullptr, _IONBF, 0);
-    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (!keep_out) std::setvbuf(stdout, nullptr, _IONBF, 0);
 }
 
 int main(int argc, char** argv) {
