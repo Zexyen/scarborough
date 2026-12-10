@@ -2,6 +2,7 @@
 #include "scarborough/memory.h"
 #include "scarborough/dispatch.h"
 #include "scarborough/mods.h"
+#include "scarborough/platform.h"
 
 #include <SDL3/SDL.h>
 #include <cstdio>
@@ -9,13 +10,94 @@
 #include <cstring>
 #include <filesystem>
 #include <string>
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #ifdef SCARBOROUGH_GAME_DLL
 namespace scarborough { bool load_game_dll(); } // game_host_win.cpp
 #endif
 
+#ifndef SCARBOROUGH_VERSION
+#define SCARBOROUGH_VERSION "dev"
+#endif
+
+// The game's output goes to scarborough.log in the Scarborough folder (beside build/ and scarborough-build.log), as in
+// the sibling recomps: the launcher starts the game with no terminal, and the log is what a bug report needs. Output the
+// caller already captures (a pipe or a file: `> log.txt`, CI, test harnesses) stays where it goes: with stderr captured
+// nothing changes, and stdout captured on its own stays where it is.
+static void log_to_file() {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path dir;
+#ifdef _WIN32
+    auto captured = [](DWORD std_handle) {
+        const DWORD type = GetFileType(GetStdHandle(std_handle));
+        return type == FILE_TYPE_PIPE || type == FILE_TYPE_DISK;
+    };
+    if (captured(STD_ERROR_HANDLE)) return;
+    const bool keep_out = captured(STD_OUTPUT_HANDLE);
+    wchar_t exe[MAX_PATH * 4];
+    const DWORD n = GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(sizeof(exe) / sizeof(exe[0])));
+    if (n > 0 && n < sizeof(exe) / sizeof(exe[0])) dir = fs::path(std::wstring(exe, n)).parent_path();
+#else
+    auto captured = [](int fd) {
+        struct stat st{};
+        return fstat(fd, &st) == 0 && (S_ISFIFO(st.st_mode) || S_ISREG(st.st_mode));
+    };
+    if (captured(2)) return;
+    const bool keep_out = captured(1);
+    dir = fs::read_symlink("/proc/self/exe", ec).parent_path();
+#endif
+    // build/scarborough, or build/Release/scarborough.exe from a Visual Studio build
+    if (dir.filename() != "build" && dir.parent_path().filename() == "build") dir = dir.parent_path();
+    if (dir.filename() == "build") dir = dir.parent_path();
+
+    // a folder the player cannot write to (Program Files, a read-only mount): the settings folder instead
+    const fs::path fallback = scarborough::platform_config_dir() / "scarborough.log";
+    fs::path path = dir.empty() ? fallback : dir / "scarborough.log";
+#ifdef _WIN32
+    auto create = [](const fs::path& p) { std::FILE* f = _wfopen(p.c_str(), L"w"); if (f) std::fclose(f); return f != nullptr; };
+    if (!create(path)) {
+        fs::create_directories(fallback.parent_path(), ec);
+        if (!create(path = fallback)) return;
+    }
+    std::fprintf(stderr, "[scarborough] Output goes to %ls\n", path.c_str());
+    std::fflush(nullptr);
+    if (!_wfreopen(path.c_str(), L"a", stderr)) return;
+    // SetStdHandle: for what writes to the handles and not the C streams
+    SetStdHandle(STD_ERROR_HANDLE, reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(stderr))));
+    if (!keep_out && _wfreopen(path.c_str(), L"a", stdout)) {
+        // one file object for both, with one offset: a raw write to either handle would otherwise land at its own stale
+        // offset and write over the other stream's lines ("a" is only the CRT seeking to the end before its own writes)
+        _dup2(_fileno(stderr), _fileno(stdout));
+        SetStdHandle(STD_OUTPUT_HANDLE, reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(stdout))));
+    }
+#else
+    auto create = [](const fs::path& p) { return open(p.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); };
+    int fd = create(path);
+    if (fd < 0) {
+        fs::create_directories(fallback.parent_path(), ec);
+        if ((fd = create(path = fallback)) < 0) return;
+    }
+    std::fprintf(stderr, "[scarborough] Output goes to %s\n", path.c_str());
+    std::fflush(nullptr);
+    if (!keep_out) dup2(fd, 1);
+    dup2(fd, 2);
+    close(fd);
+#endif
+    // the last lines before a crash must reach the file
+    std::setvbuf(stderr, nullptr, _IONBF, 0);
+    if (!keep_out) std::setvbuf(stdout, nullptr, _IONBF, 0);
+}
+
 int main(int argc, char** argv) {
     using namespace scarborough;
+    log_to_file();
 
     auto& cfg = get_config_mut();
     for (int i = 1; i < argc; ++i) {
@@ -35,9 +117,9 @@ int main(int argc, char** argv) {
 
     std::fprintf(stderr, "========================================================\n");
 #ifdef _WIN32
-    std::fprintf(stderr, "  SCARBOROUGH — Bayonetta 1 PC Native Windows Recompile\n");
+    std::fprintf(stderr, "  SCARBOROUGH " SCARBOROUGH_VERSION " — Bayonetta 1 PC Native Windows Recompile\n");
 #else
-    std::fprintf(stderr, "  SCARBOROUGH — Bayonetta 1 PC Native Linux Recompile\n");
+    std::fprintf(stderr, "  SCARBOROUGH " SCARBOROUGH_VERSION " — Bayonetta 1 PC Native Linux Recompile\n");
 #endif
     std::fprintf(stderr, "  Game Dir: %s\n", cfg.game_dir.c_str());
     std::fprintf(stderr, "========================================================\n");

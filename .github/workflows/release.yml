@@ -190,6 +190,10 @@ jobs:
           out="$("$t/build/scarborough" --headless --game-dir "$RUNNER_TEMP/no-game" 2>&1 || true)"
           echo "$out"
           grep -q 'Failed to load' <<< "$out"
+          # with no output captured (as the launcher starts it) the game writes scarborough.log in its folder
+          "$t/build/scarborough" --headless --game-dir "$RUNNER_TEMP/no-game" > /dev/null 2>&1 || true
+          cat "$t/scarborough.log"
+          grep -q 'Failed to load' "$t/scarborough.log"
 
       # the same folder as one file: run as one file it copies itself into a Scarborough folder beside it and starts from
       # there, as Scarborough builds the game into its own folder (launcher/linux/AppRun)
@@ -464,7 +468,8 @@ jobs:
         shell: bash
         run: |
           name="${{ steps.version.outputs.name }}"
-          (cd dist && sha256sum -c "$name.zip.sha256" && unzip -q "$name.zip")
+          # Expand-Archive, not unzip: Git Bash on the runner image does not always ship unzip
+          (cd dist && sha256sum -c "$name.zip.sha256" && powershell -NoProfile -Command "Expand-Archive -LiteralPath '$name.zip' -DestinationPath .")
           p="$PWD/dist/$name"
           if [ ! -f /c/Windows/System32/vulkan-1.dll ]; then
             cp "$(find /c/VulkanSDK -iname vulkan-1.dll | head -1)" "$p/build/"   # this copy only, not the zip
@@ -475,6 +480,11 @@ jobs:
           echo "$out"
           grep -q 'Loaded .*game.dll' <<< "$out"
           grep -q 'Failed to load' <<< "$out"
+          # with no output captured (as the launcher starts it) the game writes scarborough.log in its folder
+          "$p/build/scarborough.exe" --headless --game-dir 'C:\no-game' > /dev/null 2>&1 || true
+          cat "$p/scarborough.log"
+          grep -q 'Loaded .*game.dll' "$p/scarborough.log"
+          grep -q 'Failed to load' "$p/scarborough.log"
 
       - name: Release
         if: github.ref_type == 'tag'

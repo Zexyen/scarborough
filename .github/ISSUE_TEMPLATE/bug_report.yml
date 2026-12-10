@@ -58,8 +58,8 @@ body:
       label: Log
       description: >-
         Setup or build: attach `scarborough-build.log` from the Scarborough folder (the launcher writes it on every build).
-        The game doesn't write a log file yet: start it from a terminal (`scarborough-launcher`, or `scarborough` for the
-        game alone) and paste or attach everything it prints, up to the problem.
+        Game: attach `scarborough.log` from the same folder. The game writes it every time it runs and starts it over on
+        the next run, so attach it before playing again.
     validations:
       required: true
   - type: textarea

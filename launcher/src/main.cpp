@@ -1120,6 +1120,12 @@ void launch_game_detached(const fs::path& game_bin, const std::string& game_dir)
     pid_t pid = fork();
     if (pid == 0) {
         setsid();
+        // no output inherited from the launcher: the game writes its own scarborough.log (runtime/src/main.cpp)
+        if (int null_fd = open("/dev/null", O_WRONLY); null_fd >= 0) {
+            dup2(null_fd, 1);
+            dup2(null_fd, 2);
+            close(null_fd);
+        }
         std::string bin_s = game_bin.string();
         execl(bin_s.c_str(), bin_s.c_str(), "--game-dir", game_dir.c_str(), nullptr);
         _exit(127);
