@@ -227,3 +227,10 @@ else()
         "generated/sources.cmake not found yet — building scarborough-launcher only.\n"
         "  Run scarborough-launcher to locate Bayonetta and build the native game binary.")
 endif()
+
+# the runtime names its version at the top of scarborough.log (runtime/src/main.cpp)
+foreach(target scarborough scarborough-runtime-check)
+    if(TARGET ${target})
+        target_compile_definitions(${target} PRIVATE SCARBOROUGH_VERSION="${SCARBOROUGH_VERSION_SHOWN}")
+    endif()
+endforeach()
