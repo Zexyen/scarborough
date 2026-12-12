@@ -34,6 +34,7 @@ uint32_t d3d9_helper_create_texture(CpuCtx* ctx, uint32_t dev_va, uint32_t w, ui
 uint32_t d3d9_helper_create_cube_texture(CpuCtx* ctx, uint32_t dev_va, uint32_t edge, uint32_t levels, uint32_t usage, uint32_t fmt, uint32_t pool);
 void d3d9_helper_upload_dds_2d(CpuCtx* ctx, uint32_t tex_va, const uint8_t* dds, size_t dds_size);
 void d3d9_helper_upload_dds_cube(CpuCtx* ctx, uint32_t tex_va, const uint8_t* dds, size_t dds_size);
+void d3d9_helper_upload_raw_2d(CpuCtx* ctx, uint32_t tex_va, const uint8_t* pixels, size_t size);
 void d3d9_helper_set_const_f(CpuCtx* ctx, uint32_t dev_va, bool is_ps, uint32_t start_reg, const float* data, uint32_t vec4_cnt);
 
 namespace {
@@ -487,6 +488,7 @@ struct VkImageRec {
     bool          is_cube = false;
     bool          can_color_attach = false;
     bool          can_blit = false;
+    bool          can_filter_linear = true;
     // Per-(face * mip_levels + level) identity-swizzle attachment view
     std::vector<VkImageView> attach_views;
 
@@ -608,7 +610,7 @@ struct alignas(16) ShaderConstBlock {
     float    c[256 * 4];
     int32_t  ci[16 * 4];
     int32_t  cb[16 * 4]; // std140 int array stride = 16 bytes
-    float    alpha_test[4];
+    float    alpha_test[4]; // PS: alpha test params; VS: half-pixel offset (+1/vp_w, -1/vp_h, 0, 0)
 };
 
 // ---------------- Cache Keys ----------------
@@ -1221,6 +1223,7 @@ struct D3D9Device {
         rec.is_cube = is_cube;
         rec.can_color_attach = can_color;
         rec.can_blit = (opt & (VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT)) != 0;
+        rec.can_filter_linear = !is_depth && ((opt & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0);
 
         // Sampled image view (swizzled; depth-only aspect for depth-stencil textures)
         VkImageViewCreateInfo svi{}; svi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
@@ -1873,16 +1876,16 @@ struct D3D9Device {
 
     // ---- Sampler Cache ----
 
-    VkSampler get_sampler(int s) {
+    VkSampler get_sampler(int s, bool force_nearest = false) {
         SamplerKey k;
         std::memset(&k, 0, sizeof(k));
         k.addr_u = static_cast<uint8_t>(sampler_states[s][1]);
         k.addr_v = static_cast<uint8_t>(sampler_states[s][2]);
         k.addr_w = static_cast<uint8_t>(sampler_states[s][3]);
-        k.mag    = static_cast<uint8_t>(sampler_states[s][5]);
-        k.minf   = static_cast<uint8_t>(sampler_states[s][6]);
-        k.mipf   = static_cast<uint8_t>(sampler_states[s][7]);
-        k.aniso  = static_cast<uint8_t>(std::clamp(sampler_states[s][10], 1u, 16u));
+        k.mag    = force_nearest ? 1u : static_cast<uint8_t>(sampler_states[s][5]);
+        k.minf   = force_nearest ? 1u : static_cast<uint8_t>(sampler_states[s][6]);
+        k.mipf   = force_nearest ? ((sampler_states[s][7] == 0) ? 0u : 1u) : static_cast<uint8_t>(sampler_states[s][7]);
+        k.aniso  = force_nearest ? 1u : static_cast<uint8_t>(std::clamp(sampler_states[s][10], 1u, 16u));
         uint32_t bc = sampler_states[s][4];
         if (bc == 0) k.border_kind = 0;
         else if ((bc & 0x00FFFFFFu) == 0) k.border_kind = 1;
@@ -2311,10 +2314,10 @@ struct D3D9Device {
             SamplerDim dim = (ps->translated.sampler_mask & (1u << s)) ? ps->translated.sampler_dim[s]
                            : (vs->translated.sampler_mask & (1u << s)) ? vs->translated.sampler_dim[s]
                            : SamplerDim::Tex2D;
-            dkey.samplers[s] = get_sampler(s);
             dlayouts[s] = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
             if (!(smp_mask & (1u << s))) {
+                dkey.samplers[s] = get_sampler(s);
                 dkey.views[s] = (dim == SamplerDim::Cube) ? fallback_cube.sample_view : fallback_2d.sample_view;
                 continue;
             }
@@ -2334,6 +2337,7 @@ struct D3D9Device {
                 if (ds_tex == t) is_bound_rt = true;
             }
 
+            bool force_nearest = false;
             if (dim_ok && !is_bound_rt) {
                 VkImageLayout want_l = t->img.is_depth
                     ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
@@ -2345,9 +2349,11 @@ struct D3D9Device {
                 }
                 dkey.views[s] = t->img.sample_view;
                 dlayouts[s] = want_l;
+                force_nearest = !t->img.can_filter_linear;
             } else {
                 dkey.views[s] = (dim == SamplerDim::Cube) ? fallback_cube.sample_view : fallback_2d.sample_view;
             }
+            dkey.samplers[s] = get_sampler(s, force_nearest);
         }
 
         // 3) Begin (or reuse) dynamic rendering pass
@@ -2357,7 +2363,16 @@ struct D3D9Device {
         }
         VkCommandBuffer cmd = ensure_recording();
 
-        // 4) Sync alpha-test state into PS UBO
+        // 4a) Sync D3D9 half-pixel center offset into VS UBO (vs_half_pixel.xy = (+1/vp_w, -1/vp_h))
+        float hp_x =  1.0f / static_cast<float>(std::max(1, vp_w));
+        float hp_y = -1.0f / static_cast<float>(std::max(1, vp_h));
+        if (vs_consts.alpha_test[0] != hp_x || vs_consts.alpha_test[1] != hp_y) {
+            vs_consts.alpha_test[0] = hp_x;
+            vs_consts.alpha_test[1] = hp_y;
+            vs_consts_dirty = true;
+        }
+
+        // 4b) Sync alpha-test state into PS UBO
         float at_en  = render_states[15] ? 1.0f : 0.0f;
         float at_ref = static_cast<float>(render_states[24] & 0xFFu) / 255.0f;
         float at_fn  = static_cast<float>(render_states[25]);
@@ -3433,24 +3448,27 @@ void surf_GetDesc(CpuCtx* ctx) {
     ret_stdcall(ctx, 8, 0);
 }
 
+void ensure_surface_sysmem(CpuCtx* ctx, D3D9Surface* s) {
+    if (!s || s->sysmem_va) return;
+    uint32_t sz = calc_surface_bytes(s->width, s->height, s->format);
+    s->sysmem_va = get_memory().heap_alloc(std::max(sz, 64u), 16, true);
+    if (s->sysmem_va && s->parent_tex) {
+        auto* t = s->parent_tex;
+        std::lock_guard<std::mutex> lk(t->mtx);
+        uint32_t f = s->face < 6 ? s->face : 0;
+        if (s->level < t->mips[f].size() && !t->mips[f][s->level].bytes.empty()) {
+            const auto& src = t->mips[f][s->level].bytes;
+            std::memcpy(ctx->mem + s->sysmem_va, src.data(), std::min<size_t>(sz, src.size()));
+        }
+    }
+}
+
 void surf_LockRect(CpuCtx* ctx) {
     auto* s = com_get<D3D9Surface>(ctx, arg32(ctx, 0));
     uint32_t lr_va = arg32(ctx, 1);
     uint32_t rect_va = arg32(ctx, 2);
     if (s && lr_va) {
-        if (!s->sysmem_va) {
-            uint32_t sz = calc_surface_bytes(s->width, s->height, s->format);
-            s->sysmem_va = get_memory().heap_alloc(std::max(sz, 64u), 16, true);
-            if (s->sysmem_va && s->parent_tex) {
-                auto* t = s->parent_tex;
-                std::lock_guard<std::mutex> lk(t->mtx);
-                uint32_t f = s->face < 6 ? s->face : 0;
-                if (s->level < t->mips[f].size() && !t->mips[f][s->level].bytes.empty()) {
-                    const auto& src = t->mips[f][s->level].bytes;
-                    std::memcpy(ctx->mem + s->sysmem_va, src.data(), std::min<size_t>(sz, src.size()));
-                }
-            }
-        }
+        ensure_surface_sysmem(ctx, s);
         uint32_t off = 0;
         if (rect_va) {
             uint32_t left = rd32(ctx->mem, rect_va + 0);
@@ -3532,9 +3550,7 @@ void tex_LockRect(CpuCtx* ctx) {
     if (t && lr_va) {
         uint32_t sva = tex_ensure_surface(t, self, lvl);
         auto* s = com_get<D3D9Surface>(ctx, sva);
-        if (!s->sysmem_va) {
-            s->sysmem_va = get_memory().heap_alloc(std::max(calc_surface_bytes(s->width, s->height, s->format), 64u), 16, true);
-        }
+        ensure_surface_sysmem(ctx, s);
         uint32_t off = 0;
         if (rect_va) {
             uint32_t left = rd32(ctx->mem, rect_va + 0);
@@ -3575,9 +3591,7 @@ void cubetex_LockRect(CpuCtx* ctx) {
     if (t && lr) {
         uint32_t sva = cubetex_ensure_surface(t, self, face, lvl);
         auto* s = com_get<D3D9Surface>(ctx, sva);
-        if (!s->sysmem_va) {
-            s->sysmem_va = get_memory().heap_alloc(std::max(calc_surface_bytes(s->width, s->height, s->format), 64u), 16, true);
-        }
+        ensure_surface_sysmem(ctx, s);
         wr32(ctx->mem, lr + 0, s->pitch);
         wr32(ctx->mem, lr + 4, s->sysmem_va);
     }
@@ -5205,6 +5219,21 @@ void d3d9_helper_upload_dds_cube(CpuCtx* ctx, uint32_t tex_va, const uint8_t* dd
             off += need;
         }
     }
+    t->dirty = true;
+}
+
+void d3d9_helper_upload_raw_2d(CpuCtx* ctx, uint32_t tex_va, const uint8_t* pixels, size_t size) {
+    auto* t = com_get<D3D9Texture>(ctx, tex_va);
+    if (!t || !pixels || size == 0) return;
+    std::lock_guard<std::mutex> lk(t->mtx);
+    uint32_t need = calc_surface_bytes(t->width, t->height, t->format);
+    if (size < need) return;
+    if (t->mips[0].empty()) t->mips[0].resize(std::max(1u, t->levels));
+    auto& m = t->mips[0][0];
+    m.width = t->width;
+    m.height = t->height;
+    m.bytes.assign(pixels, pixels + need);
+    m.dirty = true;
     t->dirty = true;
 }
 
