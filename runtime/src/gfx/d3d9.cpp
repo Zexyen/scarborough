@@ -2575,7 +2575,17 @@ struct D3D9Device {
         std::memcpy(&depth_bias, &render_states[195], 4);
         if (slope_bias != 0.0f || depth_bias != 0.0f) {
             vkCmdSetDepthBiasEnable(cmd, VK_TRUE);
-            vkCmdSetDepthBias(cmd, depth_bias * 16777216.0f, 0.0f, slope_bias);
+            // D3D9's D3DRS_DEPTHBIAS is a depth value, not a multiple of the
+            // rasterizer's minimum resolvable difference r, so converting it
+            // for Vulkan's constant factor means multiplying by 1/r. r depends
+            // on the depth format, and NVIDIA halves it for UNORM formats
+            // unless depthBiasExact is in force (see DXVK's
+            // GetDepthBufferRValue, zlib).
+            const float bias_scale =
+                (depth_stencil_fmt == VK_FORMAT_D24_UNORM_S8_UINT && phys_props.vendorID != 0x10de)
+                    ? 16777216.0f   // 2^24: D24S8 on non-NVIDIA
+                    : 8388608.0f;   // 2^23: D32F anywhere, D24S8 on NVIDIA
+            vkCmdSetDepthBias(cmd, depth_bias * bias_scale, 0.0f, slope_bias);
         } else {
             vkCmdSetDepthBiasEnable(cmd, VK_FALSE);
         }
