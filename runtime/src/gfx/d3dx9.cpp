@@ -17,6 +17,7 @@ uint32_t d3d9_helper_create_texture(CpuCtx* ctx, uint32_t dev_va, uint32_t w, ui
 uint32_t d3d9_helper_create_cube_texture(CpuCtx* ctx, uint32_t dev_va, uint32_t edge, uint32_t levels, uint32_t usage, uint32_t fmt, uint32_t pool);
 void d3d9_helper_upload_dds_2d(CpuCtx* ctx, uint32_t tex_va, const uint8_t* dds, size_t dds_size);
 void d3d9_helper_upload_dds_cube(CpuCtx* ctx, uint32_t tex_va, const uint8_t* dds, size_t dds_size);
+void d3d9_helper_upload_raw_2d(CpuCtx* ctx, uint32_t tex_va, const uint8_t* pixels, size_t size);
 void d3d9_helper_set_const_f(CpuCtx* ctx, uint32_t dev_va, bool is_ps, uint32_t start_reg, const float* data, uint32_t vec4_cnt);
 
 namespace {
@@ -734,19 +735,139 @@ void parse_dds_dims(const uint8_t* data, size_t sz, uint32_t& w, uint32_t& h, ui
     }
 }
 
+bool decode_tga_bgra(const uint8_t* data, size_t sz, uint32_t& out_w, uint32_t& out_h, std::vector<uint8_t>& out_bgra) {
+    if (!data || sz < 18) return false;
+    uint8_t id_len = data[0];
+    uint8_t cmap_type = data[1];
+    uint8_t img_type = data[2];
+    if (cmap_type != 0) return false;
+    bool is_rle = (img_type == 10 || img_type == 11);
+    bool is_gray = (img_type == 3 || img_type == 11);
+    bool is_truecolor = (img_type == 2 || img_type == 10);
+    if (!is_gray && !is_truecolor) return false;
+
+    uint16_t w = 0, h = 0;
+    std::memcpy(&w, data + 12, 2);
+    std::memcpy(&h, data + 14, 2);
+    uint8_t bpp = data[16];
+    uint8_t desc = data[17];
+    if (w == 0 || h == 0 || w > 16384 || h > 16384) return false;
+    if (is_gray && bpp != 8) return false;
+    if (is_truecolor && bpp != 16 && bpp != 24 && bpp != 32) return false;
+
+    size_t bpp_bytes = bpp / 8;
+    size_t pos = 18u + id_len;
+    if (pos >= sz) return false;
+
+    size_t total_px = static_cast<size_t>(w) * static_cast<size_t>(h);
+    std::vector<uint8_t> raw(total_px * 4);
+    auto read_px = [&](size_t src_off, uint8_t* dst) {
+        if (bpp == 8) {
+            uint8_t v = data[src_off];
+            dst[0] = v; dst[1] = v; dst[2] = v; dst[3] = 255;
+        } else if (bpp == 16) {
+            uint16_t v = 0;
+            std::memcpy(&v, data + src_off, 2);
+            dst[0] = static_cast<uint8_t>(((v >> 0) & 31) * 255 / 31);
+            dst[1] = static_cast<uint8_t>(((v >> 5) & 31) * 255 / 31);
+            dst[2] = static_cast<uint8_t>(((v >> 10) & 31) * 255 / 31);
+            dst[3] = (v & 0x8000u) ? 255 : 0;
+        } else if (bpp == 24) {
+            dst[0] = data[src_off + 0];
+            dst[1] = data[src_off + 1];
+            dst[2] = data[src_off + 2];
+            dst[3] = 255;
+        } else {
+            dst[0] = data[src_off + 0];
+            dst[1] = data[src_off + 1];
+            dst[2] = data[src_off + 2];
+            dst[3] = data[src_off + 3];
+        }
+    };
+
+    if (!is_rle) {
+        if (pos + total_px * bpp_bytes > sz) return false;
+        for (size_t i = 0; i < total_px; ++i) {
+            read_px(pos + i * bpp_bytes, raw.data() + i * 4);
+        }
+    } else {
+        size_t px_idx = 0;
+        while (px_idx < total_px) {
+            if (pos >= sz) return false;
+            uint8_t hdr = data[pos++];
+            size_t count = static_cast<size_t>(hdr & 0x7Fu) + 1u;
+            if (px_idx + count > total_px) return false;
+            if (hdr & 0x80u) {
+                if (pos + bpp_bytes > sz) return false;
+                uint8_t px[4];
+                read_px(pos, px);
+                pos += bpp_bytes;
+                for (size_t k = 0; k < count; ++k) {
+                    std::memcpy(raw.data() + (px_idx + k) * 4, px, 4);
+                }
+            } else {
+                if (pos + count * bpp_bytes > sz) return false;
+                for (size_t k = 0; k < count; ++k) {
+                    read_px(pos + k * bpp_bytes, raw.data() + (px_idx + k) * 4);
+                }
+                pos += count * bpp_bytes;
+            }
+            px_idx += count;
+        }
+    }
+
+    bool top_down = (desc & 0x20u) != 0;
+    bool right_to_left = (desc & 0x10u) != 0;
+    out_bgra.resize(total_px * 4);
+    for (uint32_t y = 0; y < h; ++y) {
+        uint32_t dst_y = top_down ? y : (h - 1u - y);
+        for (uint32_t x = 0; x < w; ++x) {
+            uint32_t dst_x = right_to_left ? (w - 1u - x) : x;
+            std::memcpy(out_bgra.data() + (static_cast<size_t>(dst_y) * w + dst_x) * 4,
+                        raw.data() + (static_cast<size_t>(y) * w + x) * 4, 4);
+        }
+    }
+    out_w = w;
+    out_h = h;
+    return true;
+}
+
 void d3dx_CreateTextureFromFileInMemoryEx(CpuCtx* ctx) {
     uint32_t dev = arg32(ctx, 0), data_va = arg32(ctx, 1), data_sz = arg32(ctx, 2);
     uint32_t w = arg32(ctx, 3), h = arg32(ctx, 4), lvl = arg32(ctx, 5);
     uint32_t usage = arg32(ctx, 6), fmt = arg32(ctx, 7), pool = arg32(ctx, 8);
     uint32_t info_va = arg32(ctx, 12), out = arg32(ctx, 14);
-    const uint8_t* dds = data_va ? (ctx->mem + data_va) : nullptr;
-    uint32_t dw = (w == 0 || w == 0xFFFFFFFFu) ? 64 : w;
-    uint32_t dh = (h == 0 || h == 0xFFFFFFFFu) ? 64 : h;
-    uint32_t dm = (lvl == 0 || lvl == 0xFFFFFFFFu) ? 1 : lvl;
-    uint32_t df = (fmt == 0 || fmt == 0xFFFFFFFFu) ? 21 : fmt;
-    if (dds && data_sz >= 128) parse_dds_dims(dds, data_sz, dw, dh, dm, df);
+    const uint8_t* src = data_va ? (ctx->mem + data_va) : nullptr;
+    auto is_d3dx_default = [](uint32_t v) { return v == 0 || v == 0xFFFFFFFFu || v == 0xFFFFFFFEu; };
+    uint32_t dw = is_d3dx_default(w) ? 64 : w;
+    uint32_t dh = is_d3dx_default(h) ? 64 : h;
+    uint32_t dm = is_d3dx_default(lvl) ? 1 : lvl;
+    uint32_t df = is_d3dx_default(fmt) ? 21 : fmt;
+    uint32_t iff = 4; // D3DXIFF_DDS
+
+    bool is_dds = src && data_sz >= 128 && std::memcmp(src, "DDS ", 4) == 0;
+    bool is_tga = false;
+    std::vector<uint8_t> tga_bgra;
+    if (is_dds) {
+        parse_dds_dims(src, data_sz, dw, dh, dm, df);
+    } else if (src && data_sz >= 18) {
+        uint32_t tw = 0, th = 0;
+        if (decode_tga_bgra(src, data_sz, tw, th, tga_bgra)) {
+            is_tga = true;
+            if (is_d3dx_default(w)) dw = tw;
+            if (is_d3dx_default(h)) dh = th;
+            if (is_d3dx_default(lvl)) dm = 1;
+            df = 21; // D3DFMT_A8R8G8B8
+            iff = 3; // D3DXIFF_TGA
+        }
+    }
+
     uint32_t tex = d3d9_helper_create_texture(ctx, dev, dw, dh, dm, usage, df, pool);
-    if (tex && dds) d3d9_helper_upload_dds_2d(ctx, tex, dds, data_sz);
+    if (tex && is_dds) {
+        d3d9_helper_upload_dds_2d(ctx, tex, src, data_sz);
+    } else if (tex && is_tga && !tga_bgra.empty()) {
+        d3d9_helper_upload_raw_2d(ctx, tex, tga_bgra.data(), tga_bgra.size());
+    }
     if (info_va) {
         wr32(ctx->mem, info_va + 0, dw);
         wr32(ctx->mem, info_va + 4, dh);
@@ -754,7 +875,7 @@ void d3dx_CreateTextureFromFileInMemoryEx(CpuCtx* ctx) {
         wr32(ctx->mem, info_va + 12, dm);
         wr32(ctx->mem, info_va + 16, df);
         wr32(ctx->mem, info_va + 20, 3); // D3DRTYPE_TEXTURE
-        wr32(ctx->mem, info_va + 24, 4); // D3DXIFF_DDS
+        wr32(ctx->mem, info_va + 24, iff);
     }
     if (out) wr32(ctx->mem, out, tex);
     ret_stdcall(ctx, 60, tex ? 0u : 0x8007000Eu);
