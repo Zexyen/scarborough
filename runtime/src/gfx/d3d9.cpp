@@ -720,6 +720,12 @@ struct FrameData {
     SlabAlloc       upload_alloc{};
     VkDeviceSize    upload_pos = 0;
 
+    // Last GetRenderTargetData copy recorded in this slot, readable once the slot is reused
+    VkBuffer        readback_buf = VK_NULL_HANDLE;
+    SlabAlloc       readback_alloc{};
+    uint32_t        readback_w = 0;
+    uint32_t        readback_h = 0;
+
     // Per-frame descriptor pool(s) + descriptor set cache
     std::vector<VkDescriptorPool> desc_pools;
     uint32_t                      cur_pool_idx = 0;
@@ -3956,6 +3962,54 @@ void dev_UpdateTexture(CpuCtx* ctx) {
     ret_stdcall(ctx, 12, 0);
 }
 
+// The game shrinks the scene to 8x8 and reads it back every frame to set its exposure, so a stub that
+// leaves the destination black makes bright scenes far too bright. The copy is queued in this frame's
+// commands and the caller gets what the same frame slot read MAX_FRAMES frames ago: waiting for the GPU
+// here, as D3D9 does, stalls the game at a point where it is sensitive to time.
+// shortcut: one size per frame slot and only same-size 32-bit BGRA surfaces, extend if a caller needs more.
+void dev_GetRenderTargetData(CpuCtx* ctx) {
+    auto* dev = com_get<D3D9Device>(ctx, arg32(ctx, 0));
+    auto* src = com_get<D3D9Surface>(ctx, arg32(ctx, 1));
+    auto* dst = com_get<D3D9Surface>(ctx, arg32(ctx, 2));
+    auto is_bgra32 = [](uint32_t fmt) { return fmt == 21 || fmt == 22; };
+    if (dev && dev->vk_ready && src && dst && is_bgra32(src->format) && is_bgra32(dst->format)) {
+        std::lock_guard<std::mutex> lk(dev->cmd_mtx);
+        VkImageRec* rec = dev->get_surface_image(src);
+        uint32_t w = rec ? std::max(1u, rec->width >> src->level) : 0;
+        uint32_t h = rec ? std::max(1u, rec->height >> src->level) : 0;
+        ensure_surface_sysmem(ctx, dst);
+        if (rec && rec->image && !rec->is_depth && w == dst->width && h == dst->height && dst->sysmem_va) {
+            VkCommandBuffer cmd = dev->ensure_recording(); // also waits for this slot's last commands
+            FrameData& f = dev->frames[dev->frame_idx];
+            if (f.readback_buf && f.readback_w == w && f.readback_h == h && f.readback_alloc.mapped) {
+                uint32_t pitch = dst->pitch ? dst->pitch : w * 4u;
+                for (uint32_t y = 0; y < h; ++y)
+                    std::memcpy(ctx->mem + dst->sysmem_va + y * pitch,
+                                f.readback_alloc.mapped + static_cast<size_t>(y) * w * 4u, w * 4u);
+            } else {
+                dev->enqueue_destroy_buffer(f.readback_buf, f.readback_alloc);
+                f.readback_buf = VK_NULL_HANDLE;
+                f.readback_alloc = SlabAlloc{};
+                if (dev->create_buffer(static_cast<VkDeviceSize>(w) * h * 4u, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                       f.readback_buf, f.readback_alloc)) {
+                    f.readback_w = w;
+                    f.readback_h = h;
+                }
+            }
+            if (f.readback_buf) {
+                dev->end_render_pass();
+                dev->transition_image(cmd, *rec, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                VkBufferImageCopy cp{};
+                cp.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, src->level, src->face, 1 };
+                cp.imageExtent = { w, h, 1 };
+                vkCmdCopyImageToBuffer(cmd, rec->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, f.readback_buf, 1, &cp);
+            }
+        }
+    }
+    ret_stdcall(ctx, 12, 0);
+}
+
 void dev_StretchRect(CpuCtx* ctx) {
     auto* dev = com_get<D3D9Device>(ctx, arg32(ctx, 0));
     auto* src = com_get<D3D9Surface>(ctx, arg32(ctx, 1));
@@ -5014,7 +5068,7 @@ void init_d3d9_vtables() {
         /* 29 */ { "CreateDepthStencilSurface", &dev_CreateDepthStencilSurface },
         /* 30 */ { "UpdateSurface", &dev_UpdateSurface },
         /* 31 */ { "UpdateTexture", &dev_UpdateTexture },
-        /* 32 */ { "GetRenderTargetData", &d3d_ok<12, 0> },
+        /* 32 */ { "GetRenderTargetData", &dev_GetRenderTargetData },
         /* 33 */ { "GetFrontBufferData", &d3d_ok<12, 0> },
         /* 34 */ { "StretchRect", &dev_StretchRect },
         /* 35 */ { "ColorFill", &dev_ColorFill },
