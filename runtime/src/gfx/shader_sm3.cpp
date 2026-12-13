@@ -701,6 +701,7 @@ TranslatedShader translate_d3d9_shader_to_spirv(const uint32_t* tokens) {
         glsl << "  ivec4 vs_ci[16];\n";
         glsl << "  int vs_cb[16];\n";
         glsl << "  vec4 vs_half_pixel;\n"; // xy = (+1/vp_w, -1/vp_h) for D3D9 half-pixel center offset
+        glsl << "  vec4 vs_clip_plane;\n"; // D3D9 user clip plane 0 in clip space, all zero when disabled
         glsl << "};\n";
     } else {
         glsl << "layout(std140, set = 0, binding = 1) uniform PSConsts {\n";
@@ -751,6 +752,11 @@ TranslatedShader translate_d3d9_shader_to_spirv(const uint32_t* tokens) {
             glsl << "  for (int k = 0; k < 8; ++k) v_sem[k] = oOut[k];\n";
             glsl << "  v_sem[14] = oFog;\n";
         }
+        // D3D9 user clip plane 0 (SetClipPlane + D3DRS_CLIPPLANEENABLE): with a vertex shader the plane is in
+        // clip space and tested against the shader's output position. The game's mirrors rely on it to cut
+        // away what lies behind the mirror. A zero plane gives distance 0, which clips nothing.
+        // shortcut: assumes the shaderClipDistance device feature, add a no-clip variant if a GPU lacks it
+        glsl << "  gl_ClipDistance[0] = dot(gl_Position, vs_clip_plane);\n";
         // D3D9 pixel centers are at integer coordinates (0..W-1, 0..H-1) while Vulkan's are at
         // (0.5..W-0.5, 0.5..H-0.5). Shift clip-space XY by (+1/vp_w, -1/vp_h) * w before clipping
         // (matching DXVK) so fullscreen quads cover the last row/column (e.g. 32x32 cubemap faces).
