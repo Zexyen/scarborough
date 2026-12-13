@@ -810,6 +810,9 @@ TranslatedShader translate_d3d9_shader_to_spirv(const uint32_t* tokens) {
         // Vulkan gl_FragCoord.y is already 0.5 at top of image (matches D3D9 vPos)!
         if (color_out_mask == 0) color_out_mask = 1u;
         glsl << "layout(location = 0) in vec4 v_sem[16];\n";
+        // Set per pipeline for point lists drawn with D3DRS_POINTSPRITEENABLE. The game's slow motion rain
+        // droplets (espshadermultiparticlewater) write a constant TEXCOORD0 and need the sprite coordinate.
+        glsl << "layout(constant_id = 0) const bool ps_point_sprite = false;\n";
         for (uint32_t k = 0; k < 4; ++k) {
             if (color_out_mask & (1u << k)) {
                 glsl << "layout(location = " << k << ") out vec4 frag_color" << k << ";\n";
@@ -829,10 +832,15 @@ TranslatedShader translate_d3d9_shader_to_spirv(const uint32_t* tokens) {
             for (const auto& id : out.inputs) {
                 int slot = canonical_varying_slot(id.usage, id.usage_index);
                 glsl << "  v_in[" << static_cast<int>(id.reg) << "] = v_sem[" << slot << "];\n";
+                // Only TEXCOORD0: the droplet shader reads its screen position and strength from TEXCOORD1,
+                // and replacing TEXCOORD0 alone matches the console look.
+                if (id.usage == 5 && id.usage_index == 0)
+                    glsl << "  if (ps_point_sprite) v_in[" << static_cast<int>(id.reg) << "] = vec4(gl_PointCoord, 0.0, 1.0);\n";
             }
         } else {
             // SM2 defaults: v0/v1 = COLOR0/1, t0..t7 = TEXCOORD0..7
             glsl << "  v_in[0] = v_sem[10]; v_in[1] = v_sem[11];\n";
+            glsl << "  if (ps_point_sprite) v_tex[0] = vec4(gl_PointCoord, 0.0, 1.0);\n";
         }
         glsl << "  vec4 oC[4]; for (int k = 0; k < 4; ++k) oC[k] = vec4(0.0);\n";
         glsl << "  vec4 oDepth = vec4(gl_FragCoord.z);\n";
