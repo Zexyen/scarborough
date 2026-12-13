@@ -421,8 +421,8 @@ void ctab_GetSamplerIndex(CpuCtx* ctx) {
     auto rc = ctab_resolve(ctx, ct, handle);
     uint32_t res = 0xFFFFFFFFu;
     if (rc.desc && rc.desc->reg_set == 3) {
-        uint32_t idx = static_cast<uint32_t>(rc.desc->reg_idx) + rc.reg_offset;
-        res = ct->is_ps ? idx : (257u + idx);
+        // the register number for vertex shaders too: callers add D3DVERTEXTEXTURESAMPLER0 themselves (issue 30)
+        res = static_cast<uint32_t>(rc.desc->reg_idx) + rc.reg_offset;
     }
     if (std::getenv("SCARBOROUGH_TRACE_CTAB") && res == 0xFFFFFFFFu) {
         static int n = 0;

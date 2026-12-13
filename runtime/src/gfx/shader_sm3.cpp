@@ -687,7 +687,9 @@ TranslatedShader translate_d3d9_shader_to_spirv(const uint32_t* tokens) {
             const char* stype = "sampler2D";
             if (out.sampler_dim[sidx] == SamplerDim::Cube) stype = "samplerCube";
             else if (out.sampler_dim[sidx] == SamplerDim::Tex3D) stype = "sampler3D";
-            g << "layout(set = 0, binding = " << (2u + sidx) << ") uniform " << stype << " u_tex_" << sidx << ";\n";
+            // vertex samplers s0..s3 (D3DVERTEXTEXTURESAMPLER0..3) have their own bindings 18..21
+            uint32_t binding = is_ps ? (2u + sidx) : (18u + (sidx & 3u));
+            g << "layout(set = 0, binding = " << binding << ") uniform " << stype << " u_tex_" << sidx << ";\n";
         }
     };
 
