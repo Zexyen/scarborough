@@ -644,6 +644,31 @@ bool has_bundled_tools(const fs::path& root) {
     return fs::exists(root / "build" / kRecompName, ec) && fs::exists(root / "deps" / "llvm" / "bin" / kBundledClang, ec);
 }
 
+// The Scarborough version that built a release folder's game library (build/game.version), empty if none recorded:
+// a folder built before v0.7.0, or a newer release extracted over an older one.
+const char* const kGameVersionFile = "game.version";
+
+std::string built_game_version(const fs::path& root) {
+    std::ifstream f(root / "build" / kGameVersionFile);
+    std::string v;
+    std::getline(f, v);
+    while (!v.empty() && (v.back() == '\r' || v.back() == ' ')) v.pop_back();
+    return v;
+}
+
+// A game library another version built is out of date: it was lifted by that version's lifter and compiled against
+// that version's runtime, so it has to be built again before it can be played.
+bool game_lib_outdated(const fs::path& root) {
+    std::error_code ec;
+    return has_bundled_tools(root) && fs::exists(root / "build" / kGameLib, ec) &&
+           built_game_version(root) != SCARBOROUGH_VERSION;
+}
+
+bool game_is_playable(const fs::path& root, const fs::path& game_bin) {
+    std::error_code ec;
+    return fs::exists(game_bin, ec) && !game_lib_outdated(root);
+}
+
 fs::path find_game_binary(const fs::path& root) {
     std::error_code ec;
     // the prebuilt runtime alone is not a built game: report the missing game library
@@ -1005,6 +1030,11 @@ void run_patch_pipeline(const fs::path& root, const std::string& game_dir, Build
     save_saved_game_dir(game_dir);
     st.push_log("[check] " + val.exe_msg);
     st.push_log("[check] " + val.data_msg);
+    if (game_lib_outdated(root)) {
+        std::string old = built_game_version(root);
+        st.push_log("[update] The game was built by " + (old.empty() ? std::string("an earlier version") : "Scarborough " + old) +
+                    ", building it again for Scarborough " SCARBOROUGH_VERSION);
+    }
     set_stage(1, 0.12f, "BUILDING LIFTER", "cargo --release");
 
     // Stage II: Build Rust static recompiler
@@ -1088,6 +1118,14 @@ void run_patch_pipeline(const fs::path& root, const std::string& game_dir, Build
     }
 
     fs::path built_bin = find_game_binary(root);
+    if (bundled) {
+        // only now, so a failed or cancelled update leaves the old game library marked out of date
+        std::ofstream vf(root / "build" / kGameVersionFile, std::ios::trunc);
+        vf << SCARBOROUGH_VERSION << "\n";
+        vf.close();
+        if (!vf) st.push_log("[warn] Could not write build/" + std::string(kGameVersionFile) +
+                             ": the launcher will build the game again next time");
+    }
     st.push_log("[done] Native binary built: " + built_bin.filename().string());
     st.push_log("[done] Ready to play! Press F1 or Tab in Options for Scarborough settings.");
     {
@@ -1269,7 +1307,7 @@ int main(int argc, char** argv) {
     // State initialization
     std::string game_dir = detect_steam_bayonetta_dir();
     ValidationResult val = validate_setup(game_dir, root);
-    bool game_is_built = fs::exists(game_bin);
+    bool game_is_built = game_is_playable(root, game_bin);
 
     Screen screen = (game_is_built && val.exe_ok && val.data_ok) ? Screen::Title : Screen::Setup;
     int title_idx = 0; // 0=PLAY, 1=PATCH / REBUILD, 2=QUIT
@@ -1308,6 +1346,9 @@ int main(int argc, char** argv) {
         screen = Screen::Build;
         build_thread = std::thread(run_patch_pipeline, root, game_dir, std::ref(build_st));
     };
+
+    // after an update (a newer release over this folder) the game is built again for it straight away
+    if (shot_screen.empty() && game_lib_outdated(root) && val.can_build()) start_build();
 
     const char* title_labels[3] = { "PLAY", "PATCH / REBUILD", "QUIT" };
     const char* title_descs[3]  = {
@@ -1374,7 +1415,7 @@ int main(int argc, char** argv) {
                         Rect r{ 340.0f, 344.0f + i * 76.0f, 600.0f, 62.0f };
                         if (hit(r, mx, my)) {
                             title_idx = i;
-                            if (i == 0 && fs::exists(game_bin)) {
+                            if (i == 0 && game_is_built) {
                                 launch_game_detached(game_bin, game_dir);
                                 running = false;
                             } else if (i == 1) {
@@ -1392,7 +1433,7 @@ int main(int argc, char** argv) {
                     } else if (hit(r_build, mx, my) && val.can_build()) {
                         start_build();
                     } else if (hit(r_back, mx, my)) {
-                        if (fs::exists(game_bin)) screen = Screen::Title;
+                        if (game_is_built) screen = Screen::Title;
                         else running = false;
                     }
                 } else if (screen == Screen::Build) {
@@ -1407,7 +1448,7 @@ int main(int argc, char** argv) {
                         running = false;
                     } else if (fin && hit(r_to_title, mx, my)) {
                         game_bin = find_game_binary(root);
-                        game_is_built = fs::exists(game_bin);
+                        game_is_built = game_is_playable(root, game_bin);
                         screen = game_is_built ? Screen::Title : Screen::Setup;
                     }
                 }
@@ -1417,7 +1458,7 @@ int main(int argc, char** argv) {
                     if (sc == SDL_SCANCODE_DOWN || sc == SDL_SCANCODE_S) title_idx = (title_idx + 1) % 3;
                     else if (sc == SDL_SCANCODE_UP || sc == SDL_SCANCODE_W) title_idx = (title_idx + 2) % 3;
                     else if (sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_SPACE) {
-                        if (title_idx == 0 && fs::exists(game_bin)) {
+                        if (title_idx == 0 && game_is_built) {
                             launch_game_detached(game_bin, game_dir);
                             running = false;
                         } else if (title_idx == 1) {
@@ -1431,7 +1472,7 @@ int main(int argc, char** argv) {
                     }
                 } else if (screen == Screen::Setup) {
                     if (sc == SDL_SCANCODE_ESCAPE) {
-                        if (fs::exists(game_bin)) screen = Screen::Title;
+                        if (game_is_built) screen = Screen::Title;
                         else running = false;
                     } else if (sc == SDL_SCANCODE_RETURN && val.can_build()) {
                         start_build();
@@ -1448,7 +1489,7 @@ int main(int argc, char** argv) {
                         running = false;
                     } else if (sc == SDL_SCANCODE_ESCAPE && fin) {
                         game_bin = find_game_binary(root);
-                        game_is_built = fs::exists(game_bin);
+                        game_is_built = game_is_playable(root, game_bin);
                         screen = game_is_built ? Screen::Title : Screen::Setup;
                     }
                 }
