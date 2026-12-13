@@ -675,6 +675,7 @@ struct PipelineKey {
     uint8_t  color_count = 0;
     VkFormat ds_fmt = VK_FORMAT_UNDEFINED;
     uint8_t  topo_class = 2; // 0=POINT, 1=LINE, 2=TRIANGLE
+    uint8_t  point_sprite = 0; // point list drawn with D3DRS_POINTSPRITEENABLE: PS spec constant 0
     uint8_t  blend_en = 0;
     uint8_t  src_c = 2, dst_c = 1, op_c = 1;
     uint8_t  src_a = 2, dst_a = 1, op_a = 1;
@@ -2016,6 +2017,10 @@ struct D3D9Device {
         stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
         stages[1].module = ps->vk_module;
         stages[1].pName = "main";
+        const VkBool32 point_sprite = key.point_sprite ? VK_TRUE : VK_FALSE;
+        const VkSpecializationMapEntry ps_spec_entry{ 0, 0, sizeof(VkBool32) };
+        const VkSpecializationInfo ps_spec{ 1, &ps_spec_entry, sizeof(point_sprite), &point_sprite };
+        stages[1].pSpecializationInfo = &ps_spec;
 
         VkVertexInputBindingDescription vbinds[17]{};
         for (uint8_t i = 0; i < key.num_bindings; ++i) {
@@ -2463,6 +2468,7 @@ struct D3D9Device {
             if (rec && rec->is_depth) pkey.ds_fmt = rec->vk_fmt;
         }
         pkey.topo_class = topo_class;
+        pkey.point_sprite = (topo_class == 0 && render_states[156] /*D3DRS_POINTSPRITEENABLE*/) ? 1 : 0;
         pkey.blend_en = render_states[27] ? 1 : 0;
         if (pkey.blend_en) {
             pkey.src_c = static_cast<uint8_t>(render_states[19]);
