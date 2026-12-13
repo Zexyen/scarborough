@@ -2390,7 +2390,16 @@ struct D3D9Device {
             f.ubo_vs_pushed = true;
         }
         if (ps_consts_dirty || !f.ubo_ps_pushed) {
+            // The game gives its pixel shaders the screen size in c194 and steps blur and shadow filter taps
+            // by N / c194, a fixed pixel count tuned for 720p: depth of field and soft shadows fade as the
+            // resolution rises (the Steam release does too). Report the 720p-equivalent size so the taps span
+            // the same part of the picture at any resolution. No shader uses c194 for anything but tap offsets.
+            float* ps_size = &ps_consts.c[194 * 4];
+            const float sw = ps_size[0], sh = ps_size[1];
+            const bool fix_taps = sh > 720.0f && sw == static_cast<float>(width) && sh == static_cast<float>(height);
+            if (fix_taps) { ps_size[0] = sw * 720.0f / sh; ps_size[1] = 720.0f; }
             f.cur_ps_ubo_off = push_ubo_slot(ps_consts);
+            if (fix_taps) { ps_size[0] = sw; ps_size[1] = sh; }
             ps_consts_dirty = false;
             f.ubo_ps_pushed = true;
         }
