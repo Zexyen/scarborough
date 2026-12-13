@@ -194,16 +194,30 @@ fn try_extract_jump_table(
 
     let mut max_entries: Option<usize> = None;
     let mut byte_idx_table: Option<u32> = None;
+    let mut via_byte_table = false;
 
     for pi in prev_instrs.iter().rev().take(12) {
         if pi.mnemonic() == Mnemonic::Movzx
             && pi.op0_kind() == OpKind::Register
             && pi.op0_register() == idx_reg
             && pi.op1_kind() == OpKind::Memory
-            && pi.memory_base() == Register::None
             && pi.memory_index_scale() == 1
         {
-            byte_idx_table = Some(pi.memory_displacement32());
+            // shortcut: `[reg+disp32]` decodes with reg as the base, so byte_idx_table stays None for
+            // it and the table is bounded by the cmp alone. Upgrade if a jump table is ever over-read.
+            via_byte_table = true;
+            if pi.memory_base() == Register::None {
+                byte_idx_table = Some(pi.memory_displacement32());
+            }
+        }
+        // `cmp idx, reg` is this switch's bound and its value is unknown: an older cmp belongs to other code
+        if pi.mnemonic() == Mnemonic::Cmp
+            && !via_byte_table
+            && pi.op0_kind() == OpKind::Register
+            && pi.op0_register() == idx_reg
+            && pi.op1_kind() == OpKind::Register
+        {
+            break;
         }
         if pi.mnemonic() == Mnemonic::Cmp
             && matches!(
@@ -265,7 +279,8 @@ fn try_extract_jump_table(
         targets.push(tgt);
     }
 
-    if targets.len() >= 2 {
+    // A byte index table can map every case to one target (issue 30: 0x00c38cca)
+    if targets.len() >= 2 || (via_byte_table && max_entries.is_some() && !targets.is_empty()) {
         Some(JumpTable {
             jmp_va,
             table_va: disp,
