@@ -633,9 +633,13 @@ struct SamplerKeyHash {
     }
 };
 
+// Slots 0..15: pixel samplers (bindings 2..17). Slots 16..19: vertex samplers 0..3 (bindings 18..21).
+constexpr int kDescImageSlots = 20;
+constexpr int kVtxSlot0 = 16;
+
 struct DescSetKey {
-    VkImageView views[16] = {};
-    VkSampler   samplers[16] = {};
+    VkImageView views[kDescImageSlots] = {};
+    VkSampler   samplers[kDescImageSlots] = {};
     bool operator==(const DescSetKey& o) const {
         return std::memcmp(this, &o, sizeof(DescSetKey)) == 0;
     }
@@ -643,7 +647,7 @@ struct DescSetKey {
 struct DescSetKeyHash {
     size_t operator()(const DescSetKey& k) const {
         uint64_t h = 0x517cc1b727220a95ull;
-        for (int i = 0; i < 16; ++i) {
+        for (int i = 0; i < kDescImageSlots; ++i) {
             h = hash_combine(h, reinterpret_cast<uint64_t>(k.views[i]));
             h = hash_combine(h, reinterpret_cast<uint64_t>(k.samplers[i]));
         }
@@ -861,6 +865,7 @@ struct D3D9Device {
 
     uint32_t render_states[256] = {};
     uint32_t sampler_states[16][16] = {};
+    uint32_t vtx_sampler_states[4][16] = {}; // D3DVERTEXTEXTURESAMPLER0..3 (stages 257..260)
     int32_t  vp_x = 0, vp_y = 0, vp_w = 1280, vp_h = 720;
     float    vp_minz = 0.0f, vp_maxz = 1.0f;
     int32_t  scissor[4] = { 0, 0, 1280, 720 };
@@ -913,6 +918,12 @@ struct D3D9Device {
             sampler_states[s][6] = 2;  // MINFILTER = LINEAR
             sampler_states[s][7] = 2;  // MIPFILTER = LINEAR
             sampler_states[s][10] = 1; // MAXANISOTROPY
+        }
+        for (int s = 0; s < 4; ++s) { // D3D9 defaults: WRAP, POINT/POINT, no mips
+            vtx_sampler_states[s][1] = vtx_sampler_states[s][2] = vtx_sampler_states[s][3] = 1;
+            vtx_sampler_states[s][5] = vtx_sampler_states[s][6] = 1;
+            vtx_sampler_states[s][7] = 0;
+            vtx_sampler_states[s][10] = 1;
         }
     }
 
@@ -1015,7 +1026,7 @@ struct D3D9Device {
         sizes[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
         sizes[0].descriptorCount = 8192;
         sizes[1].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        sizes[1].descriptorCount = 65536;
+        sizes[1].descriptorCount = 4096u * kDescImageSlots;
         VkDescriptorPoolCreateInfo ci{}; ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
         ci.maxSets = 4096;
         ci.poolSizeCount = 2;
@@ -1593,8 +1604,8 @@ struct D3D9Device {
         uint32_t ubo_align = static_cast<uint32_t>(std::max<VkDeviceSize>(phys_props.limits.minUniformBufferOffsetAlignment, 256));
         ubo_slot_stride = static_cast<uint32_t>(align_up(sizeof(ShaderConstBlock), ubo_align));
 
-        // Descriptor set layout (Set 0: bindings 0,1 dynamic UBOs; bindings 2..17 combined image samplers)
-        VkDescriptorSetLayoutBinding bindings[18]{};
+        // Descriptor set layout (Set 0: bindings 0,1 dynamic UBOs; 2..17 pixel samplers; 18..21 vertex samplers)
+        VkDescriptorSetLayoutBinding bindings[2 + kDescImageSlots]{};
         bindings[0].binding = 0;
         bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
         bindings[0].descriptorCount = 1;
@@ -1603,14 +1614,14 @@ struct D3D9Device {
         bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
         bindings[1].descriptorCount = 1;
         bindings[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
-        for (uint32_t s = 0; s < 16; ++s) {
+        for (uint32_t s = 0; s < kDescImageSlots; ++s) {
             bindings[2 + s].binding = 2 + s;
             bindings[2 + s].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
             bindings[2 + s].descriptorCount = 1;
-            bindings[2 + s].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+            bindings[2 + s].stageFlags = s < kVtxSlot0 ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT;
         }
         VkDescriptorSetLayoutCreateInfo dsl{}; dsl.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-        dsl.bindingCount = 18;
+        dsl.bindingCount = 2 + kDescImageSlots;
         dsl.pBindings = bindings;
         vkCreateDescriptorSetLayout(device, &dsl, nullptr, &desc_layout);
 
@@ -1877,20 +1888,24 @@ struct D3D9Device {
     // ---- Sampler Cache ----
 
     VkSampler get_sampler(int s, bool force_nearest = false) {
+        return get_sampler_for(s < kVtxSlot0 ? sampler_states[s] : vtx_sampler_states[s - kVtxSlot0], force_nearest);
+    }
+
+    VkSampler get_sampler_for(const uint32_t (&st)[16], bool force_nearest) {
         SamplerKey k;
         std::memset(&k, 0, sizeof(k));
-        k.addr_u = static_cast<uint8_t>(sampler_states[s][1]);
-        k.addr_v = static_cast<uint8_t>(sampler_states[s][2]);
-        k.addr_w = static_cast<uint8_t>(sampler_states[s][3]);
-        k.mag    = force_nearest ? 1u : static_cast<uint8_t>(sampler_states[s][5]);
-        k.minf   = force_nearest ? 1u : static_cast<uint8_t>(sampler_states[s][6]);
-        k.mipf   = force_nearest ? ((sampler_states[s][7] == 0) ? 0u : 1u) : static_cast<uint8_t>(sampler_states[s][7]);
-        k.aniso  = force_nearest ? 1u : static_cast<uint8_t>(std::clamp(sampler_states[s][10], 1u, 16u));
-        uint32_t bc = sampler_states[s][4];
+        k.addr_u = static_cast<uint8_t>(st[1]);
+        k.addr_v = static_cast<uint8_t>(st[2]);
+        k.addr_w = static_cast<uint8_t>(st[3]);
+        k.mag    = force_nearest ? 1u : static_cast<uint8_t>(st[5]);
+        k.minf   = force_nearest ? 1u : static_cast<uint8_t>(st[6]);
+        k.mipf   = force_nearest ? ((st[7] == 0) ? 0u : 1u) : static_cast<uint8_t>(st[7]);
+        k.aniso  = force_nearest ? 1u : static_cast<uint8_t>(std::clamp(st[10], 1u, 16u));
+        uint32_t bc = st[4];
         if (bc == 0) k.border_kind = 0;
         else if ((bc & 0x00FFFFFFu) == 0) k.border_kind = 1;
         else k.border_kind = 2;
-        float bias = std::bit_cast<float>(sampler_states[s][8]);
+        float bias = std::bit_cast<float>(st[8]);
         k.lod_bias = (std::fabs(bias) <= 16.0f) ? bias : 0.0f; // also rejects NaN
 
         auto it = sampler_cache.find(k);
@@ -1921,7 +1936,7 @@ struct D3D9Device {
 
     // ---- Descriptor Set Cache (per-frame) ----
 
-    VkDescriptorSet get_or_alloc_desc_set(const DescSetKey& key, const VkImageLayout layouts[16]) {
+    VkDescriptorSet get_or_alloc_desc_set(const DescSetKey& key, const VkImageLayout layouts[kDescImageSlots]) {
         FrameData& f = frames[frame_idx];
         auto it = f.desc_cache.find(key);
         if (it != f.desc_cache.end()) return it->second;
@@ -1949,8 +1964,8 @@ struct D3D9Device {
         buf_info[0] = { f.ubo_buf, 0, sizeof(ShaderConstBlock) };
         buf_info[1] = { f.ubo_buf, 0, sizeof(ShaderConstBlock) };
 
-        VkDescriptorImageInfo img_info[16]{};
-        VkWriteDescriptorSet writes[18]{};
+        VkDescriptorImageInfo img_info[kDescImageSlots]{};
+        VkWriteDescriptorSet writes[2 + kDescImageSlots]{};
         for (int b = 0; b < 2; ++b) {
             writes[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             writes[b].dstSet = ds;
@@ -1959,7 +1974,7 @@ struct D3D9Device {
             writes[b].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
             writes[b].pBufferInfo = &buf_info[b];
         }
-        for (int s = 0; s < 16; ++s) {
+        for (int s = 0; s < kDescImageSlots; ++s) {
             img_info[s].sampler = key.samplers[s];
             img_info[s].imageView = key.views[s];
             img_info[s].imageLayout = layouts[s];
@@ -1970,7 +1985,7 @@ struct D3D9Device {
             writes[2 + s].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
             writes[2 + s].pImageInfo = &img_info[s];
         }
-        vkUpdateDescriptorSets(device, 18, writes, 0, nullptr);
+        vkUpdateDescriptorSets(device, 2 + kDescImageSlots, writes, 0, nullptr);
         f.desc_cache[key] = ds;
         return ds;
     }
@@ -2305,25 +2320,26 @@ struct D3D9Device {
             }
         }
 
-        // Prepare all 16 sampler slots (ensure textures + transition layouts outside render pass)
-        uint32_t smp_mask = ps->translated.sampler_mask | vs->translated.sampler_mask;
+        // Prepare the 16 pixel and 4 vertex sampler slots (ensure textures + transition layouts outside render pass).
+        // Vertex samplers read only the vertex stages: a texture on the pixel stage of the same number is not theirs.
         DescSetKey dkey;
         std::memset(&dkey, 0, sizeof(dkey));
-        VkImageLayout dlayouts[16]{};
-        for (int s = 0; s < 16; ++s) {
-            SamplerDim dim = (ps->translated.sampler_mask & (1u << s)) ? ps->translated.sampler_dim[s]
-                           : (vs->translated.sampler_mask & (1u << s)) ? vs->translated.sampler_dim[s]
-                           : SamplerDim::Tex2D;
+        VkImageLayout dlayouts[kDescImageSlots]{};
+        for (int s = 0; s < kDescImageSlots; ++s) {
+            bool vtx = s >= kVtxSlot0;
+            int unit = vtx ? s - kVtxSlot0 : s;
+            const TranslatedShader& sh = vtx ? vs->translated : ps->translated;
+            bool used = (sh.sampler_mask & (1u << unit)) != 0;
+            SamplerDim dim = used ? sh.sampler_dim[unit] : SamplerDim::Tex2D;
             dlayouts[s] = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
-            if (!(smp_mask & (1u << s))) {
+            if (!used) {
                 dkey.samplers[s] = get_sampler(s);
                 dkey.views[s] = (dim == SamplerDim::Cube) ? fallback_cube.sample_view : fallback_2d.sample_view;
                 continue;
             }
 
-            uint32_t tva = cur_tex_va[s];
-            if (!tva && s < 4 && (vs->translated.sampler_mask & (1u << s))) tva = cur_vtex_va[s];
+            uint32_t tva = vtx ? cur_vtex_va[unit] : cur_tex_va[unit];
             auto* t = tva ? com_get<D3D9Texture>(ctx, tva) : nullptr;
             if (t) ensure_vk_texture(t);
 
@@ -4085,6 +4101,9 @@ void dev_SetSamplerState(CpuCtx* ctx) {
     if (dev && s < 16 && ty < 16) {
         std::lock_guard<std::mutex> lk(dev->cmd_mtx);
         dev->sampler_states[s][ty] = val;
+    } else if (dev && s >= 257 && s <= 260 && ty < 16) {
+        std::lock_guard<std::mutex> lk(dev->cmd_mtx);
+        dev->vtx_sampler_states[s - 257][ty] = val;
     }
     ret_stdcall(ctx, 16, 0);
 }
@@ -4095,6 +4114,9 @@ void dev_GetSamplerState(CpuCtx* ctx) {
     if (dev && out && s < 16 && ty < 16) {
         std::lock_guard<std::mutex> lk(dev->cmd_mtx);
         wr32(ctx->mem, out, dev->sampler_states[s][ty]);
+    } else if (dev && out && s >= 257 && s <= 260 && ty < 16) {
+        std::lock_guard<std::mutex> lk(dev->cmd_mtx);
+        wr32(ctx->mem, out, dev->vtx_sampler_states[s - 257][ty]);
     }
     ret_stdcall(ctx, 16, 0);
 }
