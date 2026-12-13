@@ -22,7 +22,8 @@ if [ -n "$APPIMAGE" ]; then
 		# a folder another release's AppImage made: this release is copied over it, which keeps what the player's PC
 		# made there (generated/, build/game.so, the logs), and the launcher then builds the game again for it.
 		# shortcut: files an older release had and this one dropped stay in the folder, remove them here if one ever matters
-		cp -af "$here/." "$dir/" ||
+		# --remove-destination: a new file each, as a running launcher or game still has the old libSDL3.so.0 mapped
+		cp -a --remove-destination "$here/." "$dir/" ||
 			msg="Scarborough could not update $dir to this release. Check the free space there, or move that folder aside and start the AppImage again."
 	fi
 	if [ -n "$msg" ]; then
