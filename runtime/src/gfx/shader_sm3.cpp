@@ -264,6 +264,49 @@ std::vector<uint32_t> compile_glsl_to_spirv_cached(const std::string& glsl, bool
 
 } // namespace
 
+// The game's shadow receiver shaders test five shadow map texels in a cross and blend them with weights built
+// for another map size, which leaves hard, stepped shadow edges at any resolution. The console versions have
+// soft edges. Such a shader is recognised by its shape (five shadow map samples on sampler 14, then a branch
+// that leaves the shadow amount in r1.z) and that amount is replaced with kShadowSoftGlsl below. The shader
+// goes on to discard below 0.5 and to scale by (amount - 0.5), so the soft amount is mapped onto 0.5..1.
+static bool soften_shadow_receiver(std::string& body) {
+    size_t taps = 0;
+    for (size_t p = body.find("texture(u_tex_14"); p != std::string::npos; p = body.find("texture(u_tex_14", p + 1)) ++taps;
+    const size_t els = body.find("  } else {\n");
+    if (taps != 5 || els == std::string::npos || body.find("  } else {\n", els + 1) != std::string::npos) return false;
+    const size_t prev = body.rfind('\n', els - 2);
+    const size_t end = body.find("\n  }\n", els);
+    if (prev == std::string::npos || end == std::string::npos || body.compare(prev + 1, 11, "  r[1].z = ") != 0) return false;
+    body.insert(end + 5, "  r[1].z = 0.5 + 0.5 * sc_soft_shadow(v_in[1], c[43].y);\n");
+    return true;
+}
+
+// A box filter over the shadow map with bilinear edges, so the amount changes smoothly as the point moves.
+// n * n gathers cover 2n * 2n texels for a box 2n - 1 texels wide, about 1.5 texels of a 1024 map: wider than
+// that and the thin lines in the butterfly wings of the player's shadow fade away.
+// shortcut: at most 4 x 4 gathers, so a map larger than 4096 gets a narrower edge; raise the cap if one shows up.
+static const char* kShadowSoftGlsl = R"(float sc_soft_shadow(vec4 sp, float bias) {
+  vec2 size = vec2(textureSize(u_tex_14, 0));
+  float recv = 1.0 - sp.z / sp.w + bias;
+  int n = clamp(int(size.x / 1024.0 + 0.5), 1, 4);
+  vec2 t = (sp.xy / sp.w * vec2(0.5, -0.5) + 0.5) * size - 0.5;
+  vec2 f = fract(t);
+  vec2 base = floor(t) - float(n - 1);
+  float sum = 0.0;
+  for (int j = 0; j < n; ++j) {
+    for (int i = 0; i < n; ++i) {
+      vec4 d = textureGather(u_tex_14, (base + vec2(2 * i + 1, 2 * j + 1)) / size, 0);
+      vec4 s = vec4(greaterThan(d, vec4(recv)));
+      float wl = (i == 0) ? 1.0 - f.x : 1.0, wr = (i == n - 1) ? f.x : 1.0;
+      float wt = (j == 0) ? 1.0 - f.y : 1.0, wb = (j == n - 1) ? f.y : 1.0;
+      sum += s.w * wl * wt + s.z * wr * wt + s.x * wl * wb + s.y * wr * wb;
+    }
+  }
+  float w = float(2 * n - 1);
+  return sum / (w * w);
+}
+)";
+
 TranslatedShader translate_d3d9_shader_to_spirv(const uint32_t* tokens) {
     TranslatedShader out;
     if (!tokens) return out;
@@ -772,6 +815,8 @@ TranslatedShader translate_d3d9_shader_to_spirv(const uint32_t* tokens) {
                 glsl << "layout(location = " << k << ") out vec4 frag_color" << k << ";\n";
             }
         }
+        std::string ps_body = body.str();
+        if (soften_shadow_receiver(ps_body)) glsl << kShadowSoftGlsl;
         glsl << "void main() {\n";
         glsl << "  vec4 c[256] = ps_c;\n";
         glsl << "  ivec4 ci[16] = ps_ci;\n";
@@ -792,7 +837,7 @@ TranslatedShader translate_d3d9_shader_to_spirv(const uint32_t* tokens) {
         glsl << "  vec4 oC[4]; for (int k = 0; k < 4; ++k) oC[k] = vec4(0.0);\n";
         glsl << "  vec4 oDepth = vec4(gl_FragCoord.z);\n";
         glsl << defs.str();
-        glsl << body.str();
+        glsl << ps_body;
         glsl << "  if (ps_alpha_test.x > 0.5) {\n";
         glsl << "    float _a = oC[0].a; float _ref = ps_alpha_test.y; int _fn = int(ps_alpha_test.z + 0.5);\n";
         glsl << "    bool _pass = true;\n";
