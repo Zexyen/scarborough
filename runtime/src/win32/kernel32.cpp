@@ -14,6 +14,7 @@
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #ifdef _WIN32
@@ -39,6 +40,7 @@ enum class HandleKind {
     Event,
     Semaphore,
     Thread,
+    ThreadRef, // OpenThread: names a thread by tid, so it can outlive or predate the thread's own handle
     Find,
     Heap,
     Module,
@@ -84,6 +86,17 @@ uint32_t alloc_handle(WinHandle* h) {
     g_next_handle += 4u;
     g_handles[id] = h;
     return id;
+}
+
+// Guest threads that have not returned yet. Kept apart from the thread's WinHandle,
+// which the game may close while the thread still runs.
+std::mutex g_live_mtx;
+std::condition_variable g_live_cv;
+std::unordered_set<uint32_t> g_live_tids;
+
+void mark_thread_dead(uint32_t tid) {
+    { std::lock_guard<std::mutex> lk(g_live_mtx); g_live_tids.erase(tid); }
+    g_live_cv.notify_all();
 }
 
 WinHandle* get_handle(uint32_t id) {
@@ -175,6 +188,15 @@ uint32_t wait_one_handle(WinHandle* h, uint32_t timeout_ms) {
             return 0;
         }
         return 0x102u;
+    }
+    if (h->kind == HandleKind::ThreadRef) {
+        std::unique_lock<std::mutex> lk(g_live_mtx);
+        auto dead = [&]() { return g_live_tids.count(h->tid) == 0; };
+        if (timeout_ms == 0xFFFFFFFFu) {
+            g_live_cv.wait(lk, dead);
+            return 0;
+        }
+        return g_live_cv.wait_for(lk, std::chrono::milliseconds(timeout_ms), dead) ? 0 : 0x102u;
     }
     if (h->kind == HandleKind::Thread) {
         if (h->th && h->th->joinable()) {
@@ -994,7 +1016,14 @@ void k32_GetProcAddress(CpuCtx* ctx) {
 }
 
 // ---------------- Threads / Misc ----------------
-void k32_OpenThread(CpuCtx* ctx) { ret_stdcall(ctx, 12, 0xFFFFFFFEu); }
+// The game joins its threads with OpenThread(tid) + WaitForSingleObject + CloseHandle, and frees
+// what the thread uses right after, so the handle has to be one that can really be waited on.
+void k32_OpenThread(CpuCtx* ctx) {
+    auto* h = new WinHandle();
+    h->kind = HandleKind::ThreadRef;
+    h->tid = arg32(ctx, 2);
+    ret_stdcall(ctx, 12, alloc_handle(h));
+}
 void k32_SuspendThread(CpuCtx* ctx) { ret_stdcall(ctx, 4, 0); }
 void k32_ResumeThread(CpuCtx* ctx) {
     if (auto* h = get_handle(arg32(ctx, 0))) {
@@ -1004,7 +1033,12 @@ void k32_ResumeThread(CpuCtx* ctx) {
     }
     ret_stdcall(ctx, 4, 1);
 }
-void k32_TerminateThread(CpuCtx* ctx) { ret_stdcall(ctx, 8, 1); }
+// shortcut: the thread is not stopped, only reported as ended so a wait that follows returns.
+// Upgrade if the game ever relies on a terminated thread really stopping.
+void k32_TerminateThread(CpuCtx* ctx) {
+    if (auto* h = get_handle(arg32(ctx, 0))) mark_thread_dead(h->tid);
+    ret_stdcall(ctx, 8, 1);
+}
 void k32_GetExitCodeThread(CpuCtx* ctx) {
     auto* h = get_handle(arg32(ctx, 0));
     uint32_t p = arg32(ctx, 1);
@@ -1061,6 +1095,7 @@ uint32_t spawn_guest_thread(uint32_t entry_va, uint32_t param, uint32_t stack_si
     if (out_tid) *out_tid = region.tid;
 
     uint32_t handle_id = alloc_handle(h);
+    { std::lock_guard<std::mutex> lk(g_live_mtx); g_live_tids.insert(region.tid); }
     h->th = new std::thread([h, region, entry_va, param, stdcall]() {
         if (h->suspended) {
             std::unique_lock<std::mutex> lk(h->mtx);
@@ -1082,6 +1117,7 @@ uint32_t spawn_guest_thread(uint32_t entry_va, uint32_t param, uint32_t stack_si
         } catch (const GuestThreadExit& e) {
             h->exit_code = e.exit_code;
         }
+        mark_thread_dead(region.tid);
     });
     return handle_id;
 }
