@@ -588,7 +588,6 @@ struct D3D9Shader {
     uint32_t self_va = 0;
     uint32_t unique_id = 0;
     bool is_pixel = false;
-    bool is_dof_blur = false; // one of the depth of field blur passes (see kDofBlurShaders)
     std::vector<uint32_t> bytecode;
     TranslatedShader translated;
     VkShaderModule vk_module = VK_NULL_HANDLE;
@@ -743,14 +742,6 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL vk_debug_callback(
 // ---------------- D3D9Device (Vulkan 1.3 Backend) ----------------
 
 static std::atomic<uint32_t> g_next_shader_id{1};
-
-// Bayonetta's depth of field blur shaders step their taps by a fixed number of pixels (N / c194, the render
-// size), so the blur covers less of the picture the higher the resolution: full strength at 720p, as on
-// consoles, and almost gone at 4K (the Steam release does the same). Identified by bytecode hash.
-constexpr uint64_t kDofBlurShaders[] = {
-    0x60e83a39b1797cbeull, // depth-aware blur (color + depth)
-    0xfadd4e8d6a552defull, // 12-tap blur (color + depth)
-};
 
 struct D3D9Device {
     // COM / lifecycle metadata
@@ -2398,19 +2389,17 @@ struct D3D9Device {
             vs_consts_dirty = false;
             f.ubo_vs_pushed = true;
         }
-        float* ps_size = &ps_consts.c[194 * 4]; // c194.xy = render size
-        if (ps->is_dof_blur && ps_size[1] > 720.0f) {
-            // Tell the blur it renders at 720p, so its taps span the same part of the picture as at 720p.
-            // shortcut: same tap count spread wider, so it ghosts at 4K and stays weaker than 720p (#29);
-            // run these passes at a 720p-sized target instead before shipping this.
+        if (ps_consts_dirty || !f.ubo_ps_pushed) {
+            // The game gives its pixel shaders the screen size in c194 and steps blur and shadow filter taps
+            // by N / c194, a fixed pixel count tuned for 720p: depth of field and soft shadows fade as the
+            // resolution rises (the Steam release does too). Report the 720p-equivalent size so the taps span
+            // the same part of the picture at any resolution. No shader uses c194 for anything but tap offsets.
+            float* ps_size = &ps_consts.c[194 * 4];
             const float sw = ps_size[0], sh = ps_size[1];
-            ps_size[0] = sw * 720.0f / sh; ps_size[1] = 720.0f;
+            const bool fix_taps = sh > 720.0f && sw == static_cast<float>(width) && sh == static_cast<float>(height);
+            if (fix_taps) { ps_size[0] = sw * 720.0f / sh; ps_size[1] = 720.0f; }
             f.cur_ps_ubo_off = push_ubo_slot(ps_consts);
-            ps_size[0] = sw; ps_size[1] = sh;
-            ps_consts_dirty = true; // the next draw needs the real size again
-            f.ubo_ps_pushed = true;
-        } else if (ps_consts_dirty || !f.ubo_ps_pushed) {
-            f.cur_ps_ubo_off = push_ubo_slot(ps_consts);
+            if (fix_taps) { ps_size[0] = sw; ps_size[1] = sh; }
             ps_consts_dirty = false;
             f.ubo_ps_pushed = true;
         }
@@ -4305,11 +4294,6 @@ uint32_t create_shader_common(CpuCtx* ctx, bool is_ps) {
             }
         }
         sh->translated = translate_d3d9_shader_to_spirv(toks);
-        if (is_ps) {
-            uint64_t h = 1469598103934665603ull; // FNV-1a over the bytecode tokens
-            for (uint32_t t : sh->bytecode) { h ^= t; h *= 1099511628211ull; }
-            for (uint64_t k : kDofBlurShaders) if (h == k) sh->is_dof_blur = true;
-        }
     }
     sh->self_va = com_create_object(is_ps ? g_vt_ps : g_vt_vs, sh);
     return sh->self_va;
