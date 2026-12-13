@@ -611,6 +611,7 @@ struct alignas(16) ShaderConstBlock {
     int32_t  ci[16 * 4];
     int32_t  cb[16 * 4]; // std140 int array stride = 16 bytes
     float    alpha_test[4]; // PS: alpha test params; VS: half-pixel offset (+1/vp_w, -1/vp_h, 0, 0)
+    float    clip_plane[4]; // VS: user clip plane 0 in clip space, all zero when D3DRS_CLIPPLANEENABLE bit 0 is off
 };
 
 // ---------------- Cache Keys ----------------
@@ -859,6 +860,7 @@ struct D3D9Device {
     uint32_t cur_vtex_va[4] = {};
 
     ShaderConstBlock vs_consts{};
+    float clip_plane0[4] = {}; // SetClipPlane(0), used while D3DRS_CLIPPLANEENABLE (152) bit 0 is set
     ShaderConstBlock ps_consts{};
     bool vs_consts_dirty = true;
     bool ps_consts_dirty = true;
@@ -1553,6 +1555,8 @@ struct D3D9Device {
         if (avail_f.depthBiasClamp)    { en_f.depthBiasClamp = VK_TRUE; }
         if (avail_f.fillModeNonSolid)  { en_f.fillModeNonSolid = VK_TRUE; }
         if (avail_f.largePoints)       { en_f.largePoints = VK_TRUE; }
+        if (avail_f.shaderClipDistance) { en_f.shaderClipDistance = VK_TRUE; }
+        else std::fprintf(stderr, "[scarborough VK] WARNING: no shaderClipDistance, vertex shaders may fail\n");
 
         VkPhysicalDeviceVulkan12Features en_12{}; en_12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
         if (avail_12.samplerMirrorClampToEdge) { en_12.samplerMirrorClampToEdge = VK_TRUE; has_mirror_clamp = true; }
@@ -2385,6 +2389,12 @@ struct D3D9Device {
         if (vs_consts.alpha_test[0] != hp_x || vs_consts.alpha_test[1] != hp_y) {
             vs_consts.alpha_test[0] = hp_x;
             vs_consts.alpha_test[1] = hp_y;
+            vs_consts_dirty = true;
+        }
+        static const float no_clip[4] = {};
+        const float* clip = (render_states[152] & 1u) ? clip_plane0 : no_clip;
+        if (std::memcmp(vs_consts.clip_plane, clip, sizeof(no_clip)) != 0) {
+            std::memcpy(vs_consts.clip_plane, clip, sizeof(no_clip));
             vs_consts_dirty = true;
         }
 
@@ -4121,6 +4131,17 @@ void dev_GetSamplerState(CpuCtx* ctx) {
     ret_stdcall(ctx, 16, 0);
 }
 
+void dev_SetClipPlane(CpuCtx* ctx) {
+    auto* dev = com_get<D3D9Device>(ctx, arg32(ctx, 0));
+    uint32_t idx = arg32(ctx, 1), plane = arg32(ctx, 2);
+    // The game only ever sets plane 0 (sub_00c5dcb0), the others are dropped as before.
+    if (dev && plane && idx == 0) {
+        std::lock_guard<std::mutex> lk(dev->cmd_mtx);
+        std::memcpy(dev->clip_plane0, ctx->mem + plane, sizeof(dev->clip_plane0));
+    }
+    ret_stdcall(ctx, 12, 0);
+}
+
 void dev_SetScissorRect(CpuCtx* ctx) {
     auto* dev = com_get<D3D9Device>(ctx, arg32(ctx, 0));
     uint32_t r = arg32(ctx, 1);
@@ -5016,7 +5037,7 @@ void init_d3d9_vtables() {
         /* 52 */ { "GetLight", &d3d_ok<12, 0> },
         /* 53 */ { "LightEnable", &d3d_ok<12, 0> },
         /* 54 */ { "GetLightEnable", &d3d_ok<12, 0> },
-        /* 55 */ { "SetClipPlane", &d3d_ok<12, 0> },
+        /* 55 */ { "SetClipPlane", &dev_SetClipPlane },
         /* 56 */ { "GetClipPlane", &d3d_ok<12, 0> },
         /* 57 */ { "SetRenderState", &dev_SetRenderState },
         /* 58 */ { "GetRenderState", &dev_GetRenderState },
