@@ -870,6 +870,7 @@ struct D3D9Device {
     ShaderConstBlock ps_consts{};
     bool vs_consts_dirty = true;
     bool ps_consts_dirty = true;
+    bool ps_taps_fixed = false; // whether the pixel shader constants last pushed carry the 720p-equivalent c194
 
     uint32_t render_states[256] = {};
     uint32_t sampler_states[16][16] = {};
@@ -2421,14 +2422,21 @@ struct D3D9Device {
             vs_consts_dirty = false;
             f.ubo_vs_pushed = true;
         }
-        if (ps_consts_dirty || !f.ubo_ps_pushed) {
-            // The game gives its pixel shaders the screen size in c194 and steps blur and shadow filter taps
-            // by N / c194, a fixed pixel count tuned for 720p: depth of field and soft shadows fade as the
-            // resolution rises (the Steam release does too). Report the 720p-equivalent size so the taps span
-            // the same part of the picture at any resolution. No shader uses c194 for anything but tap offsets.
-            float* ps_size = &ps_consts.c[194 * 4];
-            const float sw = ps_size[0], sh = ps_size[1];
-            const bool fix_taps = sh > 720.0f && sw == static_cast<float>(width) && sh == static_cast<float>(height);
+        // The game gives its pixel shaders the size of the render target in c194 and steps blur taps by
+        // N / c194, a fixed pixel count tuned for 720p, so depth of field fades as the resolution rises (the
+        // Steam release does too). Report the 720p-equivalent size so the taps span the same part of the
+        // picture at any resolution. The shaders that draw shadows also step by 1 / c194, but through the
+        // shadow map (R32F, sampler 14), where a wider step reads texels the filter was not built for and
+        // leaves stray lines and gaps along shadow edges, so those draws keep the size the game gave.
+        float* ps_size = &ps_consts.c[194 * 4];
+        const float sw = ps_size[0], sh = ps_size[1];
+        bool fix_taps = sh > 720.0f && sw == static_cast<float>(width) && sh == static_cast<float>(height);
+        if (fix_taps && (ps->translated.sampler_mask & (1u << 14)) && cur_tex_va[14]) {
+            auto* t14 = com_get<D3D9Texture>(ctx, cur_tex_va[14]);
+            if (t14 && t14->format == 114 /*R32F*/ && (t14->usage & 1u) && t14->orig_width != width) fix_taps = false;
+        }
+        if (ps_consts_dirty || !f.ubo_ps_pushed || fix_taps != ps_taps_fixed) {
+            ps_taps_fixed = fix_taps;
             if (fix_taps) { ps_size[0] = sw * 720.0f / sh; ps_size[1] = 720.0f; }
             f.cur_ps_ubo_off = push_ubo_slot(ps_consts);
             if (fix_taps) { ps_size[0] = sw; ps_size[1] = sh; }
