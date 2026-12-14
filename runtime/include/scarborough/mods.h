@@ -67,6 +67,7 @@ struct ScarboroughSettings {
     int            dpad_pairs[4]   = { -1, -1, -1, -1 }; // Up, Down, Left, Right: hand id * 100 + leg id, -1 = empty
 
     // --- Controller tab: Button Mapping ---
+    bool           dpad_down_taunt = false; // In gameplay, D-pad Down sends the game's taunt input (LB), as in Bayonetta 2
     PadMap         pad_map         = { PadA, PadB, PadX, PadY, PadLB, PadRB, PadLT, PadRT, PadL3, PadR3, PadBack };
 };
 
@@ -93,7 +94,8 @@ bool     mods_is_menu_open();
 bool     mods_is_options_menu_active();
 // True when Skip Intro Movies hides this host file from the game's file calls (it plays as if the file were deleted)
 bool     mods_hide_game_file(const std::string& host_path);
-// Called by the XInput shim with the pad's button bits; clears the d-pad bits while D-Pad Weapon Sets owns them
+// Called by the XInput shim with the pad's button bits; turns D-pad Down into taunt (Taunt on D-Pad Down) and
+// clears the d-pad bits while D-Pad Weapon Sets owns them
 uint16_t mods_filter_pad_buttons(uint16_t btns);
 // Called by the XInput shim first: applies the Button Mapping (except inside the Options menu)
 void     mods_remap_pad(uint16_t& btns, uint8_t& lt, uint8_t& rt);
