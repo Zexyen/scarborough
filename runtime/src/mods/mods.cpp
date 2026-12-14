@@ -237,6 +237,7 @@ void save_settings() {
     f << "accessory_slot3=" << g_settings.third_accessory << "\n";
     f << "dpad_weapons="    << (g_settings.dpad_weapons ? 1 : 0) << "\n";
     for (int i = 0; i < 4; ++i) f << "dpad_pair" << i << "=" << g_settings.dpad_pairs[i] << "\n";
+    f << "pad_map_in_menus=" << (g_settings.pad_map_in_menus ? 1 : 0) << "\n";
     f << "dpad_down_taunt=" << (g_settings.dpad_down_taunt ? 1 : 0) << "\n";
     for (int i = 0; i < kPadInputCount; ++i) f << "pad_map_" << kPadKeys[i] << "=" << int{g_settings.pad_map[i]} << "\n";
 }
@@ -269,6 +270,7 @@ void load_settings() {
         // New key: the old "third_accessory" held item quick-slot ids, which mean nothing here
         else if (k == "accessory_slot3") g_settings.third_accessory = (v < 1 || v > 12) ? -1 : v;
         else if (k == "dpad_weapons") g_settings.dpad_weapons = (v != 0);
+        else if (k == "pad_map_in_menus") g_settings.pad_map_in_menus = (v != 0);
         else if (k == "dpad_down_taunt") g_settings.dpad_down_taunt = (v != 0);
         else if (k.size() == 10 && k.compare(0, 9, "dpad_pair") == 0 && k[9] >= '0' && k[9] <= '3')
             g_settings.dpad_pairs[k[9] - '0'] = (v < 0 || v / 100 > 18 || v % 100 > 18) ? -1 : v;
@@ -876,6 +878,13 @@ static const MenuItemDef kTab3Items[] = {
             std::memcpy(g_settings.pad_map, is_default ? kPadLayoutBayo2 : ScarboroughSettings{}.pad_map, sizeof(PadMap));
             save_settings();
         },
+        false
+    },
+    {
+        "Use in Menus",
+        "No keeps the game's default buttons in menus (pause, items, chapter select, shop) and uses your layout only in gameplay.",
+        []() -> std::string { return yes_no(g_settings.pad_map_in_menus); },
+        [](int) { g_settings.pad_map_in_menus = !g_settings.pad_map_in_menus; save_settings(); },
         false
     },
     {
@@ -2285,7 +2294,8 @@ void mods_remap_pad(uint16_t& btns, uint8_t& lt, uint8_t& rt) {
     // The Options menu keeps the default layout so its A / B prompts stay true while you edit the map.
     // Only switch while nothing remappable is held, or a held button would turn into a fresh press of another.
     static bool remap_on = true;
-    const bool want = !mods_is_options_menu_active();
+    const bool want = !mods_is_options_menu_active() &&
+                      (g_settings.pad_map_in_menus || g_in_gameplay.load(std::memory_order_relaxed));
     if (want != remap_on && (btns & kPadRemappableBits) == 0 && lt <= kPadTriggerThreshold && rt <= kPadTriggerThreshold)
         remap_on = want;
     if (remap_on) remap_pad(g_settings.pad_map, btns, lt, rt);
