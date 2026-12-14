@@ -137,6 +137,7 @@ std::atomic<bool>   g_vsync_dirty{ false };
 std::atomic<int>    g_mouse_wheel_steps{ 0 };
 std::atomic<uint16_t> g_dpad_bits{ 0 };        // XInput d-pad bits last seen by the shim (1 = Up, 2 = Down, 4 = Left, 8 = Right)
 std::atomic<bool>     g_dpad_captured{ false }; // true while D-Pad Weapon Sets hides the d-pad from the game
+std::atomic<bool>     g_in_gameplay{ false };   // true while the player exists and the game is not paused
 
 uint64_t g_frame_counter       = 0;
 bool     g_game_preserve_aspect = false; // PreserveAspect value last handed to the game (latched until restart)
@@ -203,7 +204,7 @@ constexpr const char* kPadValues[kPadInputCount] = { "A (Jump)", "B (Kick)", "X 
                                                      "RB (Lock On)", "LT (Change Weapons)", "RT (Evade)",
                                                      "L3 (Drop Weapon)", "R3 (Reset Camera)", "Back (Game Menu)" };
 // Bayonetta 2's default (Type A) shoulders: lock on moves to LT and change weapons to RB. Its Umbran Climax (LB)
-// has no Bayonetta 1 action and its D-pad Down taunt would take D-pad Down from the menus, so taunt stays on LB.
+// has no Bayonetta 1 action, so taunt stays on LB. Its D-pad Down taunt is the separate Taunt on D-Pad Down row.
 constexpr PadMap kPadLayoutBayo2 = { PadA, PadB, PadX, PadY, PadLB, PadLT, PadRB, PadRT, PadL3, PadR3, PadBack };
 
 // ============================================================================
@@ -236,6 +237,8 @@ void save_settings() {
     f << "accessory_slot3=" << g_settings.third_accessory << "\n";
     f << "dpad_weapons="    << (g_settings.dpad_weapons ? 1 : 0) << "\n";
     for (int i = 0; i < 4; ++i) f << "dpad_pair" << i << "=" << g_settings.dpad_pairs[i] << "\n";
+    f << "pad_map_in_menus=" << (g_settings.pad_map_in_menus ? 1 : 0) << "\n";
+    f << "dpad_down_taunt=" << (g_settings.dpad_down_taunt ? 1 : 0) << "\n";
     for (int i = 0; i < kPadInputCount; ++i) f << "pad_map_" << kPadKeys[i] << "=" << int{g_settings.pad_map[i]} << "\n";
 }
 
@@ -267,6 +270,8 @@ void load_settings() {
         // New key: the old "third_accessory" held item quick-slot ids, which mean nothing here
         else if (k == "accessory_slot3") g_settings.third_accessory = (v < 1 || v > 12) ? -1 : v;
         else if (k == "dpad_weapons") g_settings.dpad_weapons = (v != 0);
+        else if (k == "pad_map_in_menus") g_settings.pad_map_in_menus = (v != 0);
+        else if (k == "dpad_down_taunt") g_settings.dpad_down_taunt = (v != 0);
         else if (k.size() == 10 && k.compare(0, 9, "dpad_pair") == 0 && k[9] >= '0' && k[9] <= '3')
             g_settings.dpad_pairs[k[9] - '0'] = (v < 0 || v / 100 > 18 || v % 100 > 18) ? -1 : v;
         else if (k.compare(0, 8, "pad_map_") == 0) {
@@ -861,7 +866,7 @@ template <int I> void pad_row_adjust(int d) {
 static const MenuItemDef kTab3Items[] = {
     {
         "Layout",
-        "Bayonetta 2 moves Lock On to LT and Change Weapons to RB. Taunt stays on LB. Edit the rows below for your own layout.",
+        "Bayonetta 2 moves Lock On to LT and Change Weapons to RB. Taunt stays on LB, see Taunt on D-Pad Down. Edit the rows below for your own layout.",
         []() -> std::string {
             if (std::memcmp(g_settings.pad_map, ScarboroughSettings{}.pad_map, sizeof(PadMap)) == 0) return "Default";
             if (std::memcmp(g_settings.pad_map, kPadLayoutBayo2, sizeof(PadMap)) == 0) return "Bayonetta 2";
@@ -873,6 +878,20 @@ static const MenuItemDef kTab3Items[] = {
             std::memcpy(g_settings.pad_map, is_default ? kPadLayoutBayo2 : ScarboroughSettings{}.pad_map, sizeof(PadMap));
             save_settings();
         },
+        false
+    },
+    {
+        "Use in Menus",
+        "No keeps the game's default buttons in menus (pause, items, chapter select, shop) and uses your layout only in gameplay.",
+        []() -> std::string { return yes_no(g_settings.pad_map_in_menus); },
+        [](int) { g_settings.pad_map_in_menus = !g_settings.pad_map_in_menus; save_settings(); },
+        false
+    },
+    {
+        "Taunt on D-Pad Down",
+        "In gameplay, D-Pad Down taunts, as in Bayonetta 2. It replaces what D-Pad Down did there, the taunt button keeps working and menus keep D-Pad Down.",
+        []() -> std::string { return yes_no(g_settings.dpad_down_taunt); },
+        [](int) { g_settings.dpad_down_taunt = !g_settings.dpad_down_taunt; save_settings(); },
         false
     },
     PAD_ROW(PadA), PAD_ROW(PadB), PAD_ROW(PadX), PAD_ROW(PadY), PAD_ROW(PadLB), PAD_ROW(PadRB),
@@ -1705,8 +1724,9 @@ void update_dpad_weapons(CpuCtx* ctx) {
     static int hold[4] = {};
     uint8_t* mem = ctx->mem;
 
-    const bool live = g_settings.dpad_weapons && is_valid_guest_ptr(rd32(mem, VA_PLAYER_PTR)) &&
-                      !(rd32(mem, VA_FLAG_SYSTEM) & FLAG_SYSTEM_PAUSED);
+    const bool gameplay = is_valid_guest_ptr(rd32(mem, VA_PLAYER_PTR)) && !(rd32(mem, VA_FLAG_SYSTEM) & FLAG_SYSTEM_PAUSED);
+    g_in_gameplay.store(gameplay, std::memory_order_relaxed);
+    const bool live = g_settings.dpad_weapons && gameplay;
     g_dpad_captured.store(live, std::memory_order_relaxed);
     if (!live) {
         std::fill(std::begin(hold), std::end(hold), 0);
@@ -2264,6 +2284,8 @@ bool mods_is_menu_open() {
 }
 
 uint16_t mods_filter_pad_buttons(uint16_t btns) {
+    // Runs after the Button Mapping, so D-pad Down becomes the game's own taunt input whatever LB is mapped to
+    btns = dpad_down_as_taunt(g_settings.dpad_down_taunt && g_in_gameplay.load(std::memory_order_relaxed), btns);
     g_dpad_bits.store(btns & 0x000fu, std::memory_order_relaxed);
     return g_dpad_captured.load(std::memory_order_relaxed) ? static_cast<uint16_t>(btns & ~0x000fu) : btns;
 }
@@ -2272,7 +2294,8 @@ void mods_remap_pad(uint16_t& btns, uint8_t& lt, uint8_t& rt) {
     // The Options menu keeps the default layout so its A / B prompts stay true while you edit the map.
     // Only switch while nothing remappable is held, or a held button would turn into a fresh press of another.
     static bool remap_on = true;
-    const bool want = !mods_is_options_menu_active();
+    const bool want = !mods_is_options_menu_active() &&
+                      (g_settings.pad_map_in_menus || g_in_gameplay.load(std::memory_order_relaxed));
     if (want != remap_on && (btns & kPadRemappableBits) == 0 && lt <= kPadTriggerThreshold && rt <= kPadTriggerThreshold)
         remap_on = want;
     if (remap_on) remap_pad(g_settings.pad_map, btns, lt, rt);

@@ -46,6 +46,14 @@ constexpr void remap_pad(const PadMap& map, uint16_t& btns, uint8_t& lt, uint8_t
     rt   = out_rt;
 }
 
+// Taunt on D-Pad Down: D-pad Down (0x0002) is taken from the game and sent as its taunt input, LB (0x0100).
+constexpr uint16_t dpad_down_as_taunt(bool on, uint16_t btns) {
+    return (on && (btns & 0x0002)) ? static_cast<uint16_t>((btns & ~0x0002) | kPadInputBits[PadLB]) : btns;
+}
+static_assert(dpad_down_as_taunt(true, 0x100B) == 0x1109);  // Down becomes LB, the rest stays
+static_assert(dpad_down_as_taunt(true, 0x100D) == 0x100D);  // no Down, no change
+static_assert(dpad_down_as_taunt(false, 0x0002) == 0x0002); // off (setting or outside gameplay): menus keep Down
+
 namespace pad_remap_check {
 constexpr bool run(const PadMap& map, uint16_t b, uint8_t l, uint8_t r, uint16_t eb, uint8_t el, uint8_t er) {
     remap_pad(map, b, l, r);
