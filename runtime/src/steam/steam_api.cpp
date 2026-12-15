@@ -327,6 +327,32 @@ static std::vector<RegisteredCallResult> g_call_results;
 static uint32_t g_cb_scratch_va = 0; // 4 KB scratch buffer in guest memory for callback payloads
 static bool     g_offline_stats_pending = false;
 
+// Offline async calls finish at once; the next SteamAPI_RunCallbacks delivers their call results
+struct OfflineCallResult {
+    SteamAPICall_t call = 0;
+    int32_t        id = 0;
+    int32_t        result = 0; // EResult, the only field of the results we fake
+};
+static std::vector<OfflineCallResult> g_offline_call_results;
+static SteamAPICall_t g_offline_next_call = 1;
+
+// Removes and returns the CCallResults registered for hcall
+static std::vector<uint32_t> take_call_result_targets(SteamAPICall_t hcall) {
+    std::vector<uint32_t> targets;
+    std::lock_guard<std::mutex> lk(g_cb_mtx);
+    size_t keep = 0;
+    for (size_t i = 0; i < g_call_results.size(); ++i) {
+        if (g_call_results[i].call == hcall) {
+            targets.push_back(g_call_results[i].cb_va);
+        } else {
+            if (keep != i) g_call_results[keep] = g_call_results[i];
+            ++keep;
+        }
+    }
+    g_call_results.resize(keep);
+    return targets;
+}
+
 static uint32_t get_cb_scratch() {
     if (!g_cb_scratch_va) {
         g_cb_scratch_va = get_memory().heap_alloc(4096, 16, true);
@@ -858,8 +884,18 @@ void srs_FileWriteAsync(CpuCtx* ctx) {
     const char* fname = arg_cstr(ctx, 0);
     const void* data  = arg_ptr(ctx, 1);
     uint32_t sz       = arg32(ctx, 2);
-    SteamAPICall_t h = (g_steam.online && g_steam.storage && fname && data)
-                       ? vcall<SteamAPICall_t>(g_steam.storage, 2, fname, data, sz) : 0ull;
+    if (!fname || !data) { ret_stdcall64(ctx, 12, 0ull); return; }
+    if (g_steam.online && g_steam.storage) {
+        ret_stdcall64(ctx, 12, vcall<SteamAPICall_t>(g_steam.storage, 2, fname, data, sz));
+        return;
+    }
+    // Offline: the game marks its save slot busy before this call and only clears it from the call result,
+    // so a null handle here leaves it busy and the next save waits forever.
+    std::ofstream f(offline_save_dir() + "/" + fname, std::ios::binary);
+    const bool ok = f && f.write(reinterpret_cast<const char*>(data), sz);
+    std::lock_guard<std::mutex> lk(g_cb_mtx);
+    const SteamAPICall_t h = g_offline_next_call++;
+    g_offline_call_results.push_back({ h, 1331 /*RemoteStorageFileWriteAsyncComplete_t*/, ok ? 1 /*k_EResultOK*/ : 2 /*k_EResultFail*/ });
     ret_stdcall64(ctx, 12, h);
 }
 void srs_FileReadAsync(CpuCtx* ctx) {
@@ -1317,6 +1353,21 @@ void steam_RunCallbacks(CpuCtx* ctx) {
             }
             for (uint32_t cb : targets) invoke_guest_callback(ctx, cb, pva);
         }
+        std::vector<OfflineCallResult> done;
+        {
+            std::lock_guard<std::mutex> lk(g_cb_mtx);
+            done.swap(g_offline_call_results);
+        }
+        for (const auto& r : done) {
+            std::vector<uint32_t> targets = take_call_result_targets(r.call);
+            if (targets.empty()) { // not registered yet: keep it for the next pump
+                std::lock_guard<std::mutex> lk(g_cb_mtx);
+                g_offline_call_results.push_back(r);
+                continue;
+            }
+            uint32_t pva = marshal_callback_to_win32(ctx, r.id, reinterpret_cast<const uint8_t*>(&r.result), sizeof(r.result));
+            for (uint32_t cb : targets) invoke_guest_call_result(ctx, cb, pva, false, r.call);
+        }
         ret_cdecl(ctx, 0);
         return;
     }
@@ -1329,20 +1380,7 @@ void steam_RunCallbacks(CpuCtx* ctx) {
             Host_SteamAPICallCompleted_t comp{};
             std::memcpy(&comp, msg.m_pubParam, sizeof(comp));
 
-            std::vector<uint32_t> targets;
-            {
-                std::lock_guard<std::mutex> lk(g_cb_mtx);
-                size_t keep = 0;
-                for (size_t i = 0; i < g_call_results.size(); ++i) {
-                    if (g_call_results[i].call == comp.m_hAsyncCall) {
-                        targets.push_back(g_call_results[i].cb_va);
-                    } else {
-                        if (keep != i) g_call_results[keep] = g_call_results[i];
-                        ++keep;
-                    }
-                }
-                g_call_results.resize(keep);
-            }
+            std::vector<uint32_t> targets = take_call_result_targets(comp.m_hAsyncCall);
 
             if (!targets.empty()) {
                 std::vector<uint8_t> buf(std::max<uint32_t>(comp.m_cubParam, 4u), 0);
