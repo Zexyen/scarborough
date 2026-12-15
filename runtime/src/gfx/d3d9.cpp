@@ -2440,6 +2440,18 @@ struct D3D9Device {
             auto* t14 = com_get<D3D9Texture>(ctx, cur_tex_va[14]);
             if (t14 && t14->format == 114 /*R32F*/ && (t14->usage & 1u) && t14->orig_width != width) fix_taps = false;
         }
+        // Soft particles use 0.5 / c194 as the half pixel offset of their lookup in the screen depth copy, so
+        // the 720p size moves that lookup a pixel at 4K and leaves a bright line on edges against the sky.
+        // Only passes that read a colour render target are blurs, the rest keep the size the game gave.
+        if (fix_taps) {
+            bool reads_color_rt = false;
+            for (uint32_t m = ps->translated.sampler_mask & 0xFFFFu; m && !reads_color_rt; m &= m - 1) {
+                const int u = std::countr_zero(m);
+                auto* t = cur_tex_va[u] ? com_get<D3D9Texture>(ctx, cur_tex_va[u]) : nullptr;
+                reads_color_rt = t && (t->usage & 1u) && t->format != 114 /*R32F*/;
+            }
+            fix_taps = reads_color_rt;
+        }
         if (ps_consts_dirty || !f.ubo_ps_pushed || fix_taps != ps_taps_fixed) {
             ps_taps_fixed = fix_taps;
             if (fix_taps) { ps_size[0] = sw * 720.0f / sh; ps_size[1] = 720.0f; }
