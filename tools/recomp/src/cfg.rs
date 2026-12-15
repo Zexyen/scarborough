@@ -166,6 +166,9 @@ fn looks_like_real_function(pe: &PeImage, start_va: u32) -> bool {
     true
 }
 
+// The largest switch in the Steam exe has 5245 cases (0x008cc3d4, issue 55)
+const MAX_TABLE_ENTRIES: usize = 65536;
+
 fn try_extract_jump_table(
     pe: &PeImage,
     func_va: u32,
@@ -226,7 +229,7 @@ fn try_extract_jump_table(
             )
         {
             let imm = pi.immediate32() as usize;
-            if imm <= 4096 {
+            if imm <= MAX_TABLE_ENTRIES {
                 max_entries = Some(imm + 1);
                 break;
             }
@@ -249,7 +252,7 @@ fn try_extract_jump_table(
         max_entries
     };
 
-    let limit = table_cap.unwrap_or(512).min(4096);
+    let limit = table_cap.unwrap_or(512).min(MAX_TABLE_ENTRIES + 1);
     let jmp_va = jmp_instr.ip32();
     let mut targets = Vec::new();
 
