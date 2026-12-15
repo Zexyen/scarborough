@@ -1556,6 +1556,7 @@ const HOOKED_FUNCS: &[u32] = &[
     0x0043ad90, // scene colour blend; the "Disable Gradient" setting (runtime/src/mods/mods.cpp)
     0x0045b4a0, // applies a 30/60 fps request; the "60 FPS Cutscenes" setting
     0x00424b50, // gauge draw; the "Easier Mashing" setting catches the mash prompt's call
+    0x00447850, // builds the tone map screen quad; the runtime makes it reach the right and bottom edges
 ];
 
 pub fn lift_all(pe: &PeImage, analysis: &AnalysisResult, out_dir: &Path, num_shards: usize) -> Result<(), String> {
