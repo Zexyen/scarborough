@@ -105,6 +105,21 @@ constexpr uint32_t VA_MASH_GAUGE_RET      = 0x004a8f17u; // return address of th
 // from before tone mapping and shows as a darker edge. And the half texel is half a 720p texel, which above 720p is
 // more than one pixel, so the pass reads one pixel to the right and below and wraps at the edge. HOOKED_FUNCS.
 constexpr uint32_t VA_SCREEN_QUAD_INIT_FN = 0x00447850u;
+// Route 666 bike motion blur depth-mask fix (issue #57): the motion-blur prepass runs the draw list twice, first for
+// velocity (0x51adef4 == 0) and then into an R32F depth mask (0x51adef4 == 1). Every sibling model drawer checks
+// 0x51adef4 and dispatches to vtable[+0xc] (depth pass), but sub_0042cbf0 (vtable 0x00da4920 slot +0x08, used by
+// highway chunks) omits that check and draws diffuse colour into the R32F depth target instead. Slot 1 draw items also
+// leave +0x08/+0x0c/+0x10 uninitialized (sub_0042cbf0 reads them from the model directly while vtable[+0xc] reads them
+// from the item), so we populate them before tail-calling vtable[+0xc]. Called only via vtable dispatch.
+constexpr uint32_t VA_BLUR_SRC_DRAW_FN       = 0x0042cbf0u;
+constexpr uint32_t VA_DEPTH_PASS_FLAG        = 0x051adef4u; // non-zero during R32F depth/mask passes
+// Depth/prepass override-shader BaseVertexIndex fix (issue #57): sub_00d6b3e0 (static models) and sub_00d6eb20
+// (skinned models) bind the override shader at [this+0x34] when [this+0x38] != 0, but unconditionally write the batch's
+// min_idx / num_verts / BaseVertexIndex (+0x10/+0x14/+0x18) to the normal shader slot [this + idx*0x2d4 + 0x3c]. That
+// leaves the override shader with BaseVertexIndex = 0, so batches beyond vertex 65535 (such as Route 666's bridge) draw
+// scrambled triangles across the sky in the prepass. Both are called only via vtable dispatch.
+constexpr uint32_t VA_STAGE_OVERRIDE_DRAW_FN = 0x00d6b3e0u;
+constexpr uint32_t VA_SKIN_OVERRIDE_DRAW_FN  = 0x00d6eb20u;
 
 constexpr uint32_t VA_SAVE_BUSY           = 0x05bb1ac8u; // save manager busy flag (0 = idle)
 
@@ -179,6 +194,9 @@ GuestFunc   g_orig_gradient_blend = nullptr;
 GuestFunc   g_orig_fps_apply   = nullptr;
 GuestFunc   g_orig_gauge_draw  = nullptr;
 GuestFunc   g_orig_screen_quad_init = nullptr;
+GuestFunc   g_orig_blur_src_draw = nullptr;
+GuestFunc   g_orig_stage_override_draw = nullptr;
+GuestFunc   g_orig_skin_override_draw = nullptr;
 
 constexpr float kGameSpeeds[] = { 0.25f, 0.50f, 0.75f, 1.00f, 1.10f, 1.20f, 1.25f, 1.50f, 2.00f };
 constexpr const char* kGameSpeedLabels[] = {
@@ -591,6 +609,68 @@ void hook_gauge_draw(CpuCtx* __restrict ctx) {
         wrf32(ctx->mem, ctx->esp + 4u, rdf32(ctx->mem, mash + 0x28u) / 1.5f + rdf32(ctx->mem, mash + 0x2cu));
     }
     g_orig_gauge_draw(ctx);
+}
+
+void hook_blur_src_draw(CpuCtx* __restrict ctx) {
+    if (rd32(ctx->mem, VA_DEPTH_PASS_FLAG) != 0) {
+        uint8_t* mem = ctx->mem;
+        const uint32_t item = ctx->ecx;
+        const uint32_t vtbl = is_valid_guest_ptr(item) ? rd32(mem, item) : 0u;
+        const uint32_t depth_fn = is_valid_guest_ptr(vtbl) ? rd32(mem, vtbl + 0xcu) : 0u;
+        const uint32_t mdl_ptr_ptr = is_valid_guest_ptr(item) ? rd32(mem, item + 0x4u) : 0u;
+        const uint32_t mdl = is_valid_guest_ptr(mdl_ptr_ptr) ? rd32(mem, mdl_ptr_ptr) : 0u;
+        if (is_valid_guest_ptr(mdl) && depth_fn) {
+            wr32(mem, item + 0x8u, 0u);
+            wr32(mem, item + 0xcu, rd32(mem, mdl + 0x98u));
+            wr32(mem, item + 0x10u, rd32(mem, mdl + 0x9cu));
+            dispatch_tail(ctx, depth_fn);
+            return;
+        }
+    }
+    g_orig_blur_src_draw(ctx);
+}
+
+static void run_override_shader_draw(CpuCtx* __restrict ctx, GuestFunc orig) {
+    uint8_t* mem = ctx->mem;
+    const uint32_t self = ctx->ecx;
+    uint32_t normal_sh = 0;
+    uint32_t saved_min = 0, saved_num = 0, saved_base = 0;
+    if (is_valid_guest_ptr(self) && rd32(mem, self + 0x38u) != 0) {
+        const uint32_t ov_sh = rd32(mem, self + 0x34u);
+        const uint32_t mdl   = rd32(mem, self + 0x8u);
+        if (is_valid_guest_ptr(ov_sh) && is_valid_guest_ptr(mdl)) {
+            const uint32_t batches = rd32(mem, mdl + 0x9cu);
+            if (is_valid_guest_ptr(batches)) {
+                const uint32_t batch_idx = rd32(mem, ctx->esp + 4u);
+                const uint32_t batch = batches + batch_idx * 0x60u;
+                wr32(mem, ov_sh + 0x10u, rd32(mem, batch + 0x2cu));
+                wr32(mem, ov_sh + 0x14u, rd32(mem, batch + 0x30u));
+                wr32(mem, ov_sh + 0x18u, rd32(mem, batch + 0x34u));
+                const uint32_t sh_idx = rd32(mem, self + 0xe64u);
+                const uint32_t cand = self + sh_idx * 0x2d4u + 0x3cu;
+                if (cand != ov_sh && is_valid_guest_ptr(cand)) {
+                    normal_sh  = cand;
+                    saved_min  = rd32(mem, normal_sh + 0x10u);
+                    saved_num  = rd32(mem, normal_sh + 0x14u);
+                    saved_base = rd32(mem, normal_sh + 0x18u);
+                }
+            }
+        }
+    }
+    orig(ctx);
+    if (normal_sh) {
+        wr32(mem, normal_sh + 0x10u, saved_min);
+        wr32(mem, normal_sh + 0x14u, saved_num);
+        wr32(mem, normal_sh + 0x18u, saved_base);
+    }
+}
+
+void hook_stage_override_draw(CpuCtx* __restrict ctx) {
+    run_override_shader_draw(ctx, g_orig_stage_override_draw);
+}
+
+void hook_skin_override_draw(CpuCtx* __restrict ctx) {
+    run_override_shader_draw(ctx, g_orig_skin_override_draw);
 }
 
 // ============================================================================
@@ -2261,6 +2341,12 @@ void mods_init(uint8_t* guest_mem) {
         if (!g_orig_gauge_draw) register_guest_hook(VA_GAUGE_DRAW_FN, nullptr);
         g_orig_screen_quad_init = register_guest_hook(VA_SCREEN_QUAD_INIT_FN, &hook_screen_quad_init);
         if (!g_orig_screen_quad_init) register_guest_hook(VA_SCREEN_QUAD_INIT_FN, nullptr);
+        g_orig_blur_src_draw = register_guest_hook(VA_BLUR_SRC_DRAW_FN, &hook_blur_src_draw);
+        if (!g_orig_blur_src_draw) register_guest_hook(VA_BLUR_SRC_DRAW_FN, nullptr);
+        g_orig_stage_override_draw = register_guest_hook(VA_STAGE_OVERRIDE_DRAW_FN, &hook_stage_override_draw);
+        if (!g_orig_stage_override_draw) register_guest_hook(VA_STAGE_OVERRIDE_DRAW_FN, nullptr);
+        g_orig_skin_override_draw = register_guest_hook(VA_SKIN_OVERRIDE_DRAW_FN, &hook_skin_override_draw);
+        if (!g_orig_skin_override_draw) register_guest_hook(VA_SKIN_OVERRIDE_DRAW_FN, nullptr);
     }
     std::fprintf(stderr, "[scarborough mods] Initialized (DoF=%d, Aspect=%d, FOV=%d, VSync=%d)\n",
                  static_cast<int>(g_settings.dof_mode),
