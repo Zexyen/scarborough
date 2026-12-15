@@ -99,7 +99,9 @@ std::string reg_name(bool is_ps, uint32_t rtype, uint32_t rnum, bool rel_addr, u
             }
             return "a_in_" + std::to_string(rnum & 15);
         case 2:  // CONST
-            if (rel_addr) return "c[clamp(" + std::to_string(rnum) + " + " + rel_offset_expr(rel_tok) + ", 0, 255)]";
+            // Relative reads go straight to the constant buffer, as in D3D9 where DEF constants do not apply to
+            // them. Through the local copy, a variable index keeps all 256 constants copied for every vertex.
+            if (rel_addr) return std::string(is_ps ? "ps_c" : "vs_c") + "[clamp(" + std::to_string(rnum) + " + " + rel_offset_expr(rel_tok) + ", 0, 255)]";
             return "c[" + std::to_string(rnum & 255) + "]";
         case 3:  // ADDR (VS) / TEXTURE (PS)
             return is_ps ? ("v_tex[" + std::to_string(rnum & 15) + "]") : "a0";
