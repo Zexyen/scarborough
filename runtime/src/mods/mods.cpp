@@ -99,6 +99,12 @@ constexpr uint32_t FLAG_SYSTEM_30FPS      = 0x00200000u; // bit of VA_FLAG_SYSTE
 // before that divide (its detour at 0x004a8eff). HOOKED_FUNCS.
 constexpr uint32_t VA_GAUGE_DRAW_FN       = 0x00424b50u;
 constexpr uint32_t VA_MASH_GAUGE_RET      = 0x004a8f17u; // return address of the mash prompt's call
+// Builds the vertex buffers of the screen quad (and two screen triangles) that the tone map pass draws, from constants
+// laid out for 1280x720: the quad's corners are (-1,-1) and (1279,719), with texture coordinates (x + 0.5) / 1280.
+// That is one unit short of the right and bottom edges, so a strip there (1 px at 720p, 3 px at 4K) keeps the picture
+// from before tone mapping and shows as a darker edge. And the half texel is half a 720p texel, which above 720p is
+// more than one pixel, so the pass reads one pixel to the right and below and wraps at the edge. HOOKED_FUNCS.
+constexpr uint32_t VA_SCREEN_QUAD_INIT_FN = 0x00447850u;
 
 constexpr uint32_t VA_SAVE_BUSY           = 0x05bb1ac8u; // save manager busy flag (0 = idle)
 
@@ -172,6 +178,7 @@ GuestFunc   g_orig_take_damage = nullptr;
 GuestFunc   g_orig_gradient_blend = nullptr;
 GuestFunc   g_orig_fps_apply   = nullptr;
 GuestFunc   g_orig_gauge_draw  = nullptr;
+GuestFunc   g_orig_screen_quad_init = nullptr;
 
 constexpr float kGameSpeeds[] = { 0.25f, 0.50f, 0.75f, 1.00f, 1.10f, 1.20f, 1.25f, 1.50f, 2.00f };
 constexpr const char* kGameSpeedLabels[] = {
@@ -553,6 +560,28 @@ void hook_fps_apply(CpuCtx* __restrict ctx) {
     wr32(ctx->mem, VA_FPS_PENDING, 0u);
     wr32(ctx->mem, VA_FLAG_SYSTEM, rd32(ctx->mem, VA_FLAG_SYSTEM) & ~FLAG_SYSTEM_30FPS);
     ctx->esp += 4u; // ret
+}
+
+void hook_screen_quad_init(CpuCtx* __restrict ctx) {
+    // The pass copies a texture of the target's size with point sampling, so any offset inside the texel reads the
+    // same texel. 1/16 of a 720p texel stays inside it up to 16 times 720p.
+    constexpr float o = 1.0f / 16.0f;
+    static const struct { uint32_t va; float was, now; } k[] = {
+        { 0x00da5864u, 1279.0f,            1280.0f },                 // quad right; sub_00b1af10 reads it too, so restore
+        { 0x00da5860u, 719.0f,             720.0f },                  // quad bottom
+        { 0x00da585cu, -0.5f / 1280.0f,    (-1.0f + o) / 1280.0f },   // u at x = -1
+        { 0x00da5858u, -0.5f / 720.0f,     (-1.0f + o) / 720.0f },    // v at y = -1
+        { 0x00da5854u, 1279.5f / 1280.0f,  (1280.0f + o) / 1280.0f }, // u at quad right
+        { 0x00da5850u, 719.5f / 720.0f,    (720.0f + o) / 720.0f },   // v at quad bottom
+        { 0x00da5844u, 2559.5f / 1280.0f,  (2559.0f + o) / 1280.0f }, // u at x = 2559 (triangle, position kept)
+        { 0x00da5840u, 1439.5f / 720.0f,   (1439.0f + o) / 720.0f },  // v at y = 1439
+    };
+    uint8_t* mem = ctx->mem;
+    bool known = true; // only the build these were read from
+    for (const auto& c : k) known = known && std::fabs(rdf32(mem, c.va) - c.was) < 1e-6f;
+    if (known) for (const auto& c : k) wrf32(mem, c.va, c.now);
+    g_orig_screen_quad_init(ctx);
+    if (known) for (const auto& c : k) wrf32(mem, c.va, c.was);
 }
 
 void hook_gauge_draw(CpuCtx* __restrict ctx) {
@@ -2230,6 +2259,8 @@ void mods_init(uint8_t* guest_mem) {
         if (!g_orig_fps_apply) register_guest_hook(VA_FPS_APPLY_FN, nullptr);
         g_orig_gauge_draw = register_guest_hook(VA_GAUGE_DRAW_FN, &hook_gauge_draw);
         if (!g_orig_gauge_draw) register_guest_hook(VA_GAUGE_DRAW_FN, nullptr);
+        g_orig_screen_quad_init = register_guest_hook(VA_SCREEN_QUAD_INIT_FN, &hook_screen_quad_init);
+        if (!g_orig_screen_quad_init) register_guest_hook(VA_SCREEN_QUAD_INIT_FN, nullptr);
     }
     std::fprintf(stderr, "[scarborough mods] Initialized (DoF=%d, Aspect=%d, FOV=%d, VSync=%d)\n",
                  static_cast<int>(g_settings.dof_mode),
