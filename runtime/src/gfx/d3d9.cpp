@@ -46,7 +46,7 @@ uint32_t g_native_present_interval = 0;
 // ---------------- Constants & Utilities ----------------
 
 static constexpr uint32_t MAX_FRAMES = 2;
-static constexpr VkDeviceSize UBO_RING_BYTES    = 24u * 1024u * 1024u; // 24 MB / frame
+static constexpr VkDeviceSize UBO_CHUNK_BYTES   = 24u * 1024u * 1024u; // 24 MB / chunk, grows on demand
 static constexpr VkDeviceSize UPLOAD_RING_BYTES = 32u * 1024u * 1024u; // 32 MB / frame
 
 static inline VkDeviceSize align_up(VkDeviceSize v, VkDeviceSize a) {
@@ -639,6 +639,8 @@ constexpr int kDescImageSlots = 20;
 constexpr int kVtxSlot0 = 16;
 
 struct DescSetKey {
+    VkBuffer    vs_ubo_buf = VK_NULL_HANDLE;
+    VkBuffer    ps_ubo_buf = VK_NULL_HANDLE;
     VkImageView views[kDescImageSlots] = {};
     VkSampler   samplers[kDescImageSlots] = {};
     bool operator==(const DescSetKey& o) const {
@@ -648,6 +650,8 @@ struct DescSetKey {
 struct DescSetKeyHash {
     size_t operator()(const DescSetKey& k) const {
         uint64_t h = 0x517cc1b727220a95ull;
+        h = hash_combine(h, reinterpret_cast<uint64_t>(k.vs_ubo_buf));
+        h = hash_combine(h, reinterpret_cast<uint64_t>(k.ps_ubo_buf));
         for (int i = 0; i < kDescImageSlots; ++i) {
             h = hash_combine(h, reinterpret_cast<uint64_t>(k.views[i]));
             h = hash_combine(h, reinterpret_cast<uint64_t>(k.samplers[i]));
@@ -707,14 +711,21 @@ struct FrameData {
     bool            recording = false;
     uint64_t        submitted_serial = 0;
 
-    // Persistently-mapped per-frame UBO ring
-    VkBuffer        ubo_buf = VK_NULL_HANDLE;
-    SlabAlloc       ubo_alloc{};
-    VkDeviceSize    ubo_pos = 0;
-    uint32_t        cur_vs_ubo_off = 0;
-    uint32_t        cur_ps_ubo_off = 0;
-    bool            ubo_vs_pushed = false;
-    bool            ubo_ps_pushed = false;
+    struct UboChunk {
+        VkBuffer  buf = VK_NULL_HANDLE;
+        SlabAlloc alloc{};
+    };
+
+    // Persistently-mapped per-frame UBO chunks (grows on demand so a heavy frame never wraps and stomps earlier draws)
+    std::vector<UboChunk> ubo_chunks;
+    uint32_t              cur_ubo_chunk = 0;
+    VkDeviceSize          ubo_pos = 0;
+    VkBuffer              cur_vs_ubo_buf = VK_NULL_HANDLE;
+    VkBuffer              cur_ps_ubo_buf = VK_NULL_HANDLE;
+    uint32_t              cur_vs_ubo_off = 0;
+    uint32_t              cur_ps_ubo_off = 0;
+    bool                  ubo_vs_pushed = false;
+    bool                  ubo_ps_pushed = false;
 
     // Persistently-mapped per-frame staging / UP ring
     VkBuffer        upload_buf = VK_NULL_HANDLE;
@@ -1356,8 +1367,11 @@ struct D3D9Device {
             for (auto pool : f.desc_pools) vkResetDescriptorPool(device, pool, 0);
             f.cur_pool_idx = 0;
             f.desc_cache.clear();
+            f.cur_ubo_chunk = 0;
             f.ubo_pos = 0;
             f.upload_pos = 0;
+            f.cur_vs_ubo_buf = VK_NULL_HANDLE;
+            f.cur_ps_ubo_buf = VK_NULL_HANDLE;
             f.ubo_vs_pushed = false;
             f.ubo_ps_pushed = false;
             vs_consts_dirty = true;
@@ -1663,10 +1677,13 @@ struct D3D9Device {
             VkSemaphoreCreateInfo sci{}; sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
             vkCreateSemaphore(device, &sci, nullptr, &f.image_available);
 
-            create_buffer(UBO_RING_BYTES,
-                          VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                          f.ubo_buf, f.ubo_alloc);
+            FrameData::UboChunk ubo_chunk{};
+            if (create_buffer(UBO_CHUNK_BYTES,
+                              VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                              ubo_chunk.buf, ubo_chunk.alloc)) {
+                f.ubo_chunks.push_back(ubo_chunk);
+            }
             create_buffer(UPLOAD_RING_BYTES,
                           VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
@@ -1973,8 +1990,8 @@ struct D3D9Device {
         }
 
         VkDescriptorBufferInfo buf_info[2]{};
-        buf_info[0] = { f.ubo_buf, 0, sizeof(ShaderConstBlock) };
-        buf_info[1] = { f.ubo_buf, 0, sizeof(ShaderConstBlock) };
+        buf_info[0] = { key.vs_ubo_buf, 0, sizeof(ShaderConstBlock) };
+        buf_info[1] = { key.ps_ubo_buf, 0, sizeof(ShaderConstBlock) };
 
         VkDescriptorImageInfo img_info[kDescImageSlots]{};
         VkWriteDescriptorSet writes[2 + kDescImageSlots]{};
@@ -2280,17 +2297,40 @@ struct D3D9Device {
 
     // ---- Push UBO Constants ----
 
-    uint32_t push_ubo_slot(const ShaderConstBlock& blk) {
+    void push_ubo_slot(const ShaderConstBlock& blk, VkBuffer& out_buf, uint32_t& out_off) {
         FrameData& f = frames[frame_idx];
-        if (f.ubo_pos + ubo_slot_stride > UBO_RING_BYTES) {
-            f.ubo_pos = 0;
+        if (f.ubo_chunks.empty()) {
+            out_buf = VK_NULL_HANDLE;
+            out_off = 0;
+            return;
         }
+        if (f.ubo_pos + ubo_slot_stride > UBO_CHUNK_BYTES) {
+            uint32_t next_chunk = f.cur_ubo_chunk + 1;
+            if (next_chunk >= f.ubo_chunks.size()) {
+                FrameData::UboChunk chunk{};
+                if (create_buffer(UBO_CHUNK_BYTES,
+                                  VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                  chunk.buf, chunk.alloc)) {
+                    f.ubo_chunks.push_back(chunk);
+                }
+            }
+            if (next_chunk < f.ubo_chunks.size()) {
+                f.cur_ubo_chunk = next_chunk;
+                f.ubo_pos = 0;
+            } else {
+                // OOM fallback: reuse current chunk start rather than writing out of bounds
+                f.ubo_pos = 0;
+            }
+        }
+        auto& chunk = f.ubo_chunks[f.cur_ubo_chunk];
         uint32_t off = static_cast<uint32_t>(f.ubo_pos);
-        if (f.ubo_alloc.mapped) {
-            std::memcpy(f.ubo_alloc.mapped + off, &blk, sizeof(ShaderConstBlock));
+        if (chunk.alloc.mapped) {
+            std::memcpy(chunk.alloc.mapped + off, &blk, sizeof(ShaderConstBlock));
         }
         f.ubo_pos += ubo_slot_stride;
-        return off;
+        out_buf = chunk.buf;
+        out_off = off;
     }
 
     // ---- Draw Preparation & State Sync (caller holds cmd_mtx) ----
@@ -2423,7 +2463,7 @@ struct D3D9Device {
 
         FrameData& f = frames[frame_idx];
         if (vs_consts_dirty || !f.ubo_vs_pushed) {
-            f.cur_vs_ubo_off = push_ubo_slot(vs_consts);
+            push_ubo_slot(vs_consts, f.cur_vs_ubo_buf, f.cur_vs_ubo_off);
             vs_consts_dirty = false;
             f.ubo_vs_pushed = true;
         }
@@ -2455,11 +2495,14 @@ struct D3D9Device {
         if (ps_consts_dirty || !f.ubo_ps_pushed || fix_taps != ps_taps_fixed) {
             ps_taps_fixed = fix_taps;
             if (fix_taps) { ps_size[0] = sw * 720.0f / sh; ps_size[1] = 720.0f; }
-            f.cur_ps_ubo_off = push_ubo_slot(ps_consts);
+            push_ubo_slot(ps_consts, f.cur_ps_ubo_buf, f.cur_ps_ubo_off);
             if (fix_taps) { ps_size[0] = sw; ps_size[1] = sh; }
             ps_consts_dirty = false;
             f.ubo_ps_pushed = true;
         }
+        dkey.vs_ubo_buf = f.cur_vs_ubo_buf;
+        dkey.ps_ubo_buf = f.cur_ps_ubo_buf;
+        if (!dkey.vs_ubo_buf || !dkey.ps_ubo_buf) return false;
 
         // 5) Build PipelineKey & Vertex Input Bindings
         PipelineKey pkey;
