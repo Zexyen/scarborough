@@ -297,7 +297,8 @@ void xinput_SetState(CpuCtx* ctx) {
         uint16_t lo = rd16(ctx->mem, vib_va + 0);
         uint16_t hi = rd16(ctx->mem, vib_va + 2);
         // XInput rumble is level-triggered; the game sends (0,0) itself when an effect ends
-        SDL_RumbleGamepad(g_pad, lo, hi, 0xFFFF);
+        const uint32_t pct = static_cast<uint32_t>(mods_get_settings().rumble_pct); // "Rumble Intensity"
+        SDL_RumbleGamepad(g_pad, static_cast<uint16_t>(lo * pct / 100u), static_cast<uint16_t>(hi * pct / 100u), 0xFFFF);
         ret_stdcall(ctx, 8, 0);
         return;
     }

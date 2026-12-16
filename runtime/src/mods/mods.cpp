@@ -275,6 +275,7 @@ void save_settings() {
     for (int i = 0; i < 4; ++i) f << "dpad_pair" << i << "=" << g_settings.dpad_pairs[i] << "\n";
     f << "pad_map_in_menus=" << (g_settings.pad_map_in_menus ? 1 : 0) << "\n";
     f << "dpad_down_taunt=" << (g_settings.dpad_down_taunt ? 1 : 0) << "\n";
+    f << "rumble_pct="      << g_settings.rumble_pct << "\n";
     for (int i = 0; i < kPadInputCount; ++i) f << "pad_map_" << kPadKeys[i] << "=" << int{g_settings.pad_map[i]} << "\n";
 }
 
@@ -309,6 +310,7 @@ void load_settings() {
         else if (k == "dpad_weapons") g_settings.dpad_weapons = (v != 0);
         else if (k == "pad_map_in_menus") g_settings.pad_map_in_menus = (v != 0);
         else if (k == "dpad_down_taunt") g_settings.dpad_down_taunt = (v != 0);
+        else if (k == "rumble_pct") g_settings.rumble_pct = std::clamp(v / 10 * 10, 10, 100);
         else if (k.size() == 10 && k.compare(0, 9, "dpad_pair") == 0 && k[9] >= '0' && k[9] <= '3')
             g_settings.dpad_pairs[k[9] - '0'] = (v < 0 || v / 100 > 18 || v % 100 > 18) ? -1 : v;
         else if (k.compare(0, 8, "pad_map_") == 0) {
@@ -1034,6 +1036,16 @@ static const MenuItemDef kTab3Items[] = {
         "In gameplay, D-Pad Down taunts, as in Bayonetta 2. It replaces what D-Pad Down did there, the taunt button keeps working and menus keep D-Pad Down.",
         []() -> std::string { return yes_no(g_settings.dpad_down_taunt); },
         [](int) { g_settings.dpad_down_taunt = !g_settings.dpad_down_taunt; save_settings(); },
+        false
+    },
+    {
+        "Rumble Intensity",
+        "How strong the controller rumbles, as a share of what the game asks for.",
+        []() -> std::string { return std::to_string(g_settings.rumble_pct) + "%"; },
+        [](int d) {
+            g_settings.rumble_pct = (g_settings.rumble_pct / 10 - 1 + (d == 0 ? 1 : d) + 10) % 10 * 10 + 10; // 10..100, wraps
+            save_settings();
+        },
         false
     },
     PAD_ROW(PadA), PAD_ROW(PadB), PAD_ROW(PadX), PAD_ROW(PadY), PAD_ROW(PadLB), PAD_ROW(PadRB),
