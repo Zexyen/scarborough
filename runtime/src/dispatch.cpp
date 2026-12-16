@@ -13,6 +13,11 @@
 #include <unordered_map>
 #include <vector>
 
+#ifndef _WIN32
+#include <dlfcn.h>
+#include <execinfo.h>
+#endif
+
 namespace scarborough {
 
 namespace {
@@ -25,6 +30,20 @@ constexpr uint32_t PAGE_SIZE      = 1u << PAGE_BITS;
 constexpr uint32_t NUM_PAGES      = (GUEST_CODE_MAX - GUEST_CODE_MIN) >> PAGE_BITS;
 
 GuestFunc* g_guest_pages[NUM_PAGES] = {};
+// host address range of the lifted functions (not of the runtime's hooks), for the crash report
+uintptr_t g_lifted_lo = UINTPTR_MAX;
+uintptr_t g_lifted_hi = 0;
+
+void set_guest_function(uint32_t va, GuestFunc fn) {
+    if (va < GUEST_CODE_MIN || va >= GUEST_CODE_MAX) return;
+    uint32_t off  = va - GUEST_CODE_MIN;
+    uint32_t page = off >> PAGE_BITS;
+    uint32_t idx  = off & (PAGE_SIZE - 1);
+    if (!g_guest_pages[page]) {
+        g_guest_pages[page] = new GuestFunc[PAGE_SIZE]{};
+    }
+    g_guest_pages[page][idx] = fn;
+}
 
 struct HostThunk {
     HostFunc    fn   = nullptr;
@@ -53,14 +72,84 @@ RuntimeConfig g_config;
 std::mutex g_warn_mutex;
 std::unordered_map<std::string, int> g_warn_counts;
 
+// Guest registers and stack top of the crashing thread (null on host-only threads: audio, Steam, the GPU driver).
+void print_guest_ctx(CpuCtx* ctx) {
+    if (!ctx) return;
+    std::fprintf(stderr, "TID=%u LastEIP=0x%08x\n", ctx->thread_id, ctx->eip);
+    std::fprintf(stderr, "EAX=%08x ECX=%08x EDX=%08x EBX=%08x\n", ctx->eax, ctx->ecx, ctx->edx, ctx->ebx);
+    std::fprintf(stderr, "ESP=%08x EBP=%08x ESI=%08x EDI=%08x FS=%08x\n", ctx->esp, ctx->ebp, ctx->esi, ctx->edi, ctx->fs_base);
+    if (ctx->esp >= 0x70000000u && ctx->esp < 0x7FF00000u) {
+        std::fprintf(stderr, "Guest stack top (12 DWORDs):\n");
+        for (int i = 0; i < 12; ++i) {
+            uint32_t v = rd32(ctx->mem, ctx->esp + i * 4u);
+            std::fprintf(stderr, "  [esp+0x%02x] = 0x%08x%s\n", i * 4, v,
+                         (v >= 0x401000u && v < 0xd9c000u) ? "  <-- .text" : "");
+        }
+    }
+}
+
+constexpr int MAX_CRASH_FRAMES = 48;
+
+// The host call stack as module+offset, and for frames in lifted code the guest function they belong to. LastEIP only
+// moves at import and indirect calls, so without this a crash in lifted code cannot be placed.
+void print_host_frames(void* const* pcs, int n) {
+    uintptr_t fn_at[MAX_CRASH_FRAMES] = {};
+    uint32_t  va_at[MAX_CRASH_FRAMES] = {};
+    uintptr_t at[MAX_CRASH_FRAMES];
+    // every frame but the first holds a return address, which can be the first byte of the next function
+    for (int k = 0; k < n; ++k) at[k] = reinterpret_cast<uintptr_t>(pcs[k]) - (k ? 1 : 0);
+    for (uint32_t page = 0; page < NUM_PAGES; ++page) {
+        GuestFunc* tbl = g_guest_pages[page];
+        if (!tbl) continue;
+        for (uint32_t i = 0; i < PAGE_SIZE; ++i) {
+            uintptr_t fn = reinterpret_cast<uintptr_t>(tbl[i]);
+            if (fn < g_lifted_lo || fn > g_lifted_hi) continue; // a hook in the runtime
+            for (int k = 0; k < n; ++k) {
+                if (fn <= at[k] && fn > fn_at[k]) {
+                    fn_at[k] = fn;
+                    va_at[k] = GUEST_CODE_MIN + (page << PAGE_BITS) + i;
+                }
+            }
+        }
+    }
+    std::fprintf(stderr, "Host call stack:\n");
+    for (int k = 0; k < n; ++k) {
+        char path[512] = "?";
+        uintptr_t mod_base = 0;
+#ifdef _WIN32
+        HMODULE mod = nullptr;
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               static_cast<LPCSTR>(pcs[k]), &mod) && mod) {
+            mod_base = reinterpret_cast<uintptr_t>(mod);
+            if (!GetModuleFileNameA(mod, path, sizeof(path))) std::strcpy(path, "?");
+        }
+#else
+        Dl_info info{};
+        if (dladdr(pcs[k], &info) && info.dli_fname) {
+            mod_base = reinterpret_cast<uintptr_t>(info.dli_fbase);
+            std::snprintf(path, sizeof(path), "%s", info.dli_fname);
+        }
+#endif
+        const char* name = path;
+        for (const char* c = path; *c; ++c) if (*c == '/' || *c == '\\') name = c + 1;
+        std::fprintf(stderr, "  #%-2d %s+0x%zx", k, name, static_cast<size_t>(reinterpret_cast<uintptr_t>(pcs[k]) - mod_base));
+        // the last lifted function has no end address, so allow the largest one's size past it
+        if (fn_at[k] && at[k] < g_lifted_hi + 0x100000u) {
+            std::fprintf(stderr, "  sub_%08x+0x%zx", va_at[k], static_cast<size_t>(at[k] - fn_at[k]));
+        }
+        std::fprintf(stderr, "\n");
+    }
+}
+
 #ifdef _WIN32
 LONG WINAPI crash_exception_handler(EXCEPTION_POINTERS* ep) {
     auto& mem = get_memory();
     uintptr_t base = reinterpret_cast<uintptr_t>(mem.base);
-    DWORD code = ep && ep->ExceptionRecord ? ep->ExceptionRecord->ExceptionCode : 0;
-    uintptr_t fault = (ep && ep->ExceptionRecord && ep->ExceptionRecord->NumberParameters >= 2)
-                          ? static_cast<uintptr_t>(ep->ExceptionRecord->ExceptionInformation[1])
-                          : reinterpret_cast<uintptr_t>(ep && ep->ExceptionRecord ? ep->ExceptionRecord->ExceptionAddress : nullptr);
+    EXCEPTION_RECORD* rec = ep ? ep->ExceptionRecord : nullptr;
+    DWORD code = rec ? rec->ExceptionCode : 0;
+    uintptr_t fault = (rec && rec->NumberParameters >= 2)
+                          ? static_cast<uintptr_t>(rec->ExceptionInformation[1])
+                          : reinterpret_cast<uintptr_t>(rec ? rec->ExceptionAddress : nullptr);
     int64_t guest_va = static_cast<int64_t>(fault) - static_cast<int64_t>(base);
 
     std::fprintf(stderr, "\n================ SCARBOROUGH CRASH DIAGNOSTIC ================\n");
@@ -71,12 +160,34 @@ LONG WINAPI crash_exception_handler(EXCEPTION_POINTERS* ep) {
     } else {
         std::fprintf(stderr, " (outside guest 4GiB arena, base=%p)\n", mem.base);
     }
-    CpuCtx* ctx = tls_current_ctx;
-    if (ctx) {
-        std::fprintf(stderr, "TID=%u LastEIP=0x%08x\n", ctx->thread_id, ctx->eip);
-        std::fprintf(stderr, "EAX=%08x ECX=%08x EDX=%08x EBX=%08x\n", ctx->eax, ctx->ecx, ctx->edx, ctx->ebx);
-        std::fprintf(stderr, "ESP=%08x EBP=%08x ESI=%08x EDI=%08x FS=%08x\n", ctx->esp, ctx->ebp, ctx->esi, ctx->edi, ctx->fs_base);
+    if (rec && rec->NumberParameters >= 2) {
+        ULONG_PTR kind = rec->ExceptionInformation[0];
+        std::fprintf(stderr, "Access: %s, code at %p\n", kind == 0 ? "read" : kind == 1 ? "write" : "execute",
+                     rec->ExceptionAddress);
     }
+    print_guest_ctx(tls_current_ctx);
+#if defined(_M_X64) || defined(__x86_64__)
+    if (ep && ep->ContextRecord) {
+        CONTEXT c = *ep->ContextRecord;
+        void* pcs[MAX_CRASH_FRAMES];
+        int n = 0;
+        while (n < MAX_CRASH_FRAMES && c.Rip) {
+            pcs[n++] = reinterpret_cast<void*>(c.Rip);
+            DWORD64 image = 0;
+            if (PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry(c.Rip, &image, nullptr)) {
+                void* handler_data = nullptr;
+                DWORD64 establisher = 0;
+                RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, c.Rip, rf, &c, &handler_data, &establisher, nullptr);
+            } else {
+                // no unwind data: a leaf function, or a call through a bad pointer, so the return address is at RSP
+                if (IsBadReadPtr(reinterpret_cast<void*>(c.Rsp), 8)) break;
+                c.Rip = *reinterpret_cast<DWORD64*>(c.Rsp);
+                c.Rsp += 8;
+            }
+        }
+        print_host_frames(pcs, n);
+    }
+#endif
     std::fprintf(stderr, "==============================================================\n");
     std::fflush(stderr);
     return EXCEPTION_EXECUTE_HANDLER;
@@ -96,20 +207,9 @@ void crash_signal_handler(int sig, siginfo_t* info, void* /*ucontext*/) {
         std::fprintf(stderr, " (outside guest 4GiB arena, base=%p)\n", mem.base);
     }
 
-    CpuCtx* ctx = tls_current_ctx;
-    if (ctx) {
-        std::fprintf(stderr, "TID=%u LastEIP=0x%08x\n", ctx->thread_id, ctx->eip);
-        std::fprintf(stderr, "EAX=%08x ECX=%08x EDX=%08x EBX=%08x\n", ctx->eax, ctx->ecx, ctx->edx, ctx->ebx);
-        std::fprintf(stderr, "ESP=%08x EBP=%08x ESI=%08x EDI=%08x FS=%08x\n", ctx->esp, ctx->ebp, ctx->esi, ctx->edi, ctx->fs_base);
-        std::fprintf(stderr, "Guest stack top (12 DWORDs):\n");
-        if (ctx->esp >= 0x70000000u && ctx->esp < 0x7FF00000u) {
-            for (int i = 0; i < 12; ++i) {
-                uint32_t v = rd32(ctx->mem, ctx->esp + i * 4u);
-                std::fprintf(stderr, "  [esp+0x%02x] = 0x%08x%s\n", i * 4, v,
-                             (v >= 0x401000u && v < 0xd9c000u) ? "  <-- .text" : "");
-            }
-        }
-    }
+    print_guest_ctx(tls_current_ctx);
+    void* pcs[MAX_CRASH_FRAMES];
+    print_host_frames(pcs, backtrace(pcs, MAX_CRASH_FRAMES));
     std::fprintf(stderr, "==============================================================\n");
     std::fflush(stderr);
     std::_Exit(128 + sig);
@@ -140,19 +240,14 @@ void install_crash_handler() {
 }
 
 void register_guest_function(uint32_t va, GuestFunc fn) {
-    if (va < GUEST_CODE_MIN || va >= GUEST_CODE_MAX) return;
-    uint32_t off  = va - GUEST_CODE_MIN;
-    uint32_t page = off >> PAGE_BITS;
-    uint32_t idx  = off & (PAGE_SIZE - 1);
-    if (!g_guest_pages[page]) {
-        g_guest_pages[page] = new GuestFunc[PAGE_SIZE]{};
-    }
-    g_guest_pages[page][idx] = fn;
+    set_guest_function(va, fn);
+    g_lifted_lo = std::min(g_lifted_lo, reinterpret_cast<uintptr_t>(fn));
+    g_lifted_hi = std::max(g_lifted_hi, reinterpret_cast<uintptr_t>(fn));
 }
 
 GuestFunc register_guest_hook(uint32_t va, GuestFunc hook_fn) {
     GuestFunc prev = lookup_guest_function(va);
-    register_guest_function(va, hook_fn);
+    set_guest_function(va, hook_fn);
     return prev;
 }
 

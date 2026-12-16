@@ -6,7 +6,14 @@
 
 namespace scarborough {
 
-void register_all_guest_functions() {}
+// A lifted call chain that faults, for `scarborough --crash-test`: CI checks that the crash report names both functions.
+static void sub_00401010(CpuCtx* ctx) { wr32(ctx->mem, 0, 1); } // ctx->mem is null in that test
+static void sub_00401000(CpuCtx* ctx) { dispatch_call(ctx, 0x00401010u); ctx->eax = 1; }
+
+void register_all_guest_functions() {
+    register_guest_function(0x00401000u, &sub_00401000);
+    register_guest_function(0x00401010u, &sub_00401010);
+}
 
 // The lock-prefixed statements exactly as the lifter writes them (lifter.rs: Xchg, Add, Inc/Dec), so that every compiler
 // CI builds this file with compiles them. MSVC did not (issue 13), and CI has no lifted game code to find that out with.
