@@ -44,6 +44,7 @@ struct ScarboroughSettings {
     ShadowBlurMode shadow_blur     = ShadowBlurMode::Sharp;
     AspectMode     aspect_mode     = AspectMode::AutoNative; // Fed to the game as the PreserveAspect registry value
     int            fov_deg         = 0;     // 0 = Game Default, else 45..90 deg
+    bool           no_camera_roll  = false; // Chapter 14 missile flight: keep the horizon level
     VSyncMode      vsync_mode      = VSyncMode::Mailbox;
     bool           hide_hud        = false;
     bool           skip_intro_movies = true; // Hide the SEGA / PlatinumGames logos and the opening movie from the game
