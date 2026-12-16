@@ -2,6 +2,7 @@
 #include "scarborough/dispatch.h"
 #include "scarborough/memory.h"
 #include "scarborough/com.h"
+#include "scarborough/mods.h"
 
 #include <SDL3/SDL.h>
 #include <atomic>
@@ -323,6 +324,7 @@ struct WasapiAudioClient {
     uint32_t staging_va = 0;
     uint32_t staging_bytes = 0;
     bool     started = false;
+    bool     held = false; // device paused by Freeze Frame (F9)
     uint64_t frames_submitted = 0;
 };
 
@@ -390,6 +392,12 @@ void acli_GetCurrentPadding(CpuCtx* ctx) {
     auto* c = com_get<WasapiAudioClient>(ctx, arg32(ctx, 0));
     uint32_t out = arg32(ctx, 1);
     uint32_t pad = 0;
+    // Freeze Frame: the game polls this, so pause the device here while the frame is held. The queue then stays
+    // full, the game's mixer stops writing, and all audio (cutscene voices included) resumes where it stopped.
+    if (c && c->stream && c->started && mods_is_frame_held() != c->held) {
+        c->held = !c->held;
+        if (c->held) SDL_PauseAudioStreamDevice(c->stream); else SDL_ResumeAudioStreamDevice(c->stream);
+    }
     if (c && c->stream && c->block_align > 0) {
         int q = SDL_GetAudioStreamQueued(c->stream);
         if (q > 0) pad = std::min(c->buffer_frames, static_cast<uint32_t>(q) / c->block_align);
@@ -438,6 +446,7 @@ void acli_Start(CpuCtx* ctx) {
     auto* c = com_get<WasapiAudioClient>(ctx, arg32(ctx, 0));
     if (c) {
         c->started = true;
+        c->held = false;
         if (c->stream) SDL_ResumeAudioStreamDevice(c->stream);
     }
     ret_stdcall(ctx, 4, 0);

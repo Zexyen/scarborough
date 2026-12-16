@@ -128,6 +128,8 @@ void did_GetDeviceState(CpuCtx* ctx) {
         const bool* ks = SDL_GetKeyboardState(&numkeys);
         if (ks) {
             for (int sc = 0; sc < numkeys && sc < SDL_SCANCODE_COUNT; ++sc) {
+                // Freeze Frame hotkeys stay ours: a key press makes the game switch to keyboard & mouse and draw its cursor
+                if (sc == SDL_SCANCODE_F9 || sc == SDL_SCANCODE_F10) continue;
                 if (ks[sc]) {
                     uint8_t dik = sdl_to_dik(static_cast<SDL_Scancode>(sc));
                     if (dik) ctx->mem[dst_va + dik] = 0x80u;
