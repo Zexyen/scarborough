@@ -279,7 +279,9 @@ static bool soften_shadow_receiver(std::string& body) {
     const size_t prev = body.rfind('\n', els - 2);
     const size_t end = body.find("\n  }\n", els);
     if (prev == std::string::npos || end == std::string::npos || body.compare(prev + 1, 11, "  r[1].z = ") != 0) return false;
-    body.insert(end + 5, "  r[1].z = 0.5 + 0.5 * sc_soft_shadow(v_in[1], c[43].y);\n");
+    // The game's filter discards a pixel with no shadow on it, and this draw writes depth: without the discard
+    // it hides what is drawn later inside the shadow map's square (the glowing ground of the Jubileus arena).
+    body.insert(end + 5, "  r[1].z = sc_soft_shadow(v_in[1], c[43].y);\n  if (r[1].z <= 0.0) discard;\n  r[1].z = 0.5 + 0.5 * r[1].z;\n");
     return true;
 }
 
