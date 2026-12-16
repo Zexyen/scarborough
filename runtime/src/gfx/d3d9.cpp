@@ -732,11 +732,14 @@ struct FrameData {
     SlabAlloc       upload_alloc{};
     VkDeviceSize    upload_pos = 0;
 
-    // Last GetRenderTargetData copy recorded in this slot, readable once the slot is reused
-    VkBuffer        readback_buf = VK_NULL_HANDLE;
-    SlabAlloc       readback_alloc{};
-    uint32_t        readback_w = 0;
-    uint32_t        readback_h = 0;
+    // Last GetRenderTargetData copy of each source recorded in this slot, readable once the slot is reused
+    struct Readback {
+        VkImage   src = VK_NULL_HANDLE;
+        uint32_t  level = 0, w = 0, h = 0;
+        VkBuffer  buf = VK_NULL_HANDLE;
+        SlabAlloc alloc{};
+    };
+    std::vector<Readback> readbacks;
 
     // Per-frame descriptor pool(s) + descriptor set cache
     std::vector<VkDescriptorPool> desc_pools;
@@ -4035,7 +4038,9 @@ void dev_UpdateTexture(CpuCtx* ctx) {
 // leaves the destination black makes bright scenes far too bright. The copy is queued in this frame's
 // commands and the caller gets what the same frame slot read MAX_FRAMES frames ago: waiting for the GPU
 // here, as D3D9 does, stalls the game at a point where it is sensitive to time.
-// shortcut: one size per frame slot and only same-size 32-bit BGRA surfaces, extend if a caller needs more.
+// Each source keeps its own copy: the sea of Chapter 13 reads its 256x256 wave height map back in the same
+// frames as the 8x8 exposure read, to set the height of the player and the camera.
+// shortcut: only same-size 32-bit BGRA surfaces, extend if a caller needs more.
 void dev_GetRenderTargetData(CpuCtx* ctx) {
     auto* dev = com_get<D3D9Device>(ctx, arg32(ctx, 0));
     auto* src = com_get<D3D9Surface>(ctx, arg32(ctx, 1));
@@ -4049,30 +4054,36 @@ void dev_GetRenderTargetData(CpuCtx* ctx) {
         ensure_surface_sysmem(ctx, dst);
         if (rec && rec->image && !rec->is_depth && w == dst->width && h == dst->height && dst->sysmem_va) {
             VkCommandBuffer cmd = dev->ensure_recording(); // also waits for this slot's last commands
-            FrameData& f = dev->frames[dev->frame_idx];
-            if (f.readback_buf && f.readback_w == w && f.readback_h == h && f.readback_alloc.mapped) {
+            auto& rbs = dev->frames[dev->frame_idx].readbacks;
+            auto it = std::find_if(rbs.begin(), rbs.end(), [&](const FrameData::Readback& r) {
+                return r.src == rec->image && r.level == src->level && r.w == w && r.h == h;
+            });
+            if (it != rbs.end() && it->alloc.mapped) {
                 uint32_t pitch = dst->pitch ? dst->pitch : w * 4u;
                 for (uint32_t y = 0; y < h; ++y)
                     std::memcpy(ctx->mem + dst->sysmem_va + y * pitch,
-                                f.readback_alloc.mapped + static_cast<size_t>(y) * w * 4u, w * 4u);
-            } else {
-                dev->enqueue_destroy_buffer(f.readback_buf, f.readback_alloc);
-                f.readback_buf = VK_NULL_HANDLE;
-                f.readback_alloc = SlabAlloc{};
+                                it->alloc.mapped + static_cast<size_t>(y) * w * 4u, w * 4u);
+            } else if (it == rbs.end()) {
+                if (rbs.size() >= 8) { // sources that are gone (a new room, a new resolution)
+                    dev->enqueue_destroy_buffer(rbs.front().buf, rbs.front().alloc);
+                    rbs.erase(rbs.begin());
+                }
+                FrameData::Readback rb{ rec->image, src->level, w, h };
+                it = rbs.end();
                 if (dev->create_buffer(static_cast<VkDeviceSize>(w) * h * 4u, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                                       f.readback_buf, f.readback_alloc)) {
-                    f.readback_w = w;
-                    f.readback_h = h;
+                                       rb.buf, rb.alloc)) {
+                    rbs.push_back(rb);
+                    it = rbs.end() - 1;
                 }
             }
-            if (f.readback_buf) {
+            if (it != rbs.end()) {
                 dev->end_render_pass();
                 dev->transition_image(cmd, *rec, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
                 VkBufferImageCopy cp{};
                 cp.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, src->level, src->face, 1 };
                 cp.imageExtent = { w, h, 1 };
-                vkCmdCopyImageToBuffer(cmd, rec->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, f.readback_buf, 1, &cp);
+                vkCmdCopyImageToBuffer(cmd, rec->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, it->buf, 1, &cp);
             }
         }
     }
