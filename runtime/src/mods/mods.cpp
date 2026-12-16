@@ -2,6 +2,7 @@
 #include "scarborough/dispatch.h"
 #include "scarborough/memory.h"
 #include "scarborough/runtime.h"
+#include "scarborough/system_fonts.h"
 
 #include <SDL3/SDL.h>
 #include <ft2build.h>
@@ -350,34 +351,34 @@ void build_font_atlas() {
         return;
     }
 
-    const char* candidates[] = {
 #ifdef _WIN32
+    const std::vector<std::string> candidates = {
         "C:\\Windows\\Fonts\\georgiab.ttf",
         "C:\\Windows\\Fonts\\timesbd.ttf",
         "C:\\Windows\\Fonts\\palab.ttf",
         "C:\\Windows\\Fonts\\cambriab.ttf",
         "C:\\Windows\\Fonts\\georgia.ttf",
         "C:\\Windows\\Fonts\\arialbd.ttf",
-#else
-        "/usr/share/fonts/liberation/LiberationSerif-Bold.ttf",
-        "/usr/share/fonts/liberation/LiberationSerif-Regular.ttf",
-        "/usr/share/fonts/TTF/DejaVuSerif-Bold.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf",
-        "/usr/share/fonts/noto/NotoSerif-Bold.ttf",
-        "/usr/share/fonts/liberation/LiberationSans-Bold.ttf",
-#endif
     };
+#else
+    // The folder differs per distro, so search the font folders by file name.
+    const std::vector<std::string> candidates = scarborough::find_system_fonts({
+        "LiberationSerif-Bold.ttf", "LiberationSerif-Regular.ttf", "DejaVuSerif-Bold.ttf",
+        "NotoSerif-Bold.ttf", "FreeSerifBold.ttf", "DejaVuSerif.ttf", "NotoSerif-Regular.ttf",
+        "NotoSerif[wght].ttf", "LiberationSans-Bold.ttf", "DejaVuSans-Bold.ttf", "NotoSans-Bold.ttf",
+        "NotoSans[wght].ttf",
+    });
+#endif
 
     FT_Face face = nullptr;
-    for (const char* path : candidates) {
-        if (FT_New_Face(ft, path, 0, &face) == 0) {
-            std::fprintf(stderr, "[scarborough mods] Loaded native UI serif font: %s (%dpx)\n", path, kFontPx);
+    for (const std::string& path : candidates) {
+        if (FT_New_Face(ft, path.c_str(), 0, &face) == 0) {
+            std::fprintf(stderr, "[scarborough mods] Loaded native UI serif font: %s (%dpx)\n", path.c_str(), kFontPx);
             break;
         }
     }
     if (!face) {
-        std::fprintf(stderr, "[scarborough mods] Warning: no serif TTF found; UI text will be blank\n");
+        std::fprintf(stderr, "[scarborough mods] Warning: no UI font found; UI text will be blank. Install the Liberation or DejaVu fonts.\n");
         FT_Done_FreeType(ft);
         return;
     }
