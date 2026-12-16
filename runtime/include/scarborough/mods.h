@@ -84,6 +84,9 @@ struct NativeUiVertex {
 void mods_init(uint8_t* guest_mem);
 void mods_on_frame(CpuCtx* ctx, uint32_t fb_w, uint32_t fb_h);
 void mods_on_mouse_wheel(float delta_y);
+// Freeze Frame hotkeys (user32.cpp): F9 pauses the game with no pause menu and no HUD, F10 runs one frame while frozen
+void mods_toggle_freeze();
+void mods_step_frame();
 
 // Settings access & queries for d3d9.cpp / input.cpp
 const ScarboroughSettings& mods_get_settings();

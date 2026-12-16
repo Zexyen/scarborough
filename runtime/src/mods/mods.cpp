@@ -159,6 +159,8 @@ std::atomic<int>    g_mouse_wheel_steps{ 0 };
 std::atomic<uint16_t> g_dpad_bits{ 0 };        // XInput d-pad bits last seen by the shim (1 = Up, 2 = Down, 4 = Left, 8 = Right)
 std::atomic<bool>     g_dpad_captured{ false }; // true while D-Pad Weapon Sets hides the d-pad from the game
 std::atomic<bool>     g_in_gameplay{ false };   // true while the player exists and the game is not paused
+std::atomic<bool>     g_frozen{ false };        // Freeze Frame (F9): game paused with no pause menu and no HUD, for clean screenshots
+std::atomic<int>      g_step_frames{ 0 };       // 1 = run one frame while frozen (F10)
 
 uint64_t g_frame_counter       = 0;
 bool     g_game_preserve_aspect = false; // PreserveAspect value last handed to the game (latched until restart)
@@ -1912,7 +1914,8 @@ void apply_engine_mods(CpuCtx* ctx) {
 
     // 2. Hide HUD (0x051ade54 bit 0x4 = GRAPHIC_NO_DISP_HUD). Leave the bit set on release if the game had set it.
     static bool hud_was_set = false;
-    if (g_settings.hide_hud) {
+    const bool frozen = g_frozen.load(std::memory_order_relaxed);
+    if (g_settings.hide_hud || frozen) {
         uint32_t f = rd32(mem, VA_FLAG_GRAPHIC);
         if (!g_hud_flag_forced) { hud_was_set = (f & FLAG_GRAPHIC_NO_HUD) != 0; g_hud_flag_forced = true; }
         wr32(mem, VA_FLAG_GRAPHIC, f | FLAG_GRAPHIC_NO_HUD);
@@ -1924,6 +1927,17 @@ void apply_engine_mods(CpuCtx* ctx) {
     // 3. Game Speed / Turbo Multiplier (0xef6588, written once by the game at boot)
     float speed = kGameSpeeds[std::clamp(g_settings.game_speed_idx, 0, kNumGameSpeeds - 1)];
     wrf32(mem, VA_GAME_SPEED, speed);
+
+    // 3b. Freeze Frame (F9, F10 = run one frame): hold the game's own pause flag without opening the pause menu,
+    //     which stops gameplay and cutscenes alike. Only a flag we set is cleared again.
+    static bool pause_forced = false;
+    if (frozen && g_step_frames.exchange(0, std::memory_order_relaxed) == 0) {
+        uint32_t f = rd32(mem, VA_FLAG_SYSTEM);
+        if (!(f & FLAG_SYSTEM_PAUSED)) { wr32(mem, VA_FLAG_SYSTEM, f | FLAG_SYSTEM_PAUSED); pause_forced = true; }
+    } else if (pause_forced) {
+        wr32(mem, VA_FLAG_SYSTEM, rd32(mem, VA_FLAG_SYSTEM) & ~FLAG_SYSTEM_PAUSED);
+        pause_forced = false;
+    }
 
     // 4. Difficulty Override (0x5a985a0). Written only when the setting changes so the game's own
     //    chapter-select choice wins afterwards; "Game Default" puts back the value we replaced.
@@ -2365,6 +2379,12 @@ void mods_on_frame(CpuCtx* ctx, uint32_t fb_w, uint32_t fb_h) {
 void mods_on_mouse_wheel(float delta_y) {
     if (delta_y > 0.1f)       g_mouse_wheel_steps.fetch_add(1, std::memory_order_relaxed);
     else if (delta_y < -0.1f) g_mouse_wheel_steps.fetch_sub(1, std::memory_order_relaxed);
+}
+
+void mods_toggle_freeze() { g_frozen.store(!g_frozen.load(std::memory_order_relaxed), std::memory_order_relaxed); }
+
+void mods_step_frame() {
+    if (g_frozen.load(std::memory_order_relaxed)) g_step_frames.store(1, std::memory_order_relaxed);
 }
 
 const ScarboroughSettings& mods_get_settings() { return g_settings; }
