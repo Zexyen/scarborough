@@ -68,7 +68,7 @@ struct ScarboroughSettings {
     int            dpad_pairs[4]   = { -1, -1, -1, -1 }; // Up, Down, Left, Right: hand id * 100 + leg id, -1 = empty
 
     // --- Controller tab: Button Mapping ---
-    bool           pad_map_in_menus = true; // false: the Button Mapping applies only in gameplay (player present, not paused)
+    bool           pad_map_in_menus = false; // false: the Button Mapping applies only in gameplay (player present, not paused), so menu prompts stay true
     int            rumble_pct      = 100;   // Controller rumble strength, 10..100 % of what the game asks for
     bool           dpad_down_taunt = false; // In gameplay, D-pad Down sends the game's taunt input (LB), as in Bayonetta 2
     PadMap         pad_map         = { PadA, PadB, PadX, PadY, PadLB, PadRB, PadLT, PadRT, PadL3, PadR3, PadBack };
