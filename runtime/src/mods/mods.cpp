@@ -161,6 +161,7 @@ std::atomic<uint16_t> g_dpad_bits{ 0 };        // XInput d-pad bits last seen by
 std::atomic<bool>     g_dpad_captured{ false }; // true while D-Pad Weapon Sets hides the d-pad from the game
 std::atomic<bool>     g_in_gameplay{ false };   // true while the player exists and the game is not paused
 std::atomic<bool>     g_frozen{ false };        // Freeze Frame (F9): game paused with no pause menu and no HUD, for clean screenshots
+std::atomic<bool>     g_frame_held{ false };    // true while Freeze Frame holds the current frame (false on a step frame)
 std::atomic<int>      g_step_frames{ 0 };       // 1 = run one frame while frozen (F10)
 
 uint64_t g_frame_counter       = 0;
@@ -1932,7 +1933,9 @@ void apply_engine_mods(CpuCtx* ctx) {
     // 3b. Freeze Frame (F9, F10 = run one frame): hold the game's own pause flag without opening the pause menu,
     //     which stops gameplay and cutscenes alike. Only a flag we set is cleared again.
     static bool pause_forced = false;
-    if (frozen && g_step_frames.exchange(0, std::memory_order_relaxed) == 0) {
+    const bool held = frozen && g_step_frames.exchange(0, std::memory_order_relaxed) == 0;
+    g_frame_held.store(held, std::memory_order_relaxed);
+    if (held) {
         uint32_t f = rd32(mem, VA_FLAG_SYSTEM);
         if (!(f & FLAG_SYSTEM_PAUSED)) { wr32(mem, VA_FLAG_SYSTEM, f | FLAG_SYSTEM_PAUSED); pause_forced = true; }
     } else if (pause_forced) {
@@ -2383,6 +2386,8 @@ void mods_on_mouse_wheel(float delta_y) {
 }
 
 void mods_toggle_freeze() { g_frozen.store(!g_frozen.load(std::memory_order_relaxed), std::memory_order_relaxed); }
+
+bool mods_is_frame_held() { return g_frame_held.load(std::memory_order_relaxed); }
 
 void mods_step_frame() {
     if (g_frozen.load(std::memory_order_relaxed)) g_step_frames.store(1, std::memory_order_relaxed);
