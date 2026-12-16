@@ -4740,6 +4740,7 @@ static const std::vector<DisplayModeEntry>& get_display_modes() {
             if (const SDL_DisplayMode* dm = SDL_GetDesktopDisplayMode(disp)) {
                 uint32_t dw = static_cast<uint32_t>(std::max(640, dm->w));
                 uint32_t dh = static_cast<uint32_t>(std::max(480, dm->h));
+                std::fprintf(stderr, "[scarborough] Desktop display mode %dx%d (pixel density %.2f)\n", dm->w, dm->h, dm->pixel_density);
                 // A D3D9 adapter lists only the modes its display can show. With a fresh save the game resets
                 // to the largest listed mode, so a mode above the desktop renders far beyond the screen.
                 std::erase_if(modes, [dw, dh](const DisplayModeEntry& m) { return m.w > dw || m.h > dh; });

@@ -127,6 +127,9 @@ int main(int argc, char** argv) {
     install_crash_handler();
 
     if (!cfg.headless) {
+        // Wayland with desktop scaling: size windows and report display modes in real pixels like a D3D9 game
+        // expects, so the mode list is not cut at the scaled desktop size (#66).
+        SDL_SetHint(SDL_HINT_VIDEO_WAYLAND_SCALE_TO_DISPLAY, "1");
         if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMEPAD)) {
             std::fprintf(stderr, "[scarborough] SDL_Init warning: %s (continuing)\n", SDL_GetError());
         }
