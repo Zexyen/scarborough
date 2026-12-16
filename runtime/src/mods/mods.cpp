@@ -65,6 +65,11 @@ constexpr uint32_t VA_SFX_BANK_SYS        = 0x00d9d71cu; // "sys"
 constexpr uint32_t VA_CAM_GET_ACTIVE_FN   = 0x00aaa2c0u; // thiscall(0x5b29050) -> cCamera*
 constexpr uint32_t VA_CAM_REBUILD_PROJ_FN = 0x00aab900u; // thiscall(cCamera*)
 constexpr uint32_t VA_CAM_MANAGER         = 0x05b29050u;
+// thiscall(cCameraGame*): the gameplay camera update, reached only through the camera mode table (0x5b2901c, mode 1).
+// It runs one function per camera type [cam+0xcf0], which leaves the eye, target and up vector it wants at
+// [cam+0xb80], [cam+0xb90] and [cam+0xbb0]. Only the Chapter 14 missile flight asks for types 6, 0x3e and 0x3f
+// (0x5f5d20, 0x600f9f), and their functions (0xa90b20, 0xa92330, 0xa92670) bank that up vector with the missile.
+constexpr uint32_t VA_CAM_GAMEPLAY_FN     = 0x00aa55a0u;
 
 
 constexpr uint32_t VA_GAME_SPEED          = 0x00ef6588u; // float 1.0f
@@ -197,6 +202,7 @@ GuestFunc   g_orig_take_damage = nullptr;
 GuestFunc   g_orig_gradient_blend = nullptr;
 GuestFunc   g_orig_fps_apply   = nullptr;
 GuestFunc   g_orig_gauge_draw  = nullptr;
+GuestFunc   g_orig_cam_gameplay = nullptr;
 GuestFunc   g_orig_screen_quad_init = nullptr;
 GuestFunc   g_orig_blur_src_draw = nullptr;
 GuestFunc   g_orig_stage_override_draw = nullptr;
@@ -250,6 +256,7 @@ void save_settings() {
     f << "# Scarborough In-Game Settings\n";
     f << "aspect_mode="     << static_cast<int>(g_settings.aspect_mode) << "\n";
     f << "fov_deg="         << g_settings.fov_deg << "\n";
+    f << "no_camera_roll="  << (g_settings.no_camera_roll ? 1 : 0) << "\n";
     f << "vsync_mode="      << static_cast<int>(g_settings.vsync_mode) << "\n";
     f << "hide_hud="        << (g_settings.hide_hud ? 1 : 0) << "\n";
     f << "skip_intro_movies=" << (g_settings.skip_intro_movies ? 1 : 0) << "\n";
@@ -268,6 +275,7 @@ void save_settings() {
     for (int i = 0; i < 4; ++i) f << "dpad_pair" << i << "=" << g_settings.dpad_pairs[i] << "\n";
     f << "pad_map_in_menus=" << (g_settings.pad_map_in_menus ? 1 : 0) << "\n";
     f << "dpad_down_taunt=" << (g_settings.dpad_down_taunt ? 1 : 0) << "\n";
+    f << "rumble_pct="      << g_settings.rumble_pct << "\n";
     for (int i = 0; i < kPadInputCount; ++i) f << "pad_map_" << kPadKeys[i] << "=" << int{g_settings.pad_map[i]} << "\n";
 }
 
@@ -289,6 +297,7 @@ void load_settings() {
         else if (k == "disable_gradient") g_settings.disable_gradient = (v != 0);
         else if (k == "cutscenes_60fps") g_settings.cutscenes_60fps = (v != 0);
         else if (k == "easier_mashing") g_settings.easier_mashing = (v != 0);
+        else if (k == "no_camera_roll") g_settings.no_camera_roll = (v != 0);
         else if (k == "god_mode")   g_settings.god_mode = (v != 0);
         else if (k == "inf_magic")  g_settings.inf_magic = (v != 0);
         else if (k == "one_hit_kill") g_settings.one_hit_kill = (v != 0);
@@ -301,6 +310,7 @@ void load_settings() {
         else if (k == "dpad_weapons") g_settings.dpad_weapons = (v != 0);
         else if (k == "pad_map_in_menus") g_settings.pad_map_in_menus = (v != 0);
         else if (k == "dpad_down_taunt") g_settings.dpad_down_taunt = (v != 0);
+        else if (k == "rumble_pct") g_settings.rumble_pct = std::clamp(v / 10 * 10, 10, 100);
         else if (k.size() == 10 && k.compare(0, 9, "dpad_pair") == 0 && k[9] >= '0' && k[9] <= '3')
             g_settings.dpad_pairs[k[9] - '0'] = (v < 0 || v / 100 > 18 || v % 100 > 18) ? -1 : v;
         else if (k.compare(0, 8, "pad_map_") == 0) {
@@ -606,6 +616,20 @@ void hook_screen_quad_init(CpuCtx* __restrict ctx) {
     if (known) for (const auto& c : k) wrf32(mem, c.va, c.was);
 }
 
+// "Disable Camera Roll": keep the world's up vector through the missile flight's camera update, so the horizon stays
+// level. The update eases the working up vector [cam+0x1d0] towards the wanted one, and the game leans the working one
+// towards the missile again between updates, so both are put back: one before the update, one after.
+void hook_cam_gameplay(CpuCtx* __restrict ctx) {
+    uint8_t* mem = ctx->mem;
+    const uint32_t cam  = ctx->ecx;
+    const uint32_t type = is_valid_guest_ptr(cam) ? rd32(mem, cam + 0xcf0u) : 0u;
+    const bool level = g_settings.no_camera_roll && (type == 6u || type == 0x3eu || type == 0x3fu);
+    const auto world_up = [mem](uint32_t va) { wrf32(mem, va, 0.0f); wrf32(mem, va + 4u, 1.0f); wrf32(mem, va + 8u, 0.0f); };
+    if (level) world_up(cam + 0x1d0u);
+    g_orig_cam_gameplay(ctx);
+    if (level) world_up(cam + 0xbb0u);
+}
+
 void hook_gauge_draw(CpuCtx* __restrict ctx) {
     if (g_settings.easier_mashing && rd32(ctx->mem, ctx->esp) == VA_MASH_GAUGE_RET) {
         const uint32_t mash = ctx->esi; // the caller's mash prompt slot
@@ -723,6 +747,13 @@ static const MenuItemDef kTab0Items[] = {
             g_settings.fov_deg = kFovs[idx];
             save_settings();
         },
+        false
+    },
+    {
+        "Disable Camera Roll",
+        "Keeps the horizon level in Chapter 14's missile flight instead of rolling with the missile. For motion sickness.",
+        []() -> std::string { return yes_no(g_settings.no_camera_roll); },
+        [](int) { g_settings.no_camera_roll = !g_settings.no_camera_roll; save_settings(); },
         false
     },
     {
@@ -1005,6 +1036,16 @@ static const MenuItemDef kTab3Items[] = {
         "In gameplay, D-Pad Down taunts, as in Bayonetta 2. It replaces what D-Pad Down did there, the taunt button keeps working and menus keep D-Pad Down.",
         []() -> std::string { return yes_no(g_settings.dpad_down_taunt); },
         [](int) { g_settings.dpad_down_taunt = !g_settings.dpad_down_taunt; save_settings(); },
+        false
+    },
+    {
+        "Rumble Intensity",
+        "How strong the controller rumbles, as a share of what the game asks for.",
+        []() -> std::string { return std::to_string(g_settings.rumble_pct) + "%"; },
+        [](int d) {
+            g_settings.rumble_pct = (g_settings.rumble_pct / 10 - 1 + (d == 0 ? 1 : d) + 10) % 10 * 10 + 10; // 10..100, wraps
+            save_settings();
+        },
         false
     },
     PAD_ROW(PadA), PAD_ROW(PadB), PAD_ROW(PadX), PAD_ROW(PadY), PAD_ROW(PadLB), PAD_ROW(PadRB),
@@ -2355,6 +2396,8 @@ void mods_init(uint8_t* guest_mem) {
         }
         g_orig_fps_apply = register_guest_hook(VA_FPS_APPLY_FN, &hook_fps_apply);
         if (!g_orig_fps_apply) register_guest_hook(VA_FPS_APPLY_FN, nullptr);
+        g_orig_cam_gameplay = register_guest_hook(VA_CAM_GAMEPLAY_FN, &hook_cam_gameplay);
+        if (!g_orig_cam_gameplay) register_guest_hook(VA_CAM_GAMEPLAY_FN, nullptr);
         g_orig_gauge_draw = register_guest_hook(VA_GAUGE_DRAW_FN, &hook_gauge_draw);
         if (!g_orig_gauge_draw) register_guest_hook(VA_GAUGE_DRAW_FN, nullptr);
         g_orig_screen_quad_init = register_guest_hook(VA_SCREEN_QUAD_INIT_FN, &hook_screen_quad_init);

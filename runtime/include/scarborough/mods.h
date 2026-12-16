@@ -44,6 +44,7 @@ struct ScarboroughSettings {
     ShadowBlurMode shadow_blur     = ShadowBlurMode::Sharp;
     AspectMode     aspect_mode     = AspectMode::AutoNative; // Fed to the game as the PreserveAspect registry value
     int            fov_deg         = 0;     // 0 = Game Default, else 45..90 deg
+    bool           no_camera_roll  = false; // Chapter 14 missile flight: keep the horizon level
     VSyncMode      vsync_mode      = VSyncMode::Mailbox;
     bool           hide_hud        = false;
     bool           skip_intro_movies = true; // Hide the SEGA / PlatinumGames logos and the opening movie from the game
@@ -68,6 +69,7 @@ struct ScarboroughSettings {
 
     // --- Controller tab: Button Mapping ---
     bool           pad_map_in_menus = true; // false: the Button Mapping applies only in gameplay (player present, not paused)
+    int            rumble_pct      = 100;   // Controller rumble strength, 10..100 % of what the game asks for
     bool           dpad_down_taunt = false; // In gameplay, D-pad Down sends the game's taunt input (LB), as in Bayonetta 2
     PadMap         pad_map         = { PadA, PadB, PadX, PadY, PadLB, PadRB, PadLT, PadRT, PadL3, PadR3, PadBack };
 };
