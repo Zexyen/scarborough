@@ -610,7 +610,7 @@ struct alignas(16) ShaderConstBlock {
     float    c[256 * 4];
     int32_t  ci[16 * 4];
     int32_t  cb[16 * 4]; // std140 int array stride = 16 bytes
-    float    alpha_test[4]; // PS: alpha test params; VS: half-pixel offset (+1/vp_w, -1/vp_h, 0, 0)
+    float    alpha_test[4]; // PS: alpha test params; VS: half-pixel offset (+1/vp_w, -1/vp_h), point size scale, 0
     float    clip_plane[4]; // VS: user clip plane 0 in clip space, all zero when D3DRS_CLIPPLANEENABLE bit 0 is off
 };
 
@@ -2441,9 +2441,11 @@ struct D3D9Device {
         // 4a) Sync D3D9 half-pixel center offset into VS UBO (vs_half_pixel.xy = (+1/vp_w, -1/vp_h))
         float hp_x =  1.0f / static_cast<float>(std::max(1, vp_w));
         float hp_y = -1.0f / static_cast<float>(std::max(1, vp_h));
-        if (vs_consts.alpha_test[0] != hp_x || vs_consts.alpha_test[1] != hp_y) {
+        const float pt_scale = std::max(1.0f, static_cast<float>(vp_h) / 720.0f); // point sizes are in 720p pixels
+        if (vs_consts.alpha_test[0] != hp_x || vs_consts.alpha_test[1] != hp_y || vs_consts.alpha_test[2] != pt_scale) {
             vs_consts.alpha_test[0] = hp_x;
             vs_consts.alpha_test[1] = hp_y;
+            vs_consts.alpha_test[2] = pt_scale;
             vs_consts_dirty = true;
         }
         static const float no_clip[4] = {};

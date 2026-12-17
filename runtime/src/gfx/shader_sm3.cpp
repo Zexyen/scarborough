@@ -750,7 +750,7 @@ TranslatedShader translate_d3d9_shader_to_spirv(const uint32_t* tokens) {
         glsl << "  vec4 vs_c[256];\n";
         glsl << "  ivec4 vs_ci[16];\n";
         glsl << "  int vs_cb[16];\n";
-        glsl << "  vec4 vs_half_pixel;\n"; // xy = (+1/vp_w, -1/vp_h) for D3D9 half-pixel center offset
+        glsl << "  vec4 vs_half_pixel;\n"; // xy = (+1/vp_w, -1/vp_h) for D3D9 half-pixel center offset, z = point size scale
         glsl << "  vec4 vs_clip_plane;\n"; // D3D9 user clip plane 0 in clip space, all zero when disabled
         glsl << "};\n";
     } else {
@@ -812,6 +812,9 @@ TranslatedShader translate_d3d9_shader_to_spirv(const uint32_t* tokens) {
         // (0.5..W-0.5, 0.5..H-0.5). Shift clip-space XY by (+1/vp_w, -1/vp_h) * w before clipping
         // (matching DXVK) so fullscreen quads cover the last row/column (e.g. 32x32 cubemap faces).
         glsl << "  gl_Position.xy += vs_half_pixel.xy * gl_Position.w;\n";
+        // The game sizes point sprites in 720p pixels (slow motion rain droplets: at most 64), so above 720p
+        // they shrink on screen. Scale them with the viewport.
+        glsl << "  gl_PointSize *= vs_half_pixel.z;\n";
         // Vulkan negative viewport height (VK_KHR_maintenance1) matches D3D9 NDC natively!
         glsl << "}\n";
     } else {
