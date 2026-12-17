@@ -78,6 +78,21 @@ std::string swizzle_str(uint32_t src, uint32_t dst_mask = 0xFu) {
     return s;
 }
 
+// One statement per element, '#' standing for the index. A GLSL loop over a register array leaves a variable
+// index in the SPIR-V, and then the array stays in memory for every pixel unless the driver unrolls the loop
+// itself. Constant indices let the optimiser turn each register into a plain value.
+std::string unrolled(int n, const std::string& stmt) {
+    std::string out;
+    for (int k = 0; k < n; ++k) {
+        out += ' ';
+        for (char ch : stmt) {
+            if (ch == '#') out += std::to_string(k);
+            else out += ch;
+        }
+    }
+    return out;
+}
+
 std::string rel_offset_expr(uint32_t rel_tok) {
     if (rel_tok == 0) return "a0.x";
     uint32_t rt = reg_type_from_param(rel_tok);
@@ -776,14 +791,14 @@ TranslatedShader translate_d3d9_shader_to_spirv(const uint32_t* tokens) {
         glsl << "  vec4 c[256] = vs_c;\n";
         glsl << "  ivec4 ci[16] = vs_ci;\n";
         glsl << "  int cb[16] = vs_cb;\n";
-        glsl << "  vec4 r[32]; for (int k = 0; k < 32; ++k) r[k] = vec4(0.0);\n";
+        glsl << "  vec4 r[32];" << unrolled(32, "r[#] = vec4(0.0);") << "\n";
         glsl << "  ivec4 a0 = ivec4(0); int aL = 0; bvec4 p0 = bvec4(false);\n";
         glsl << "  vec4 oPos = vec4(0.0, 0.0, 0.0, 1.0), oFog = vec4(0.0), oPts = vec4(1.0);\n";
         glsl << "  vec4 oD[2]; oD[0] = vec4(1.0); oD[1] = vec4(0.0);\n";
-        glsl << "  vec4 oOut[16]; for (int k = 0; k < 16; ++k) oOut[k] = vec4(0.0);\n";
+        glsl << "  vec4 oOut[16];" << unrolled(16, "oOut[#] = vec4(0.0);") << "\n";
         glsl << defs.str();
         glsl << body.str();
-        glsl << "  for (int k = 0; k < 16; ++k) v_sem[k] = vec4(0.0);\n";
+        glsl << " " << unrolled(16, "v_sem[#] = vec4(0.0);") << "\n";
         glsl << "  gl_PointSize = oPts.x;\n";
         if (major >= 3) {
             int pos_reg = (pos_out_idx >= 0) ? pos_out_idx : 0;
@@ -800,7 +815,7 @@ TranslatedShader translate_d3d9_shader_to_spirv(const uint32_t* tokens) {
         } else {
             glsl << "  gl_Position = oPos;\n";
             glsl << "  v_sem[10] = oD[0]; v_sem[11] = oD[1];\n";
-            glsl << "  for (int k = 0; k < 8; ++k) v_sem[k] = oOut[k];\n";
+            glsl << " " << unrolled(8, "v_sem[#] = oOut[#];") << "\n";
             glsl << "  v_sem[14] = oFog;\n";
         }
         // D3D9 user clip plane 0 (SetClipPlane + D3DRS_CLIPPLANEENABLE): with a vertex shader the plane is in
@@ -836,10 +851,10 @@ TranslatedShader translate_d3d9_shader_to_spirv(const uint32_t* tokens) {
         glsl << "  vec4 c[256] = ps_c;\n";
         glsl << "  ivec4 ci[16] = ps_ci;\n";
         glsl << "  int cb[16] = ps_cb;\n";
-        glsl << "  vec4 r[32]; for (int k = 0; k < 32; ++k) r[k] = vec4(0.0);\n";
+        glsl << "  vec4 r[32];" << unrolled(32, "r[#] = vec4(0.0);") << "\n";
         glsl << "  ivec4 a0 = ivec4(0); int aL = 0; bvec4 p0 = bvec4(false);\n";
         glsl << "  vec4 v_in[16]; vec4 v_tex[16];\n";
-        glsl << "  for (int k = 0; k < 16; ++k) { v_in[k] = vec4(0.0); v_tex[k] = v_sem[k]; }\n";
+        glsl << " " << unrolled(16, "v_in[#] = vec4(0.0); v_tex[#] = v_sem[#];") << "\n";
         if (major >= 3 && !out.inputs.empty()) {
             for (const auto& id : out.inputs) {
                 int slot = canonical_varying_slot(id.usage, id.usage_index);
@@ -854,7 +869,7 @@ TranslatedShader translate_d3d9_shader_to_spirv(const uint32_t* tokens) {
             glsl << "  v_in[0] = v_sem[10]; v_in[1] = v_sem[11];\n";
             glsl << "  if (ps_point_sprite) v_tex[0] = vec4(gl_PointCoord, 0.0, 1.0);\n";
         }
-        glsl << "  vec4 oC[4]; for (int k = 0; k < 4; ++k) oC[k] = vec4(0.0);\n";
+        glsl << "  vec4 oC[4];" << unrolled(4, "oC[#] = vec4(0.0);") << "\n";
         glsl << "  vec4 oDepth = vec4(gl_FragCoord.z);\n";
         glsl << defs.str();
         glsl << ps_body;
