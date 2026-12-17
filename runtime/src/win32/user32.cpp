@@ -91,6 +91,8 @@ void pump_sdl_events() {
                 g_msg_queue.push_back({ MAIN_HWND, 0x001Cu /*WM_ACTIVATEAPP*/, 0, 0 });
                 break;
             case SDL_EVENT_KEY_DOWN: {
+                if (ev.key.scancode == SDL_SCANCODE_F9 && !ev.key.repeat) mods_toggle_freeze();
+                else if (ev.key.scancode == SDL_SCANCODE_F10) mods_step_frame(); // key repeat steps on
                 uint32_t vk = sdl_scancode_to_vk(ev.key.scancode);
                 if (vk) g_msg_queue.push_back({ MAIN_HWND, 0x0100u /*WM_KEYDOWN*/, vk, 1 });
                 break;

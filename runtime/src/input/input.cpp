@@ -128,6 +128,8 @@ void did_GetDeviceState(CpuCtx* ctx) {
         const bool* ks = SDL_GetKeyboardState(&numkeys);
         if (ks) {
             for (int sc = 0; sc < numkeys && sc < SDL_SCANCODE_COUNT; ++sc) {
+                // Freeze Frame hotkeys stay ours: a key press makes the game switch to keyboard & mouse and draw its cursor
+                if (sc == SDL_SCANCODE_F9 || sc == SDL_SCANCODE_F10) continue;
                 if (ks[sc]) {
                     uint8_t dik = sdl_to_dik(static_cast<SDL_Scancode>(sc));
                     if (dik) ctx->mem[dst_va + dik] = 0x80u;
@@ -295,7 +297,8 @@ void xinput_SetState(CpuCtx* ctx) {
         uint16_t lo = rd16(ctx->mem, vib_va + 0);
         uint16_t hi = rd16(ctx->mem, vib_va + 2);
         // XInput rumble is level-triggered; the game sends (0,0) itself when an effect ends
-        SDL_RumbleGamepad(g_pad, lo, hi, 0xFFFF);
+        const uint32_t pct = static_cast<uint32_t>(mods_get_settings().rumble_pct); // "Rumble Intensity"
+        SDL_RumbleGamepad(g_pad, static_cast<uint16_t>(lo * pct / 100u), static_cast<uint16_t>(hi * pct / 100u), 0xFFFF);
         ret_stdcall(ctx, 8, 0);
         return;
     }

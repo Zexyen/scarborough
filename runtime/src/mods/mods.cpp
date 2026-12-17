@@ -2,6 +2,7 @@
 #include "scarborough/dispatch.h"
 #include "scarborough/memory.h"
 #include "scarborough/runtime.h"
+#include "scarborough/system_fonts.h"
 
 #include <SDL3/SDL.h>
 #include <ft2build.h>
@@ -64,6 +65,11 @@ constexpr uint32_t VA_SFX_BANK_SYS        = 0x00d9d71cu; // "sys"
 constexpr uint32_t VA_CAM_GET_ACTIVE_FN   = 0x00aaa2c0u; // thiscall(0x5b29050) -> cCamera*
 constexpr uint32_t VA_CAM_REBUILD_PROJ_FN = 0x00aab900u; // thiscall(cCamera*)
 constexpr uint32_t VA_CAM_MANAGER         = 0x05b29050u;
+// thiscall(cCameraGame*): the gameplay camera update, reached only through the camera mode table (0x5b2901c, mode 1).
+// It runs one function per camera type [cam+0xcf0], which leaves the eye, target and up vector it wants at
+// [cam+0xb80], [cam+0xb90] and [cam+0xbb0]. Only the Chapter 14 missile flight asks for types 6, 0x3e and 0x3f
+// (0x5f5d20, 0x600f9f), and their functions (0xa90b20, 0xa92330, 0xa92670) bank that up vector with the missile.
+constexpr uint32_t VA_CAM_GAMEPLAY_FN     = 0x00aa55a0u;
 
 
 constexpr uint32_t VA_GAME_SPEED          = 0x00ef6588u; // float 1.0f
@@ -105,6 +111,21 @@ constexpr uint32_t VA_MASH_GAUGE_RET      = 0x004a8f17u; // return address of th
 // from before tone mapping and shows as a darker edge. And the half texel is half a 720p texel, which above 720p is
 // more than one pixel, so the pass reads one pixel to the right and below and wraps at the edge. HOOKED_FUNCS.
 constexpr uint32_t VA_SCREEN_QUAD_INIT_FN = 0x00447850u;
+// Route 666 bike motion blur depth-mask fix (issue #57): the motion-blur prepass runs the draw list twice, first for
+// velocity (0x51adef4 == 0) and then into an R32F depth mask (0x51adef4 == 1). Every sibling model drawer checks
+// 0x51adef4 and dispatches to vtable[+0xc] (depth pass), but sub_0042cbf0 (vtable 0x00da4920 slot +0x08, used by
+// highway chunks) omits that check and draws diffuse colour into the R32F depth target instead. Slot 1 draw items also
+// leave +0x08/+0x0c/+0x10 uninitialized (sub_0042cbf0 reads them from the model directly while vtable[+0xc] reads them
+// from the item), so we populate them before tail-calling vtable[+0xc]. Called only via vtable dispatch.
+constexpr uint32_t VA_BLUR_SRC_DRAW_FN       = 0x0042cbf0u;
+constexpr uint32_t VA_DEPTH_PASS_FLAG        = 0x051adef4u; // non-zero during R32F depth/mask passes
+// Depth/prepass override-shader BaseVertexIndex fix (issue #57): sub_00d6b3e0 (static models) and sub_00d6eb20
+// (skinned models) bind the override shader at [this+0x34] when [this+0x38] != 0, but unconditionally write the batch's
+// min_idx / num_verts / BaseVertexIndex (+0x10/+0x14/+0x18) to the normal shader slot [this + idx*0x2d4 + 0x3c]. That
+// leaves the override shader with BaseVertexIndex = 0, so batches beyond vertex 65535 (such as Route 666's bridge) draw
+// scrambled triangles across the sky in the prepass. Both are called only via vtable dispatch.
+constexpr uint32_t VA_STAGE_OVERRIDE_DRAW_FN = 0x00d6b3e0u;
+constexpr uint32_t VA_SKIN_OVERRIDE_DRAW_FN  = 0x00d6eb20u;
 
 constexpr uint32_t VA_SAVE_BUSY           = 0x05bb1ac8u; // save manager busy flag (0 = idle)
 
@@ -144,6 +165,9 @@ std::atomic<int>    g_mouse_wheel_steps{ 0 };
 std::atomic<uint16_t> g_dpad_bits{ 0 };        // XInput d-pad bits last seen by the shim (1 = Up, 2 = Down, 4 = Left, 8 = Right)
 std::atomic<bool>     g_dpad_captured{ false }; // true while D-Pad Weapon Sets hides the d-pad from the game
 std::atomic<bool>     g_in_gameplay{ false };   // true while the player exists and the game is not paused
+std::atomic<bool>     g_frozen{ false };        // Freeze Frame (F9): game paused with no pause menu and no HUD, for clean screenshots
+std::atomic<bool>     g_frame_held{ false };    // true while Freeze Frame holds the current frame (false on a step frame)
+std::atomic<int>      g_step_frames{ 0 };       // 1 = run one frame while frozen (F10)
 
 uint64_t g_frame_counter       = 0;
 bool     g_game_preserve_aspect = false; // PreserveAspect value last handed to the game (latched until restart)
@@ -178,7 +202,11 @@ GuestFunc   g_orig_take_damage = nullptr;
 GuestFunc   g_orig_gradient_blend = nullptr;
 GuestFunc   g_orig_fps_apply   = nullptr;
 GuestFunc   g_orig_gauge_draw  = nullptr;
+GuestFunc   g_orig_cam_gameplay = nullptr;
 GuestFunc   g_orig_screen_quad_init = nullptr;
+GuestFunc   g_orig_blur_src_draw = nullptr;
+GuestFunc   g_orig_stage_override_draw = nullptr;
+GuestFunc   g_orig_skin_override_draw = nullptr;
 
 constexpr float kGameSpeeds[] = { 0.25f, 0.50f, 0.75f, 1.00f, 1.10f, 1.20f, 1.25f, 1.50f, 2.00f };
 constexpr const char* kGameSpeedLabels[] = {
@@ -228,6 +256,7 @@ void save_settings() {
     f << "# Scarborough In-Game Settings\n";
     f << "aspect_mode="     << static_cast<int>(g_settings.aspect_mode) << "\n";
     f << "fov_deg="         << g_settings.fov_deg << "\n";
+    f << "no_camera_roll="  << (g_settings.no_camera_roll ? 1 : 0) << "\n";
     f << "vsync_mode="      << static_cast<int>(g_settings.vsync_mode) << "\n";
     f << "hide_hud="        << (g_settings.hide_hud ? 1 : 0) << "\n";
     f << "skip_intro_movies=" << (g_settings.skip_intro_movies ? 1 : 0) << "\n";
@@ -246,6 +275,7 @@ void save_settings() {
     for (int i = 0; i < 4; ++i) f << "dpad_pair" << i << "=" << g_settings.dpad_pairs[i] << "\n";
     f << "pad_map_in_menus=" << (g_settings.pad_map_in_menus ? 1 : 0) << "\n";
     f << "dpad_down_taunt=" << (g_settings.dpad_down_taunt ? 1 : 0) << "\n";
+    f << "rumble_pct="      << g_settings.rumble_pct << "\n";
     for (int i = 0; i < kPadInputCount; ++i) f << "pad_map_" << kPadKeys[i] << "=" << int{g_settings.pad_map[i]} << "\n";
 }
 
@@ -267,6 +297,7 @@ void load_settings() {
         else if (k == "disable_gradient") g_settings.disable_gradient = (v != 0);
         else if (k == "cutscenes_60fps") g_settings.cutscenes_60fps = (v != 0);
         else if (k == "easier_mashing") g_settings.easier_mashing = (v != 0);
+        else if (k == "no_camera_roll") g_settings.no_camera_roll = (v != 0);
         else if (k == "god_mode")   g_settings.god_mode = (v != 0);
         else if (k == "inf_magic")  g_settings.inf_magic = (v != 0);
         else if (k == "one_hit_kill") g_settings.one_hit_kill = (v != 0);
@@ -279,6 +310,7 @@ void load_settings() {
         else if (k == "dpad_weapons") g_settings.dpad_weapons = (v != 0);
         else if (k == "pad_map_in_menus") g_settings.pad_map_in_menus = (v != 0);
         else if (k == "dpad_down_taunt") g_settings.dpad_down_taunt = (v != 0);
+        else if (k == "rumble_pct") g_settings.rumble_pct = std::clamp(v / 10 * 10, 10, 100);
         else if (k.size() == 10 && k.compare(0, 9, "dpad_pair") == 0 && k[9] >= '0' && k[9] <= '3')
             g_settings.dpad_pairs[k[9] - '0'] = (v < 0 || v / 100 > 18 || v % 100 > 18) ? -1 : v;
         else if (k.compare(0, 8, "pad_map_") == 0) {
@@ -330,34 +362,34 @@ void build_font_atlas() {
         return;
     }
 
-    const char* candidates[] = {
 #ifdef _WIN32
+    const std::vector<std::string> candidates = {
         "C:\\Windows\\Fonts\\georgiab.ttf",
         "C:\\Windows\\Fonts\\timesbd.ttf",
         "C:\\Windows\\Fonts\\palab.ttf",
         "C:\\Windows\\Fonts\\cambriab.ttf",
         "C:\\Windows\\Fonts\\georgia.ttf",
         "C:\\Windows\\Fonts\\arialbd.ttf",
-#else
-        "/usr/share/fonts/liberation/LiberationSerif-Bold.ttf",
-        "/usr/share/fonts/liberation/LiberationSerif-Regular.ttf",
-        "/usr/share/fonts/TTF/DejaVuSerif-Bold.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf",
-        "/usr/share/fonts/noto/NotoSerif-Bold.ttf",
-        "/usr/share/fonts/liberation/LiberationSans-Bold.ttf",
-#endif
     };
+#else
+    // The folder differs per distro, so search the font folders by file name.
+    const std::vector<std::string> candidates = scarborough::find_system_fonts({
+        "LiberationSerif-Bold.ttf", "LiberationSerif-Regular.ttf", "DejaVuSerif-Bold.ttf",
+        "NotoSerif-Bold.ttf", "FreeSerifBold.ttf", "DejaVuSerif.ttf", "NotoSerif-Regular.ttf",
+        "NotoSerif[wght].ttf", "LiberationSans-Bold.ttf", "DejaVuSans-Bold.ttf", "NotoSans-Bold.ttf",
+        "NotoSans[wght].ttf",
+    });
+#endif
 
     FT_Face face = nullptr;
-    for (const char* path : candidates) {
-        if (FT_New_Face(ft, path, 0, &face) == 0) {
-            std::fprintf(stderr, "[scarborough mods] Loaded native UI serif font: %s (%dpx)\n", path, kFontPx);
+    for (const std::string& path : candidates) {
+        if (FT_New_Face(ft, path.c_str(), 0, &face) == 0) {
+            std::fprintf(stderr, "[scarborough mods] Loaded native UI serif font: %s (%dpx)\n", path.c_str(), kFontPx);
             break;
         }
     }
     if (!face) {
-        std::fprintf(stderr, "[scarborough mods] Warning: no serif TTF found; UI text will be blank\n");
+        std::fprintf(stderr, "[scarborough mods] Warning: no UI font found; UI text will be blank. Install the Liberation or DejaVu fonts.\n");
         FT_Done_FreeType(ft);
         return;
     }
@@ -584,6 +616,20 @@ void hook_screen_quad_init(CpuCtx* __restrict ctx) {
     if (known) for (const auto& c : k) wrf32(mem, c.va, c.was);
 }
 
+// "Disable Camera Roll": keep the world's up vector through the missile flight's camera update, so the horizon stays
+// level. The update eases the working up vector [cam+0x1d0] towards the wanted one, and the game leans the working one
+// towards the missile again between updates, so both are put back: one before the update, one after.
+void hook_cam_gameplay(CpuCtx* __restrict ctx) {
+    uint8_t* mem = ctx->mem;
+    const uint32_t cam  = ctx->ecx;
+    const uint32_t type = is_valid_guest_ptr(cam) ? rd32(mem, cam + 0xcf0u) : 0u;
+    const bool level = g_settings.no_camera_roll && (type == 6u || type == 0x3eu || type == 0x3fu);
+    const auto world_up = [mem](uint32_t va) { wrf32(mem, va, 0.0f); wrf32(mem, va + 4u, 1.0f); wrf32(mem, va + 8u, 0.0f); };
+    if (level) world_up(cam + 0x1d0u);
+    g_orig_cam_gameplay(ctx);
+    if (level) world_up(cam + 0xbb0u);
+}
+
 void hook_gauge_draw(CpuCtx* __restrict ctx) {
     if (g_settings.easier_mashing && rd32(ctx->mem, ctx->esp) == VA_MASH_GAUGE_RET) {
         const uint32_t mash = ctx->esi; // the caller's mash prompt slot
@@ -591,6 +637,68 @@ void hook_gauge_draw(CpuCtx* __restrict ctx) {
         wrf32(ctx->mem, ctx->esp + 4u, rdf32(ctx->mem, mash + 0x28u) / 1.5f + rdf32(ctx->mem, mash + 0x2cu));
     }
     g_orig_gauge_draw(ctx);
+}
+
+void hook_blur_src_draw(CpuCtx* __restrict ctx) {
+    if (rd32(ctx->mem, VA_DEPTH_PASS_FLAG) != 0) {
+        uint8_t* mem = ctx->mem;
+        const uint32_t item = ctx->ecx;
+        const uint32_t vtbl = is_valid_guest_ptr(item) ? rd32(mem, item) : 0u;
+        const uint32_t depth_fn = is_valid_guest_ptr(vtbl) ? rd32(mem, vtbl + 0xcu) : 0u;
+        const uint32_t mdl_ptr_ptr = is_valid_guest_ptr(item) ? rd32(mem, item + 0x4u) : 0u;
+        const uint32_t mdl = is_valid_guest_ptr(mdl_ptr_ptr) ? rd32(mem, mdl_ptr_ptr) : 0u;
+        if (is_valid_guest_ptr(mdl) && depth_fn) {
+            wr32(mem, item + 0x8u, 0u);
+            wr32(mem, item + 0xcu, rd32(mem, mdl + 0x98u));
+            wr32(mem, item + 0x10u, rd32(mem, mdl + 0x9cu));
+            dispatch_tail(ctx, depth_fn);
+            return;
+        }
+    }
+    g_orig_blur_src_draw(ctx);
+}
+
+static void run_override_shader_draw(CpuCtx* __restrict ctx, GuestFunc orig) {
+    uint8_t* mem = ctx->mem;
+    const uint32_t self = ctx->ecx;
+    uint32_t normal_sh = 0;
+    uint32_t saved_min = 0, saved_num = 0, saved_base = 0;
+    if (is_valid_guest_ptr(self) && rd32(mem, self + 0x38u) != 0) {
+        const uint32_t ov_sh = rd32(mem, self + 0x34u);
+        const uint32_t mdl   = rd32(mem, self + 0x8u);
+        if (is_valid_guest_ptr(ov_sh) && is_valid_guest_ptr(mdl)) {
+            const uint32_t batches = rd32(mem, mdl + 0x9cu);
+            if (is_valid_guest_ptr(batches)) {
+                const uint32_t batch_idx = rd32(mem, ctx->esp + 4u);
+                const uint32_t batch = batches + batch_idx * 0x60u;
+                wr32(mem, ov_sh + 0x10u, rd32(mem, batch + 0x2cu));
+                wr32(mem, ov_sh + 0x14u, rd32(mem, batch + 0x30u));
+                wr32(mem, ov_sh + 0x18u, rd32(mem, batch + 0x34u));
+                const uint32_t sh_idx = rd32(mem, self + 0xe64u);
+                const uint32_t cand = self + sh_idx * 0x2d4u + 0x3cu;
+                if (cand != ov_sh && is_valid_guest_ptr(cand)) {
+                    normal_sh  = cand;
+                    saved_min  = rd32(mem, normal_sh + 0x10u);
+                    saved_num  = rd32(mem, normal_sh + 0x14u);
+                    saved_base = rd32(mem, normal_sh + 0x18u);
+                }
+            }
+        }
+    }
+    orig(ctx);
+    if (normal_sh) {
+        wr32(mem, normal_sh + 0x10u, saved_min);
+        wr32(mem, normal_sh + 0x14u, saved_num);
+        wr32(mem, normal_sh + 0x18u, saved_base);
+    }
+}
+
+void hook_stage_override_draw(CpuCtx* __restrict ctx) {
+    run_override_shader_draw(ctx, g_orig_stage_override_draw);
+}
+
+void hook_skin_override_draw(CpuCtx* __restrict ctx) {
+    run_override_shader_draw(ctx, g_orig_skin_override_draw);
 }
 
 // ============================================================================
@@ -639,6 +747,13 @@ static const MenuItemDef kTab0Items[] = {
             g_settings.fov_deg = kFovs[idx];
             save_settings();
         },
+        false
+    },
+    {
+        "Disable Camera Roll",
+        "Keeps the horizon level in Chapter 14's missile flight instead of rolling with the missile. For motion sickness.",
+        []() -> std::string { return yes_no(g_settings.no_camera_roll); },
+        [](int) { g_settings.no_camera_roll = !g_settings.no_camera_roll; save_settings(); },
         false
     },
     {
@@ -921,6 +1036,16 @@ static const MenuItemDef kTab3Items[] = {
         "In gameplay, D-Pad Down taunts, as in Bayonetta 2. It replaces what D-Pad Down did there, the taunt button keeps working and menus keep D-Pad Down.",
         []() -> std::string { return yes_no(g_settings.dpad_down_taunt); },
         [](int) { g_settings.dpad_down_taunt = !g_settings.dpad_down_taunt; save_settings(); },
+        false
+    },
+    {
+        "Rumble Intensity",
+        "How strong the controller rumbles, as a share of what the game asks for.",
+        []() -> std::string { return std::to_string(g_settings.rumble_pct) + "%"; },
+        [](int d) {
+            g_settings.rumble_pct = (g_settings.rumble_pct / 10 - 1 + (d == 0 ? 1 : d) + 10) % 10 * 10 + 10; // 10..100, wraps
+            save_settings();
+        },
         false
     },
     PAD_ROW(PadA), PAD_ROW(PadB), PAD_ROW(PadX), PAD_ROW(PadY), PAD_ROW(PadLB), PAD_ROW(PadRB),
@@ -1832,7 +1957,8 @@ void apply_engine_mods(CpuCtx* ctx) {
 
     // 2. Hide HUD (0x051ade54 bit 0x4 = GRAPHIC_NO_DISP_HUD). Leave the bit set on release if the game had set it.
     static bool hud_was_set = false;
-    if (g_settings.hide_hud) {
+    const bool frozen = g_frozen.load(std::memory_order_relaxed);
+    if (g_settings.hide_hud || frozen) {
         uint32_t f = rd32(mem, VA_FLAG_GRAPHIC);
         if (!g_hud_flag_forced) { hud_was_set = (f & FLAG_GRAPHIC_NO_HUD) != 0; g_hud_flag_forced = true; }
         wr32(mem, VA_FLAG_GRAPHIC, f | FLAG_GRAPHIC_NO_HUD);
@@ -1844,6 +1970,19 @@ void apply_engine_mods(CpuCtx* ctx) {
     // 3. Game Speed / Turbo Multiplier (0xef6588, written once by the game at boot)
     float speed = kGameSpeeds[std::clamp(g_settings.game_speed_idx, 0, kNumGameSpeeds - 1)];
     wrf32(mem, VA_GAME_SPEED, speed);
+
+    // 3b. Freeze Frame (F9, F10 = run one frame): hold the game's own pause flag without opening the pause menu,
+    //     which stops gameplay and cutscenes alike. Only a flag we set is cleared again.
+    static bool pause_forced = false;
+    const bool held = frozen && g_step_frames.exchange(0, std::memory_order_relaxed) == 0;
+    g_frame_held.store(held, std::memory_order_relaxed);
+    if (held) {
+        uint32_t f = rd32(mem, VA_FLAG_SYSTEM);
+        if (!(f & FLAG_SYSTEM_PAUSED)) { wr32(mem, VA_FLAG_SYSTEM, f | FLAG_SYSTEM_PAUSED); pause_forced = true; }
+    } else if (pause_forced) {
+        wr32(mem, VA_FLAG_SYSTEM, rd32(mem, VA_FLAG_SYSTEM) & ~FLAG_SYSTEM_PAUSED);
+        pause_forced = false;
+    }
 
     // 4. Difficulty Override (0x5a985a0). Written only when the setting changes so the game's own
     //    chapter-select choice wins afterwards; "Game Default" puts back the value we replaced.
@@ -2257,10 +2396,18 @@ void mods_init(uint8_t* guest_mem) {
         }
         g_orig_fps_apply = register_guest_hook(VA_FPS_APPLY_FN, &hook_fps_apply);
         if (!g_orig_fps_apply) register_guest_hook(VA_FPS_APPLY_FN, nullptr);
+        g_orig_cam_gameplay = register_guest_hook(VA_CAM_GAMEPLAY_FN, &hook_cam_gameplay);
+        if (!g_orig_cam_gameplay) register_guest_hook(VA_CAM_GAMEPLAY_FN, nullptr);
         g_orig_gauge_draw = register_guest_hook(VA_GAUGE_DRAW_FN, &hook_gauge_draw);
         if (!g_orig_gauge_draw) register_guest_hook(VA_GAUGE_DRAW_FN, nullptr);
         g_orig_screen_quad_init = register_guest_hook(VA_SCREEN_QUAD_INIT_FN, &hook_screen_quad_init);
         if (!g_orig_screen_quad_init) register_guest_hook(VA_SCREEN_QUAD_INIT_FN, nullptr);
+        g_orig_blur_src_draw = register_guest_hook(VA_BLUR_SRC_DRAW_FN, &hook_blur_src_draw);
+        if (!g_orig_blur_src_draw) register_guest_hook(VA_BLUR_SRC_DRAW_FN, nullptr);
+        g_orig_stage_override_draw = register_guest_hook(VA_STAGE_OVERRIDE_DRAW_FN, &hook_stage_override_draw);
+        if (!g_orig_stage_override_draw) register_guest_hook(VA_STAGE_OVERRIDE_DRAW_FN, nullptr);
+        g_orig_skin_override_draw = register_guest_hook(VA_SKIN_OVERRIDE_DRAW_FN, &hook_skin_override_draw);
+        if (!g_orig_skin_override_draw) register_guest_hook(VA_SKIN_OVERRIDE_DRAW_FN, nullptr);
     }
     std::fprintf(stderr, "[scarborough mods] Initialized (DoF=%d, Aspect=%d, FOV=%d, VSync=%d)\n",
                  static_cast<int>(g_settings.dof_mode),
@@ -2279,6 +2426,14 @@ void mods_on_frame(CpuCtx* ctx, uint32_t fb_w, uint32_t fb_h) {
 void mods_on_mouse_wheel(float delta_y) {
     if (delta_y > 0.1f)       g_mouse_wheel_steps.fetch_add(1, std::memory_order_relaxed);
     else if (delta_y < -0.1f) g_mouse_wheel_steps.fetch_sub(1, std::memory_order_relaxed);
+}
+
+void mods_toggle_freeze() { g_frozen.store(!g_frozen.load(std::memory_order_relaxed), std::memory_order_relaxed); }
+
+bool mods_is_frame_held() { return g_frame_held.load(std::memory_order_relaxed); }
+
+void mods_step_frame() {
+    if (g_frozen.load(std::memory_order_relaxed)) g_step_frames.store(1, std::memory_order_relaxed);
 }
 
 const ScarboroughSettings& mods_get_settings() { return g_settings; }

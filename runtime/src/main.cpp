@@ -100,6 +100,7 @@ int main(int argc, char** argv) {
     log_to_file();
 
     auto& cfg = get_config_mut();
+    bool crash_test = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--game-dir") == 0 && i + 1 < argc) {
             cfg.game_dir = argv[++i];
@@ -107,6 +108,8 @@ int main(int argc, char** argv) {
             cfg.trace_api = true;
         } else if (std::strcmp(argv[i], "--headless") == 0) {
             cfg.headless = true;
+        } else if (std::strcmp(argv[i], "--crash-test") == 0) {
+            crash_test = true;
         } else if (std::strcmp(argv[i], "--width") == 0 && i + 1 < argc) {
             cfg.width = std::atoi(argv[++i]);
         } else if (std::strcmp(argv[i], "--height") == 0 && i + 1 < argc) {
@@ -127,6 +130,9 @@ int main(int argc, char** argv) {
     install_crash_handler();
 
     if (!cfg.headless) {
+        // Wayland with desktop scaling: size windows and report display modes in real pixels like a D3D9 game
+        // expects, so the mode list is not cut at the scaled desktop size (#66).
+        SDL_SetHint(SDL_HINT_VIDEO_WAYLAND_SCALE_TO_DISPLAY, "1");
         if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMEPAD)) {
             std::fprintf(stderr, "[scarborough] SDL_Init warning: %s (continuing)\n", SDL_GetError());
         }
@@ -135,6 +141,15 @@ int main(int argc, char** argv) {
 #ifdef SCARBOROUGH_GAME_DLL
     if (!load_game_dll()) return 1;
 #endif
+
+    if (crash_test) {
+        // for CI: fault inside the stand-in lifted code (game_stub.cpp) to check what the crash report says
+        register_all_guest_functions();
+        CpuCtx test_ctx{};
+        set_current_ctx(&test_ctx);
+        dispatch_call(&test_ctx, 0x00401000u);
+        return 1;
+    }
 
     auto& mem = get_memory();
     if (!mem.init()) {

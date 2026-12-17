@@ -110,6 +110,7 @@ add_executable(scarborough-launcher
     ${SCARBOROUGH_WIN32_RC}
 )
 scarborough_apply_host_flags(scarborough-launcher)
+target_include_directories(scarborough-launcher PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/runtime/include")
 target_compile_definitions(scarborough-launcher PRIVATE SCARBOROUGH_VERSION="${SCARBOROUGH_VERSION_SHOWN}")
 target_link_libraries(scarborough-launcher PRIVATE
     ${SCARBOROUGH_SDL3_TARGET}

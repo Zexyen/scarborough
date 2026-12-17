@@ -20,6 +20,8 @@
 #include FT_FREETYPE_H
 #include <png.h>
 
+#include "scarborough/system_fonts.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -183,11 +185,11 @@ struct FontAtlas {
     float ascent = 36.0f;
     Glyph glyphs[128]{};
 
-    bool build(SDL_Renderer* ren, FT_Library ft, const std::vector<const char*>& paths, int size_px) {
+    bool build(SDL_Renderer* ren, FT_Library ft, const std::vector<std::string>& paths, int size_px) {
         px_size = size_px;
         FT_Face face = nullptr;
-        for (const char* p : paths) {
-            if (FT_New_Face(ft, p, 0, &face) == 0) break;
+        for (const std::string& p : paths) {
+            if (FT_New_Face(ft, p.c_str(), 0, &face) == 0) break;
         }
         if (!face) return false;
 
@@ -1262,46 +1264,56 @@ int main(int argc, char** argv) {
     FT_Init_FreeType(&ft);
     FontAtlas f_serif_bold{}, f_serif{}, f_sans{}, f_mono{};
     if (ft) {
-        f_serif_bold.build(ren, ft, {
+        // Windows has fixed font paths; on Linux the folder differs per distro, so search by file name.
+        auto fonts = [](std::vector<std::string> win_paths, std::initializer_list<const char*> names) {
 #ifdef _WIN32
+            (void)names;
+            return win_paths;
+#else
+            (void)win_paths;
+            return scarborough::find_system_fonts(names);
+#endif
+        };
+        bool ok = f_serif_bold.build(ren, ft, fonts({
             "C:\\Windows\\Fonts\\georgiab.ttf",
             "C:\\Windows\\Fonts\\timesbd.ttf",
             "C:\\Windows\\Fonts\\palab.ttf",
             "C:\\Windows\\Fonts\\georgia.ttf",
-#endif
-            "/usr/share/fonts/liberation/LiberationSerif-Bold.ttf",
-            "/usr/share/fonts/TTF/DejaVuSerif-Bold.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf",
-        }, 56);
-        f_serif.build(ren, ft, {
-#ifdef _WIN32
+        }, {
+            "LiberationSerif-Bold.ttf", "DejaVuSerif-Bold.ttf", "NotoSerif-Bold.ttf", "FreeSerifBold.ttf",
+            "LiberationSerif-Regular.ttf", "DejaVuSerif.ttf", "NotoSerif-Regular.ttf", "NotoSerif[wght].ttf",
+            "LiberationSans-Bold.ttf", "DejaVuSans-Bold.ttf", "NotoSans-Bold.ttf", "NotoSans[wght].ttf",
+        }), 56);
+        ok &= f_serif.build(ren, ft, fonts({
             "C:\\Windows\\Fonts\\georgia.ttf",
             "C:\\Windows\\Fonts\\times.ttf",
             "C:\\Windows\\Fonts\\pala.ttf",
             "C:\\Windows\\Fonts\\georgiab.ttf",
-#endif
-            "/usr/share/fonts/liberation/LiberationSerif-Regular.ttf",
-            "/usr/share/fonts/liberation/LiberationSerif-Bold.ttf",
-            "/usr/share/fonts/TTF/DejaVuSerif.ttf",
-        }, 42);
-        f_sans.build(ren, ft, {
-#ifdef _WIN32
+        }, {
+            "LiberationSerif-Regular.ttf", "DejaVuSerif.ttf", "NotoSerif-Regular.ttf", "NotoSerif[wght].ttf",
+            "FreeSerif.ttf", "LiberationSerif-Bold.ttf", "DejaVuSerif-Bold.ttf",
+            "LiberationSans-Regular.ttf", "DejaVuSans.ttf", "NotoSans-Regular.ttf", "NotoSans[wght].ttf",
+        }), 42);
+        ok &= f_sans.build(ren, ft, fonts({
             "C:\\Windows\\Fonts\\segoeui.ttf",
             "C:\\Windows\\Fonts\\arial.ttf",
             "C:\\Windows\\Fonts\\calibri.ttf",
-#endif
-            "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
-            "/usr/share/fonts/TTF/DejaVuSans.ttf",
-        }, 28);
-        f_mono.build(ren, ft, {
-#ifdef _WIN32
+        }, {
+            "LiberationSans-Regular.ttf", "DejaVuSans.ttf", "NotoSans-Regular.ttf", "NotoSans[wght].ttf",
+            "FreeSans.ttf", "LiberationSerif-Regular.ttf", "DejaVuSerif.ttf",
+        }), 28);
+        ok &= f_mono.build(ren, ft, fonts({
             "C:\\Windows\\Fonts\\consola.ttf",
             "C:\\Windows\\Fonts\\lucon.ttf",
             "C:\\Windows\\Fonts\\cour.ttf",
-#endif
-            "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
-            "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
-        }, 24);
+        }, {
+            "LiberationMono-Regular.ttf", "DejaVuSansMono.ttf", "NotoSansMono-Regular.ttf",
+            "NotoSansMono[wght].ttf", "FreeMono.ttf", "LiberationSans-Regular.ttf", "DejaVuSans.ttf",
+        }), 24);
+        if (!ok) {
+            std::fprintf(stderr, "[scarborough-launcher] Warning: a UI font was not found, some text will be "
+                                 "blank. Install the Liberation or DejaVu fonts.\n");
+        }
     }
 
     // State initialization

@@ -44,6 +44,7 @@ struct ScarboroughSettings {
     ShadowBlurMode shadow_blur     = ShadowBlurMode::Sharp;
     AspectMode     aspect_mode     = AspectMode::AutoNative; // Fed to the game as the PreserveAspect registry value
     int            fov_deg         = 0;     // 0 = Game Default, else 45..90 deg
+    bool           no_camera_roll  = false; // Chapter 14 missile flight: keep the horizon level
     VSyncMode      vsync_mode      = VSyncMode::Mailbox;
     bool           hide_hud        = false;
     bool           skip_intro_movies = true; // Hide the SEGA / PlatinumGames logos and the opening movie from the game
@@ -68,6 +69,7 @@ struct ScarboroughSettings {
 
     // --- Controller tab: Button Mapping ---
     bool           pad_map_in_menus = true; // false: the Button Mapping applies only in gameplay (player present, not paused)
+    int            rumble_pct      = 100;   // Controller rumble strength, 10..100 % of what the game asks for
     bool           dpad_down_taunt = false; // In gameplay, D-pad Down sends the game's taunt input (LB), as in Bayonetta 2
     PadMap         pad_map         = { PadA, PadB, PadX, PadY, PadLB, PadRB, PadLT, PadRT, PadL3, PadR3, PadBack };
 };
@@ -84,6 +86,11 @@ struct NativeUiVertex {
 void mods_init(uint8_t* guest_mem);
 void mods_on_frame(CpuCtx* ctx, uint32_t fb_w, uint32_t fb_h);
 void mods_on_mouse_wheel(float delta_y);
+// Freeze Frame hotkeys (user32.cpp): F9 pauses the game with no pause menu and no HUD, F10 runs one frame while frozen
+void mods_toggle_freeze();
+void mods_step_frame();
+// True while Freeze Frame holds the game; the audio shim stops its output device so sound stays in sync
+bool mods_is_frame_held();
 
 // Settings access & queries for d3d9.cpp / input.cpp
 const ScarboroughSettings& mods_get_settings();

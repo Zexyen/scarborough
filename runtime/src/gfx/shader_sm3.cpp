@@ -99,9 +99,9 @@ std::string reg_name(bool is_ps, uint32_t rtype, uint32_t rnum, bool rel_addr, u
             }
             return "a_in_" + std::to_string(rnum & 15);
         case 2:  // CONST
-            // Relative reads go straight to the constant buffer, as in D3D9 where DEF constants do not apply to
-            // them. Through the local copy, a variable index keeps all 256 constants copied for every vertex.
-            if (rel_addr) return std::string(is_ps ? "ps_c" : "vs_c") + "[clamp(" + std::to_string(rnum) + " + " + rel_offset_expr(rel_tok) + ", 0, 255)]";
+            // Relative reads go through c_rel(): the constant buffer with the shader's DEF constants on top, as in
+            // D3D9. Through the local copy, a variable index keeps all 256 constants copied for every vertex.
+            if (rel_addr) return "c_rel(" + std::to_string(rnum) + " + " + rel_offset_expr(rel_tok) + ")";
             return "c[" + std::to_string(rnum & 255) + "]";
         case 3:  // ADDR (VS) / TEXTURE (PS)
             return is_ps ? ("v_tex[" + std::to_string(rnum & 15) + "]") : "a0";
@@ -321,6 +321,7 @@ TranslatedShader translate_d3d9_shader_to_spirv(const uint32_t* tokens) {
 
     std::ostringstream body;
     std::ostringstream defs;
+    std::ostringstream rel_defs; // the same DEF constants, as the early returns of c_rel()
     std::set<uint32_t> used_samplers;
     int pos_out_idx = -1;
     bool writes_depth = false;
@@ -380,6 +381,8 @@ TranslatedShader translate_d3d9_shader_to_spirv(const uint32_t* tokens) {
                 std::memcpy(f, &tokens[i + 1], 16);
                 defs << "  c[" << rn << "] = vec4(" << fmt_float(f[0]) << ", " << fmt_float(f[1])
                      << ", " << fmt_float(f[2]) << ", " << fmt_float(f[3]) << ");\n";
+                rel_defs << "  if (i == " << rn << ") return vec4(" << fmt_float(f[0]) << ", " << fmt_float(f[1])
+                         << ", " << fmt_float(f[2]) << ", " << fmt_float(f[3]) << ");\n";
             }
             i = next_i; continue;
         }
@@ -766,6 +769,7 @@ TranslatedShader translate_d3d9_shader_to_spirv(const uint32_t* tokens) {
             }
         }
         glsl << "layout(location = 0) out vec4 v_sem[16];\n";
+        glsl << "vec4 c_rel(int i) {\n  i = clamp(i, 0, 255);\n" << rel_defs.str() << "  return vs_c[i];\n}\n";
         glsl << "void main() {\n";
         glsl << "  vec4 c[256] = vs_c;\n";
         glsl << "  ivec4 ci[16] = vs_ci;\n";
@@ -822,6 +826,7 @@ TranslatedShader translate_d3d9_shader_to_spirv(const uint32_t* tokens) {
         }
         std::string ps_body = body.str();
         if (soften_shadow_receiver(ps_body)) glsl << kShadowSoftGlsl;
+        glsl << "vec4 c_rel(int i) {\n  i = clamp(i, 0, 255);\n" << rel_defs.str() << "  return ps_c[i];\n}\n";
         glsl << "void main() {\n";
         glsl << "  vec4 c[256] = ps_c;\n";
         glsl << "  ivec4 ci[16] = ps_ci;\n";
