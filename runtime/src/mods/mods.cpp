@@ -136,6 +136,10 @@ constexpr uint32_t FLAG_GRAPHIC_NO_HUD    = 0x00000004u;
 // and its text routine (0x00c58ee0) is a bare ret, so SCARBOROUGH_ROOM_JUMP drives the same call.
 constexpr uint32_t VA_SCENE_MGR           = 0x00ef5a50u;
 constexpr uint32_t VA_ROOM_JUMP_FN        = 0x00506390u; // thiscall(scene, (stage << 8) | room, phase, 0)
+// [scene + 0x34] = (stage << 8) | room of the scene. Stage 0xa is the front end, and its rooms keep a player object:
+// world map a00, chapter select a10, results a20, continue a40, galleries a30 / a50 / a60 / a80.
+constexpr uint32_t VA_SCENE_ROOM          = VA_SCENE_MGR + 0x34u;
+constexpr uint32_t STAGE_FRONT_END        = 0xau;
 constexpr uint32_t SCENE_STATE_RUNNING    = 3u;          // [scene + 0x20]; requests made before the first room runs are wiped
 constexpr uint32_t VA_FLAG_SYSTEM         = 0x051ade24u;
 constexpr uint32_t FLAG_SYSTEM_PAUSED     = 0x04000000u;
@@ -164,7 +168,7 @@ std::atomic<bool>   g_vsync_dirty{ false };
 std::atomic<int>    g_mouse_wheel_steps{ 0 };
 std::atomic<uint16_t> g_dpad_bits{ 0 };        // XInput d-pad bits last seen by the shim (1 = Up, 2 = Down, 4 = Left, 8 = Right)
 std::atomic<bool>     g_dpad_captured{ false }; // true while D-Pad Weapon Sets hides the d-pad from the game
-std::atomic<bool>     g_in_gameplay{ false };   // true while the player exists and the game is not paused
+std::atomic<bool>     g_in_gameplay{ false };   // true while the player exists, the game is not paused and the room is not a front end one
 std::atomic<bool>     g_frozen{ false };        // Freeze Frame (F9): game paused with no pause menu and no HUD, for clean screenshots
 std::atomic<bool>     g_frame_held{ false };    // true while Freeze Frame holds the current frame (false on a step frame)
 std::atomic<int>      g_step_frames{ 0 };       // 1 = run one frame while frozen (F10)
@@ -1878,7 +1882,8 @@ void update_dpad_weapons(CpuCtx* ctx) {
     static int hold[4] = {};
     uint8_t* mem = ctx->mem;
 
-    const bool gameplay = is_valid_guest_ptr(rd32(mem, VA_PLAYER_PTR)) && !(rd32(mem, VA_FLAG_SYSTEM) & FLAG_SYSTEM_PAUSED);
+    const bool gameplay = is_valid_guest_ptr(rd32(mem, VA_PLAYER_PTR)) && !(rd32(mem, VA_FLAG_SYSTEM) & FLAG_SYSTEM_PAUSED) &&
+                          (rd32(mem, VA_SCENE_ROOM) >> 8) != STAGE_FRONT_END;
     g_in_gameplay.store(gameplay, std::memory_order_relaxed);
     const bool live = g_settings.dpad_weapons && gameplay;
     g_dpad_captured.store(live, std::memory_order_relaxed);
