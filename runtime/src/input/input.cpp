@@ -119,7 +119,9 @@ void did_GetDeviceState(CpuCtx* ctx) {
         dx = static_cast<int32_t>(rx); dy = static_cast<int32_t>(ry);
         dev->frac_dx = rx - static_cast<float>(dx); dev->frac_dy = ry - static_cast<float>(dy);
     }
-    if (mods_is_menu_open()) {
+    // Freeze Frame: no keyboard or mouse reaches the game, or a screenshot key (or a nudged mouse) would make it
+    // switch to keyboard & mouse and draw its cursor into the frozen frame
+    if (mods_is_menu_open() || mods_is_frozen()) {
         ret_stdcall(ctx, 12, 0);
         return;
     }
