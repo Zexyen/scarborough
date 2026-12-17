@@ -88,6 +88,7 @@ void mods_on_frame(CpuCtx* ctx, uint32_t fb_w, uint32_t fb_h);
 void mods_on_mouse_wheel(float delta_y);
 // Freeze Frame hotkeys (user32.cpp): F9 pauses the game with no pause menu and no HUD, F10 runs one frame while frozen
 void mods_toggle_freeze();
+bool mods_is_frozen(); // from F9 until F9 again, step frames included
 void mods_step_frame();
 // True while Freeze Frame holds the game; the audio shim stops its output device so sound stays in sync
 bool mods_is_frame_held();

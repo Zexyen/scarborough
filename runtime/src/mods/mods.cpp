@@ -2428,6 +2428,8 @@ void mods_on_mouse_wheel(float delta_y) {
     else if (delta_y < -0.1f) g_mouse_wheel_steps.fetch_sub(1, std::memory_order_relaxed);
 }
 
+bool mods_is_frozen() { return g_frozen.load(std::memory_order_relaxed); }
+
 void mods_toggle_freeze() { g_frozen.store(!g_frozen.load(std::memory_order_relaxed), std::memory_order_relaxed); }
 
 bool mods_is_frame_held() { return g_frame_held.load(std::memory_order_relaxed); }
