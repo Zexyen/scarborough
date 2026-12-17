@@ -896,6 +896,82 @@ struct D3D9Device {
 
     uint32_t frame_count = 0;
     uint32_t draw_calls = 0;
+
+    // GPU time of every 300th frame, split by render pass, for the log (issue #56). Results are read back a
+    // few frames later without waiting, so the sampled frame costs a handful of timestamp writes.
+    static constexpr uint32_t kGpuProfQueries = 256;
+    struct GpuProfPass { uint32_t w, h, draws; };
+    VkQueryPool gpu_prof_pool = VK_NULL_HANDLE;
+    std::vector<GpuProfPass> gpu_prof_passes;
+    uint32_t gpu_prof_n = 0;          // timestamps written in the sampled frame
+    uint32_t gpu_prof_frame = 0;      // number of the sampled frame
+    uint32_t gpu_prof_last_draws = 0;
+    bool gpu_prof_active = false;     // the frame being recorded is sampled
+    bool gpu_prof_pending = false;    // results not read back yet
+    bool gpu_prof_off = false;        // no timestamp support
+
+    void gpu_prof_begin(VkCommandBuffer cmd) {
+        if (gpu_prof_off || gpu_prof_pending || gpu_prof_active || (frame_count + 1) % 300 != 0) return;
+        if (!gpu_prof_pool) {
+            VkPhysicalDeviceProperties pp{};
+            vkGetPhysicalDeviceProperties(phys_dev, &pp);
+            VkQueryPoolCreateInfo qi{}; qi.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+            qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+            qi.queryCount = kGpuProfQueries;
+            if (!pp.limits.timestampComputeAndGraphics ||
+                vkCreateQueryPool(device, &qi, nullptr, &gpu_prof_pool) != VK_SUCCESS) {
+                gpu_prof_off = true;
+                return;
+            }
+        }
+        vkCmdResetQueryPool(cmd, gpu_prof_pool, 0, kGpuProfQueries);
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, gpu_prof_pool, 0);
+        gpu_prof_n = 1;
+        gpu_prof_passes.clear();
+        gpu_prof_last_draws = draw_calls;
+        gpu_prof_active = true;
+    }
+
+    // Call after a render pass ends: one timestamp per pass, the last query is kept for the end of the frame
+    void gpu_prof_mark_pass(VkCommandBuffer cmd) {
+        if (!gpu_prof_active || gpu_prof_n >= kGpuProfQueries - 1) return;
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, gpu_prof_pool, gpu_prof_n++);
+        gpu_prof_passes.push_back({ active_rt_w, active_rt_h, draw_calls - gpu_prof_last_draws });
+        gpu_prof_last_draws = draw_calls;
+    }
+
+    void gpu_prof_end(VkCommandBuffer cmd) {
+        if (!gpu_prof_active) return;
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, gpu_prof_pool, gpu_prof_n++);
+        gpu_prof_frame = frame_count;
+        gpu_prof_active = false;
+        gpu_prof_pending = true;
+    }
+
+    void gpu_prof_report() {
+        if (!gpu_prof_pending || frame_count < gpu_prof_frame + MAX_FRAMES) return;
+        std::vector<uint64_t> ts(gpu_prof_n);
+        if (vkGetQueryPoolResults(device, gpu_prof_pool, 0, gpu_prof_n, ts.size() * sizeof(uint64_t), ts.data(),
+                                  sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) return; // not ready yet
+        gpu_prof_pending = false;
+        VkPhysicalDeviceProperties pp{};
+        vkGetPhysicalDeviceProperties(phys_dev, &pp);
+        const double ms = static_cast<double>(pp.limits.timestampPeriod) / 1e6;
+        std::vector<uint32_t> order(gpu_prof_passes.size());
+        for (uint32_t i = 0; i < order.size(); ++i) order[i] = i;
+        auto pass_ticks = [&](uint32_t i) { return ts[i + 1] - ts[i]; };
+        std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return pass_ticks(a) > pass_ticks(b); });
+        std::string top;
+        for (uint32_t k = 0; k < order.size() && k < 4; ++k) {
+            const GpuProfPass& q = gpu_prof_passes[order[k]];
+            char buf[96];
+            std::snprintf(buf, sizeof(buf), "%s%.2f ms %ux%u %u draws", k ? ", " : "",
+                          static_cast<double>(pass_ticks(order[k])) * ms, q.w, q.h, q.draws);
+            top += buf;
+        }
+        std::fprintf(stderr, "[scarborough VK] GPU time frame #%u: %.2f ms in %zu passes (heaviest: %s)\n",
+                     gpu_prof_frame, static_cast<double>(ts[gpu_prof_n - 1] - ts[0]) * ms, gpu_prof_passes.size(), top.c_str());
+    }
     std::atomic<uint32_t> refcount{1};
 
     D3D9Device() {
@@ -1388,6 +1464,7 @@ struct D3D9Device {
             bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
             vkBeginCommandBuffer(f.cmd, &bi);
             f.recording = true;
+            gpu_prof_begin(f.cmd);
         }
         return f.cmd;
     }
@@ -1395,7 +1472,10 @@ struct D3D9Device {
     void end_render_pass() {
         if (!in_render_pass) return;
         FrameData& f = frames[frame_idx];
-        if (f.recording) vkCmdEndRendering(f.cmd);
+        if (f.recording) {
+            vkCmdEndRendering(f.cmd);
+            gpu_prof_mark_pass(f.cmd);
+        }
         in_render_pass = false;
         for (int i = 0; i < 4; ++i) active_rt[i] = nullptr;
         active_ds = nullptr;
@@ -3152,8 +3232,8 @@ void main() {
                          frame_count, draw_calls, pipeline_cache_map.size(), fps);
             if (frame_count == 300 || (frame_count % 1500) == 0) save_pipeline_cache();
         }
-        draw_calls = 0;
-        if (!vk_ready) return;
+        if (!vk_ready) { draw_calls = 0; return; }
+        gpu_prof_report();
 
         // Run Scarborough per-frame mods BEFORE taking cmd_mtx
         // (so guest camera calls never risk re-entering cmd_mtx)
@@ -3163,11 +3243,12 @@ void main() {
         // Check if window resized
         int win_w = 0, win_h = 0;
         if (g_main_sdl_window) SDL_GetWindowSizeInPixels(g_main_sdl_window, &win_w, &win_h);
-        if (win_w <= 0 || win_h <= 0) return; // minimized
+        if (win_w <= 0 || win_h <= 0) { draw_calls = 0; return; } // minimized
 
         FrameData& f = frames[frame_idx];
         VkCommandBuffer cmd = ensure_recording();
         end_render_pass();
+        draw_calls = 0; // after the last pass, which the GPU time sample still counts
 
         if (mods_consume_dof_dirty()) {
             rebuild_scaled_rts(ctx, height);
@@ -3188,6 +3269,7 @@ void main() {
         }
         if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) {
             // Abort empty frame cleanly
+            gpu_prof_end(cmd);
             vkEndCommandBuffer(cmd);
             VkSubmitInfo si{}; si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
             si.commandBufferCount = 1;
@@ -3231,6 +3313,7 @@ void main() {
             transition_raw_image(cmd, sc_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
         }
 
+        gpu_prof_end(cmd);
         vkEndCommandBuffer(cmd);
         f.recording = false;
 
