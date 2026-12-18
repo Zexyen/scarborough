@@ -59,6 +59,7 @@ struct ScarboroughSettings {
     bool           deal_no_damage  = false; // Practice mode: attacks deal 0 HP damage
     bool           one_hp_mode     = false; // 1 HP no-hit challenge mode
     bool           easier_mashing  = false; // BayoHook's "Easier Mashing": mash prompts need far fewer presses
+    int            qte_mode        = 1;     // Quick Time Events: 0 = Original, 1 = Easier (an early press on a cutscene prompt counts), 2 = Automatic
     int            game_speed_idx  = 3;     // Index into {0.25, 0.5, 0.75, 1.0, 1.1, 1.2, 1.25, 1.5, 2.0}
 
     // --- Tab 3: Player & Tools ---

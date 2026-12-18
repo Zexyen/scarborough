@@ -105,6 +105,20 @@ constexpr uint32_t FLAG_SYSTEM_30FPS      = 0x00200000u; // bit of VA_FLAG_SYSTE
 // before that divide (its detour at 0x004a8eff). HOOKED_FUNCS.
 constexpr uint32_t VA_GAUGE_DRAW_FN       = 0x00424b50u;
 constexpr uint32_t VA_MASH_GAUGE_RET      = 0x004a8f17u; // return address of the mash prompt's call
+// "Quick Time Events". The prompt manager (0x05a57f40) runs three kinds of prompt:
+//   timing prompt at +0x34: +0x0 active, +0x4 state, +0x30 button mask. It shows for 77 frames (states 0, 1) and then
+//     takes the press for 20 frames (states 2, 3); a press in the first 77 counts as a miss. Cutscenes use it for
+//     the prompts that kill on a miss.
+//   two mash gauges of 0x70 bytes at +0x6c: +0x0 active, +0x4 state, +0x40 button mask
+//   two timed button prompts of 0x18 bytes at +0x14c: +0x0 active, +0x4 state, +0xc pressed
+// Both updates read the pad's new presses from VA_PAD_STATE + 4. HOOKED_FUNCS.
+constexpr uint32_t VA_PROMPT_MGR         = 0x05a57f40u;
+constexpr uint32_t VA_TIMING_UPDATE_FN   = 0x004a89c0u; // thiscall(mgr)
+constexpr uint32_t VA_MASH_UPDATE_FN     = 0x004a8bc0u; // thiscall(mgr), runs before the timed prompts' update
+constexpr uint32_t VA_PAD_STATE          = 0x05acc0e8u;
+// cdecl() -> 0 on PC (it asked the console profile for the player's Y axis choice): the default options invert the
+// camera's up/down when it returns 0. Only the code that builds default options calls it. HOOKED_FUNCS.
+constexpr uint32_t VA_DEFAULT_NO_INVERT_FN = 0x0051a6e0u;
 // Builds the vertex buffers of the screen quad (and two screen triangles) that the tone map pass draws, from constants
 // laid out for 1280x720: the quad's corners are (-1,-1) and (1279,719), with texture coordinates (x + 0.5) / 1280.
 // That is one unit short of the right and bottom edges, so a strip there (1 px at 720p, 3 px at 4K) keeps the picture
@@ -206,6 +220,8 @@ GuestFunc   g_orig_take_damage = nullptr;
 GuestFunc   g_orig_gradient_blend = nullptr;
 GuestFunc   g_orig_fps_apply   = nullptr;
 GuestFunc   g_orig_gauge_draw  = nullptr;
+GuestFunc   g_orig_timing_update = nullptr;
+GuestFunc   g_orig_mash_update = nullptr;
 GuestFunc   g_orig_cam_gameplay = nullptr;
 GuestFunc   g_orig_screen_quad_init = nullptr;
 GuestFunc   g_orig_blur_src_draw = nullptr;
@@ -267,6 +283,7 @@ void save_settings() {
     f << "disable_gradient=" << (g_settings.disable_gradient ? 1 : 0) << "\n";
     f << "cutscenes_60fps=" << (g_settings.cutscenes_60fps ? 1 : 0) << "\n";
     f << "easier_mashing=" << (g_settings.easier_mashing ? 1 : 0) << "\n";
+    f << "qte_mode="        << g_settings.qte_mode << "\n";
     f << "god_mode="        << (g_settings.god_mode ? 1 : 0) << "\n";
     f << "inf_magic="       << (g_settings.inf_magic ? 1 : 0) << "\n";
     f << "one_hit_kill="    << (g_settings.one_hit_kill ? 1 : 0) << "\n";
@@ -301,6 +318,7 @@ void load_settings() {
         else if (k == "disable_gradient") g_settings.disable_gradient = (v != 0);
         else if (k == "cutscenes_60fps") g_settings.cutscenes_60fps = (v != 0);
         else if (k == "easier_mashing") g_settings.easier_mashing = (v != 0);
+        else if (k == "qte_mode")   g_settings.qte_mode = std::clamp(v, 0, 2);
         else if (k == "no_camera_roll") g_settings.no_camera_roll = (v != 0);
         else if (k == "god_mode")   g_settings.god_mode = (v != 0);
         else if (k == "inf_magic")  g_settings.inf_magic = (v != 0);
@@ -643,6 +661,56 @@ void hook_gauge_draw(CpuCtx* __restrict ctx) {
     g_orig_gauge_draw(ctx);
 }
 
+// Run a prompt update with the pad's new presses changed to `pressed`
+static void prompt_update(CpuCtx* __restrict ctx, GuestFunc orig, uint32_t pressed) {
+    const uint32_t real = rd32(ctx->mem, VA_PAD_STATE + 4u);
+    wr32(ctx->mem, VA_PAD_STATE + 4u, pressed);
+    orig(ctx);
+    wr32(ctx->mem, VA_PAD_STATE + 4u, real);
+}
+
+// "Quick Time Events: Easier": a press while the timing prompt is still coming up is kept and sent when the prompt
+// starts to take it, so it passes where the game counts a miss. "Automatic" sends that press without one.
+void hook_timing_update(CpuCtx* __restrict ctx) {
+    static bool early = false;
+    uint8_t* mem = ctx->mem;
+    const uint32_t prompt = ctx->ecx + 0x34u;
+    uint32_t pressed = rd32(mem, VA_PAD_STATE + 4u);
+    if (g_settings.qte_mode != 0 && ctx->ecx == VA_PROMPT_MGR && rd32(mem, prompt) != 0u) {
+        const uint32_t state = rd32(mem, prompt + 0x4u), button = rd32(mem, prompt + 0x30u);
+        if (state <= 1u) {
+            early = early || (pressed & button) != 0u || g_settings.qte_mode == 2;
+            pressed &= ~button;
+        } else if (state <= 3u && early) {
+            pressed |= button;
+            early = false;
+        }
+    } else {
+        early = false;
+    }
+    prompt_update(ctx, g_orig_timing_update, pressed);
+}
+
+// "Quick Time Events: Automatic": press each running mash gauge's button once per frame and mark the timed prompts pressed
+void hook_mash_update(CpuCtx* __restrict ctx) {
+    uint8_t* mem = ctx->mem;
+    const uint32_t mgr = ctx->ecx;
+    uint32_t pressed = rd32(mem, VA_PAD_STATE + 4u);
+    if (g_settings.qte_mode == 2 && mgr == VA_PROMPT_MGR) {
+        for (uint32_t slot = mgr + 0x6cu; slot < mgr + 0x6cu + 2u * 0x70u; slot += 0x70u)
+            if (rd32(mem, slot) != 0u && rd32(mem, slot + 0x4u) <= 1u) pressed |= rd32(mem, slot + 0x40u);
+        for (uint32_t slot = mgr + 0x14cu; slot < mgr + 0x14cu + 2u * 0x18u; slot += 0x18u)
+            if (rd32(mem, slot) != 0u && rd32(mem, slot + 0x4u) <= 1u) wr32(mem, slot + 0xcu, 1u);
+    }
+    prompt_update(ctx, g_orig_mash_update, pressed);
+}
+
+// New saves and "Default" in the Options menu start with the camera not inverted
+void hook_default_no_invert(CpuCtx* __restrict ctx) {
+    ctx->eax = 1u;
+    ctx->esp += 4u; // ret
+}
+
 void hook_blur_src_draw(CpuCtx* __restrict ctx) {
     if (rd32(ctx->mem, VA_DEPTH_PASS_FLAG) != 0) {
         uint8_t* mem = ctx->mem;
@@ -891,6 +959,20 @@ static const MenuItemDef kTab1Items[] = {
         "Button mash prompts need far fewer presses, like BayoHook's Easier Mashing.",
         []() -> std::string { return yes_no(g_settings.easier_mashing); },
         [](int) { g_settings.easier_mashing = !g_settings.easier_mashing; save_settings(); },
+        false
+    },
+    {
+        "Quick Time Events",
+        "Easier: pressing a cutscene button prompt early still counts. Automatic: prompts and mashing are done for you.",
+        []() -> std::string {
+            static constexpr const char* kModes[] = { "Original", "Easier", "Automatic" };
+            return kModes[std::clamp(g_settings.qte_mode, 0, 2)];
+        },
+        [](int d) {
+            // Confirm/click wraps, as Game Speed does
+            g_settings.qte_mode = (d == 0) ? (g_settings.qte_mode + 1) % 3 : std::clamp(g_settings.qte_mode + d, 0, 2);
+            save_settings();
+        },
         false
     },
 };
@@ -2405,6 +2487,12 @@ void mods_init(uint8_t* guest_mem) {
         if (!g_orig_cam_gameplay) register_guest_hook(VA_CAM_GAMEPLAY_FN, nullptr);
         g_orig_gauge_draw = register_guest_hook(VA_GAUGE_DRAW_FN, &hook_gauge_draw);
         if (!g_orig_gauge_draw) register_guest_hook(VA_GAUGE_DRAW_FN, nullptr);
+        g_orig_timing_update = register_guest_hook(VA_TIMING_UPDATE_FN, &hook_timing_update);
+        if (!g_orig_timing_update) register_guest_hook(VA_TIMING_UPDATE_FN, nullptr);
+        g_orig_mash_update = register_guest_hook(VA_MASH_UPDATE_FN, &hook_mash_update);
+        if (!g_orig_mash_update) register_guest_hook(VA_MASH_UPDATE_FN, nullptr);
+        // This one replaces the whole function, so an exe where it is not lifted keeps its own
+        if (!register_guest_hook(VA_DEFAULT_NO_INVERT_FN, &hook_default_no_invert)) register_guest_hook(VA_DEFAULT_NO_INVERT_FN, nullptr);
         g_orig_screen_quad_init = register_guest_hook(VA_SCREEN_QUAD_INIT_FN, &hook_screen_quad_init);
         if (!g_orig_screen_quad_init) register_guest_hook(VA_SCREEN_QUAD_INIT_FN, nullptr);
         g_orig_blur_src_draw = register_guest_hook(VA_BLUR_SRC_DRAW_FN, &hook_blur_src_draw);

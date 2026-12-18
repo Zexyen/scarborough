@@ -1557,6 +1557,9 @@ const HOOKED_FUNCS: &[u32] = &[
     0x0045b4a0, // applies a 30/60 fps request; the "60 FPS Cutscenes" setting
     0x00424b50, // gauge draw; the "Easier Mashing" setting catches the mash prompt's call
     0x00447850, // builds the tone map screen quad; the runtime makes it reach the right and bottom edges
+    0x0051a6e0, // tells the default options whether to invert the camera; the runtime answers "do not invert"
+    0x004a89c0, // timing prompt update; the "Quick Time Events" setting lets an early press count
+    0x004a8bc0, // mash gauge update; "Quick Time Events: Automatic" presses the gauge's button for the player
 ];
 
 pub fn lift_all(pe: &PeImage, analysis: &AnalysisResult, out_dir: &Path, num_shards: usize) -> Result<(), String> {
