@@ -304,6 +304,22 @@ static bool soften_shadow_receiver(std::string& body) {
 // n * n gathers cover 2n * 2n texels for a box 2n - 1 texels wide, about 1.5 texels of a 1024 map: wider than
 // that and the thin lines in the butterfly wings of the player's shadow fade away.
 // shortcut: at most 4 x 4 gathers, so a map larger than 4096 gets a narrower edge; raise the cap if one shows up.
+// The blur passes step their taps by N / c194, and above 720p the runtime reports a 720p-equivalent c194 so
+// the blur keeps its width (see d3d9.cpp). The taps are then several pixels apart on a full resolution
+// picture, and sharp edges come back as faint copies (lines on faces at 4K). On those draws ps_alpha_test.w
+// is the render height / 720, and each tap reads the average of the 720p-sized pixel around it instead.
+static const char* kBlurTapGlsl = R"(vec4 sc_tap(sampler2D s, vec2 uv) {
+  if (ps_alpha_test.w <= 1.0) return texture(s, uv);
+  vec2 d = 0.25 / ps_c[194].xy;
+  return 0.25 * (textureLod(s, uv - d, 0.0) + textureLod(s, uv + vec2(d.x, -d.y), 0.0) +
+                 textureLod(s, uv + vec2(-d.x, d.y), 0.0) + textureLod(s, uv + d, 0.0));
+}
+)";
+
+static void replace_all(std::string& str, const std::string& from, const std::string& to) {
+    for (size_t p = str.find(from); p != std::string::npos; p = str.find(from, p + to.size())) str.replace(p, from.size(), to);
+}
+
 static const char* kShadowSoftGlsl = R"(float sc_soft_shadow(vec4 sp, float bias) {
   vec2 size = vec2(textureSize(u_tex_14, 0));
   float recv = 1.0 - sp.z / sp.w + bias;
@@ -692,7 +708,8 @@ TranslatedShader translate_d3d9_shader_to_spirv(const uint32_t* tokens) {
                     call = "texture(" + sname + ", " + coord + ", " + s(0, 8) + ")";
                 } else {
                     std::string coord = (dim == SamplerDim::Tex2D) ? s(0, 3) : s(0, 7);
-                    call = "texture(" + sname + ", " + coord + ")";
+                    // SC_TAP is resolved once the whole pixel shader is known, see kBlurTapGlsl.
+                    call = ((is_ps && dim == SamplerDim::Tex2D && sidx == 0) ? "SC_TAP(" : "texture(") + sname + ", " + coord + ")";
                 }
                 std::string tex_sw = swizzle_str(srcs[1], dmask);
                 body << "  " << dst_lhs << " = " << wrap_sat(dst_tok, "(" + call + tex_sw + ")") << ";\n";
@@ -773,7 +790,7 @@ TranslatedShader translate_d3d9_shader_to_spirv(const uint32_t* tokens) {
         glsl << "  vec4 ps_c[256];\n";
         glsl << "  ivec4 ps_ci[16];\n";
         glsl << "  int ps_cb[16];\n";
-        glsl << "  vec4 ps_alpha_test;\n"; // x=enabled, y=ref, z=func(1..8), w=unused
+        glsl << "  vec4 ps_alpha_test;\n"; // x=enabled, y=ref, z=func(1..8), w=blur tap scale (kBlurTapGlsl)
         glsl << "};\n";
     }
 
@@ -846,6 +863,14 @@ TranslatedShader translate_d3d9_shader_to_spirv(const uint32_t* tokens) {
         }
         std::string ps_body = body.str();
         if (soften_shadow_receiver(ps_body)) glsl << kShadowSoftGlsl;
+        // A blur pass reads c194 and takes several taps of sampler 0 around the pixel. The tap on the pixel
+        // itself stays as it is: other full screen passes (edge smoothing) copy the picture through it.
+        replace_all(ps_body, "SC_TAP(u_tex_0, v_in[0].xy)", "texture(u_tex_0, v_in[0].xy)");
+        size_t taps = 0;
+        for (size_t p = ps_body.find("SC_TAP("); p != std::string::npos; p = ps_body.find("SC_TAP(", p + 1)) ++taps;
+        const bool blur_taps = taps >= 4 && ps_body.find("c[194]") != std::string::npos;
+        replace_all(ps_body, "SC_TAP(", blur_taps ? "sc_tap(" : "texture(");
+        if (blur_taps) glsl << kBlurTapGlsl;
         glsl << "vec4 c_rel(int i) {\n  i = clamp(i, 0, 255);\n" << rel_defs.str() << "  return ps_c[i];\n}\n";
         glsl << "void main() {\n";
         glsl << "  vec4 c[256] = ps_c;\n";
