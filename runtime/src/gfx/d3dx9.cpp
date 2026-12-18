@@ -495,12 +495,21 @@ void ctab_SetFloatArray(CpuCtx* ctx) {
     }
     ret_stdcall(ctx, 20, 0);
 }
+constexpr float kParticleFallbackSpeed = 0.004f; // box lengths per effect frame
 void ctab_SetVector(CpuCtx* ctx) {
     auto* ct = com_get<ConstTableObj>(ctx, arg32(ctx, 0));
     uint32_t dev = arg32(ctx, 1), handle = arg32(ctx, 2), vec_va = arg32(ctx, 3);
     if (auto rc = ctab_resolve(ctx, ct, handle); rc.desc && vec_va) {
         float v[4];
         std::memcpy(v, ctx->mem + vec_va, 16);
+        // The quad particle shaders (g_ofs_pos) place a particle at frac((g_r_spd * random + g_spd) * time +
+        // offset), so the random speed is all that spreads them. Some emitters have none in the game's data
+        // (the small rubble around Fortitudo in Chapter 3) and all 1,001 quads land on one point; the console
+        // versions show them spread out. Give those a slow drift, picked by eye.
+        if (!ct->is_ps && rc.desc->name == "g_r_spd" && v[0] == 0.0f && v[1] == 0.0f && v[2] == 0.0f &&
+            std::any_of(ct->consts.begin(), ct->consts.end(), [](const ConstDesc& c) { return c.name == "g_ofs_pos"; })) {
+            v[0] = v[1] = v[2] = kParticleFallbackSpeed;
+        }
         d3d9_helper_set_const_f(ctx, dev, ct->is_ps, rc.desc->reg_idx + rc.reg_offset, v, 1);
     }
     ret_stdcall(ctx, 16, 0);
