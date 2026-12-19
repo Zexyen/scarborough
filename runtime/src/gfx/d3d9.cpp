@@ -2580,7 +2580,7 @@ struct D3D9Device {
         if (ps_consts_dirty || !f.ubo_ps_pushed || fix_taps != ps_taps_fixed) {
             ps_taps_fixed = fix_taps;
             if (fix_taps) { ps_size[0] = sw * 720.0f / sh; ps_size[1] = 720.0f; }
-            ps_consts.alpha_test[3] = fix_taps ? sh / 720.0f : 0.0f; // each blur tap averages a 720p-sized pixel (kBlurTapGlsl)
+            ps_consts.alpha_test[3] = fix_taps ? sh / 720.0f : 0.0f; // blur taps average over 720p-sized pixels (kBlurTapGlsl)
             push_ubo_slot(ps_consts, f.cur_ps_ubo_buf, f.cur_ps_ubo_off);
             if (fix_taps) { ps_size[0] = sw; ps_size[1] = sh; }
             ps_consts_dirty = false;
