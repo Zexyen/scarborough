@@ -8,6 +8,11 @@ if [ -n "$APPIMAGE" ]; then
 	msg=
 	dir="$(dirname "$APPIMAGE")/Scarborough"
 	[ -w "$(dirname "$APPIMAGE")" ] || dir="${XDG_DATA_HOME:-$HOME/.local/share}/Scarborough"
+	# Two starts at once (a launcher that starts it twice, or a second click during the long first copy) would each
+	# delete the other's half-made copy, so the folder is checked and copied under a lock.
+	mkdir -p "$(dirname "$dir")"
+	exec 9>"$dir.lock"
+	flock 9
 	# which release the folder holds: a checksum of this AppImage's launcher, which has the version built into it
 	stamp="$(cksum < "$here/build/scarborough-launcher")"
 	if [ ! -x "$dir/build/scarborough-launcher" ]; then
@@ -35,6 +40,7 @@ if [ -n "$APPIMAGE" ]; then
 	fi
 	# written last, so a copy that stopped part way is made again next time
 	printf '%s\n' "$stamp" > "$dir/build/appimage.stamp"
+	exec 9>&-
 	here="$dir"
 fi
 exec "$here/build/scarborough-launcher" "$@"
