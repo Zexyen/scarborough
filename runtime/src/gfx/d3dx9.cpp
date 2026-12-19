@@ -495,7 +495,7 @@ void ctab_SetFloatArray(CpuCtx* ctx) {
     }
     ret_stdcall(ctx, 20, 0);
 }
-constexpr float kParticleFallbackSpeed = 0.004f; // box lengths per effect frame
+constexpr float kParticleSpread = 4.6f; // box lengths between the two ends of a cloud
 void ctab_SetVector(CpuCtx* ctx) {
     auto* ct = com_get<ConstTableObj>(ctx, arg32(ctx, 0));
     uint32_t dev = arg32(ctx, 1), handle = arg32(ctx, 2), vec_va = arg32(ctx, 3);
@@ -505,10 +505,13 @@ void ctab_SetVector(CpuCtx* ctx) {
         // The quad particle shaders (g_ofs_pos) place a particle at frac((g_r_spd * random + g_spd) * time +
         // offset), so the random speed is all that spreads them. Some emitters have none in the game's data
         // (the small rubble around Fortitudo in Chapter 3) and all 1,001 quads land on one point; the console
-        // versions show them spread out. Give those a slow drift, picked by eye.
-        if (!ct->is_ps && rc.desc->name == "g_r_spd" && v[0] == 0.0f && v[1] == 0.0f && v[2] == 0.0f &&
+        // versions show them spread out and hanging still. The game sets the time (g_Param.x) just before the
+        // speeds, so a speed of spread / time puts every quad on its own fixed spot.
+        static float particle_time = 0.0f;
+        if (!ct->is_ps && rc.desc->name == "g_Param") particle_time = v[0];
+        if (!ct->is_ps && rc.desc->name == "g_r_spd" && v[0] == 0.0f && v[1] == 0.0f && v[2] == 0.0f && particle_time > 0.0f &&
             std::any_of(ct->consts.begin(), ct->consts.end(), [](const ConstDesc& c) { return c.name == "g_ofs_pos"; })) {
-            v[0] = v[1] = v[2] = kParticleFallbackSpeed;
+            v[0] = v[1] = v[2] = kParticleSpread / particle_time;
         }
         d3d9_helper_set_const_f(ctx, dev, ct->is_ps, rc.desc->reg_idx + rc.reg_offset, v, 1);
     }

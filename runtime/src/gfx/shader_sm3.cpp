@@ -307,12 +307,14 @@ static bool soften_shadow_receiver(std::string& body) {
 // The blur passes step their taps by N / c194, and above 720p the runtime reports a 720p-equivalent c194 so
 // the blur keeps its width (see d3d9.cpp). The taps are then several pixels apart on a full resolution
 // picture, and sharp edges come back as faint copies (lines on faces at 4K). On those draws ps_alpha_test.w
-// is the render height / 720, and each tap reads the average of the 720p-sized pixel around it instead.
+// is the render height / 720, and each tap reads an average two 720p pixels wide instead. One 720p pixel was
+// not enough: the lower rim of Bayonetta's glasses still came back as thin lines on her cheeks.
 static const char* kBlurTapGlsl = R"(vec4 sc_tap(sampler2D s, vec2 uv) {
   if (ps_alpha_test.w <= 1.0) return texture(s, uv);
-  vec2 d = 0.25 / ps_c[194].xy;
-  return 0.25 * (textureLod(s, uv - d, 0.0) + textureLod(s, uv + vec2(d.x, -d.y), 0.0) +
-                 textureLod(s, uv + vec2(-d.x, d.y), 0.0) + textureLod(s, uv + d, 0.0));
+  vec2 d = (2.0 / 3.0) / ps_c[194].xy;
+  vec4 a = vec4(0.0);
+  for (int i = -1; i <= 1; ++i) for (int j = -1; j <= 1; ++j) a += textureLod(s, uv + vec2(i, j) * d, 0.0);
+  return a / 9.0;
 }
 )";
 
