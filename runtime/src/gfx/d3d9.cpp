@@ -480,6 +480,7 @@ struct VkImageRec {
     VkImageView   sample_view = VK_NULL_HANDLE; // swizzled (and depth-only for depth formats)
     VkFormat      vk_fmt = VK_FORMAT_UNDEFINED;
     VkImageLayout cur_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
     uint32_t      width = 1;
     uint32_t      height = 1;
     uint32_t      mip_levels = 1;
@@ -513,6 +514,7 @@ struct D3D9Surface {
     uint32_t orig_width = 1280;
     uint32_t orig_height = 720;
     uint32_t rt_scale = 1;
+    uint32_t samples = 1; // D3DMULTISAMPLE_TYPE asked for at creation (the game's Anti-Aliasing setting)
     bool     is_dof_rt = false;
     bool     is_shadow_filter_rt = false;
     uint32_t format = 21; // A8R8G8B8
@@ -677,6 +679,7 @@ struct PipelineKey {
     uint32_t ps_id = 0;
     VkFormat color_fmts[4] = { VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED };
     uint8_t  color_count = 0;
+    uint8_t  samples = 1;
     VkFormat ds_fmt = VK_FORMAT_UNDEFINED;
     uint8_t  topo_class = 2; // 0=POINT, 1=LINE, 2=TRIANGLE
     uint8_t  point_sprite = 0; // point list drawn with D3DRS_POINTSPRITEENABLE: PS spec constant 0
@@ -1268,7 +1271,8 @@ struct D3D9Device {
 
     // ---- Image Creation Helper ----
 
-    bool create_image_rec(VkImageRec& rec, uint32_t w, uint32_t h, uint32_t levels, bool is_cube, uint32_t d3d_fmt, bool want_rt, bool want_ds) {
+    bool create_image_rec(VkImageRec& rec, uint32_t w, uint32_t h, uint32_t levels, bool is_cube, uint32_t d3d_fmt, bool want_rt, bool want_ds,
+                          uint32_t want_samples = 1) {
         VkFormatInfo fi = d3dfmt_to_vk(d3d_fmt, depth_stencil_fmt);
         bool is_depth = want_ds || fi.is_depth;
         VkFormat vk_fmt = is_depth ? depth_stencil_fmt : fi.vk_fmt;
@@ -1302,7 +1306,12 @@ struct D3D9Device {
         ici.extent = { std::max(1u, w), std::max(1u, h), 1u };
         ici.mipLevels = mip_levels;
         ici.arrayLayers = layers;
-        ici.samples = VK_SAMPLE_COUNT_1_BIT;
+        // The highest count at or below the one asked for that this GPU does for colour, depth and stencil alike
+        const auto& lim = phys_props.limits;
+        VkSampleCountFlags sc_ok = lim.framebufferColorSampleCounts & lim.framebufferDepthSampleCounts & lim.framebufferStencilSampleCounts;
+        uint32_t samples = 1;
+        while (samples * 2 <= want_samples && (sc_ok & (samples * 2))) samples *= 2;
+        ici.samples = static_cast<VkSampleCountFlagBits>(samples);
         ici.tiling = VK_IMAGE_TILING_OPTIMAL;
         ici.usage = usage;
         ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
@@ -1326,6 +1335,7 @@ struct D3D9Device {
 
         rec.vk_fmt = vk_fmt;
         rec.cur_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        rec.samples = ici.samples;
         rec.width = std::max(1u, w);
         rec.height = std::max(1u, h);
         rec.mip_levels = mip_levels;
@@ -1931,7 +1941,10 @@ struct D3D9Device {
         }
         if (!s->own_img.image) {
             bool is_ds = s->is_depth || is_d3d_depth_fmt(s->format);
-            create_image_rec(s->own_img, s->width, s->height, 1, false, s->format, !is_ds, is_ds);
+            create_image_rec(s->own_img, s->width, s->height, 1, false, s->format, !is_ds, is_ds, s->samples);
+            if (s->samples > 1 && !is_ds)
+                std::fprintf(stderr, "[scarborough VK] Anti-aliasing: %ux MSAA render target %ux%u (asked for %ux)\n",
+                             static_cast<unsigned>(s->own_img.samples), s->width, s->height, s->samples);
         }
         return s->own_img.image ? &s->own_img : nullptr;
     }
@@ -2156,7 +2169,7 @@ struct D3D9Device {
         rs.lineWidth = 1.0f;
 
         VkPipelineMultisampleStateCreateInfo ms{}; ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
-        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        ms.rasterizationSamples = static_cast<VkSampleCountFlagBits>(key.samples);
 
         VkPipelineDepthStencilStateCreateInfo ds{}; ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
         // Depth/stencil state is driven dynamically!
@@ -2295,6 +2308,7 @@ struct D3D9Device {
 
         VkRenderingAttachmentInfo color_atts[4]{};
         uint32_t min_w = UINT32_MAX, min_h = UINT32_MAX;
+        VkSampleCountFlagBits color_samples = VK_SAMPLE_COUNT_1_BIT;
         for (uint32_t i = 0; i < num_rt; ++i) {
             color_atts[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
             if (!rts[i]) {
@@ -2320,6 +2334,7 @@ struct D3D9Device {
                 color_atts[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
             }
             color_atts[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            color_samples = rec->samples;
             uint32_t lw = std::max(1u, rec->width >> rts[i]->level);
             uint32_t lh = std::max(1u, rec->height >> rts[i]->level);
             min_w = std::min(min_w, lw);
@@ -2333,7 +2348,9 @@ struct D3D9Device {
             VkImageRec* rec = get_surface_image(ds);
             bool skip_smaller_ds = (rts[0] && rts[0]->rt_scale > 1 && !render_states[7] && !clear_depth && !clear_stencil &&
                                     rec && (rec->width < min_w || rec->height < min_h));
-            if (rec && rec->is_depth && !skip_smaller_ds) {
+            // A depth buffer whose sample count differs from the colour targets cannot be attached (D3D9 refuses it too)
+            bool samples_differ = rec && min_w != UINT32_MAX && rec->samples != color_samples;
+            if (rec && rec->is_depth && !skip_smaller_ds && !samples_differ) {
                 bool was_undef = (rec->cur_layout == VK_IMAGE_LAYOUT_UNDEFINED);
                 transition_image(cmd, *rec, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
                 VkImageView dv = get_attach_view(*rec, ds->face, ds->level);
@@ -2601,12 +2618,13 @@ struct D3D9Device {
                 if (rec && rec->can_color_attach) {
                     pkey.color_fmts[i] = rec->vk_fmt;
                     pkey.color_count = static_cast<uint8_t>(i + 1);
+                    pkey.samples = static_cast<uint8_t>(rec->samples);
                 }
             }
         }
         if (active_ds) {
             VkImageRec* rec = get_surface_image(active_ds);
-            if (rec && rec->is_depth) pkey.ds_fmt = rec->vk_fmt;
+            if (rec && rec->is_depth) { pkey.ds_fmt = rec->vk_fmt; pkey.samples = static_cast<uint8_t>(rec->samples); }
         }
         pkey.topo_class = topo_class;
         pkey.point_sprite = (topo_class == 0 && render_states[156] /*D3DRS_POINTSPRITEENABLE*/) ? 1 : 0;
@@ -3596,9 +3614,10 @@ void replace_vdecl_binding(CpuCtx* ctx, uint32_t& slot, uint32_t new_va) {
 
 uint32_t make_surface_obj(D3D9Device* dev, uint32_t w, uint32_t h, uint32_t fmt, uint32_t usage,
                           bool is_bb, bool is_ds, D3D9Texture* parent_tex = nullptr, uint32_t parent_va = 0,
-                          uint32_t level = 0, uint32_t face = 0) {
+                          uint32_t level = 0, uint32_t face = 0, uint32_t samples = 1) {
     auto* s = new D3D9Surface();
     s->dev = dev;
+    s->samples = samples;
     s->parent_tex = parent_tex;
     s->width = std::max(1u, w);
     s->height = std::max(1u, h);
@@ -4002,7 +4021,7 @@ void dev_CreateIndexBuffer(CpuCtx* ctx) {
 void dev_CreateRenderTarget(CpuCtx* ctx) {
     auto* dev = com_get<D3D9Device>(ctx, arg32(ctx, 0));
     uint32_t w = arg32(ctx, 1), h = arg32(ctx, 2), fmt = arg32(ctx, 3), out = arg32(ctx, 7);
-    uint32_t obj = make_surface_obj(dev, w, h, fmt, 1, false, false);
+    uint32_t obj = make_surface_obj(dev, w, h, fmt, 1, false, false, nullptr, 0, 0, 0, arg32(ctx, 4));
     if (out) wr32(ctx->mem, out, obj);
     ret_stdcall(ctx, 36, 0);
 }
@@ -4010,7 +4029,7 @@ void dev_CreateRenderTarget(CpuCtx* ctx) {
 void dev_CreateDepthStencilSurface(CpuCtx* ctx) {
     auto* dev = com_get<D3D9Device>(ctx, arg32(ctx, 0));
     uint32_t w = arg32(ctx, 1), h = arg32(ctx, 2), fmt = arg32(ctx, 3), out = arg32(ctx, 7);
-    uint32_t obj = make_surface_obj(dev, w, h, fmt, 2, false, true);
+    uint32_t obj = make_surface_obj(dev, w, h, fmt, 2, false, true, nullptr, 0, 0, 0, arg32(ctx, 4));
     if (out) wr32(ctx->mem, out, obj);
     ret_stdcall(ctx, 36, 0);
 }
@@ -4026,7 +4045,7 @@ void dev_CreateOffscreenPlainSurface(CpuCtx* ctx) {
 void dev_CreateRenderTargetEx(CpuCtx* ctx) {
     auto* dev = com_get<D3D9Device>(ctx, arg32(ctx, 0));
     uint32_t w = arg32(ctx, 1), h = arg32(ctx, 2), fmt = arg32(ctx, 3), out = arg32(ctx, 7);
-    uint32_t obj = make_surface_obj(dev, w, h, fmt, 1, false, false);
+    uint32_t obj = make_surface_obj(dev, w, h, fmt, 1, false, false, nullptr, 0, 0, 0, arg32(ctx, 4));
     if (out) wr32(ctx->mem, out, obj);
     ret_stdcall(ctx, 40, 0);
 }
@@ -4034,7 +4053,7 @@ void dev_CreateRenderTargetEx(CpuCtx* ctx) {
 void dev_CreateDepthStencilSurfaceEx(CpuCtx* ctx) {
     auto* dev = com_get<D3D9Device>(ctx, arg32(ctx, 0));
     uint32_t w = arg32(ctx, 1), h = arg32(ctx, 2), fmt = arg32(ctx, 3), out = arg32(ctx, 7);
-    uint32_t obj = make_surface_obj(dev, w, h, fmt, 2, false, true);
+    uint32_t obj = make_surface_obj(dev, w, h, fmt, 2, false, true, nullptr, 0, 0, 0, arg32(ctx, 4));
     if (out) wr32(ctx->mem, out, obj);
     ret_stdcall(ctx, 40, 0);
 }
@@ -4138,7 +4157,8 @@ void dev_GetRenderTargetData(CpuCtx* ctx) {
         uint32_t w = rec ? std::max(1u, rec->width >> src->level) : 0;
         uint32_t h = rec ? std::max(1u, rec->height >> src->level) : 0;
         ensure_surface_sysmem(ctx, dst);
-        if (rec && rec->image && !rec->is_depth && w == dst->width && h == dst->height && dst->sysmem_va) {
+        if (rec && rec->image && !rec->is_depth && rec->samples == VK_SAMPLE_COUNT_1_BIT &&
+            w == dst->width && h == dst->height && dst->sysmem_va) {
             VkCommandBuffer cmd = dev->ensure_recording(); // also waits for this slot's last commands
             auto& rbs = dev->frames[dev->frame_idx].readbacks;
             auto it = std::find_if(rbs.begin(), rbs.end(), [&](const FrameData::Readback& r) {
@@ -4209,6 +4229,29 @@ void dev_StretchRect(CpuCtx* ctx) {
                 dy0 = std::clamp(static_cast<int32_t>(rd32(ctx->mem, drect + 4)) * dsc, 0, dh);
                 dx1 = std::clamp(static_cast<int32_t>(rd32(ctx->mem, drect + 8)) * dsc, 0, dw);
                 dy1 = std::clamp(static_cast<int32_t>(rd32(ctx->mem, drect + 12)) * dsc, 0, dh);
+            }
+            if (srec->samples != VK_SAMPLE_COUNT_1_BIT || drec->samples != VK_SAMPLE_COUNT_1_BIT) {
+                // A multisampled source is resolved: one averaged pixel per group of samples, no scaling or conversion.
+                if (drec->samples == VK_SAMPLE_COUNT_1_BIT && drec->can_color_attach && srec->vk_fmt == drec->vk_fmt &&
+                    sx1 - sx0 == dx1 - dx0 && sy1 - sy0 == dy1 - dy0 && sx1 > sx0 && sy1 > sy0) {
+                    dev->transition_image(cmd, *srec, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                    dev->transition_image(cmd, *drec, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                    VkImageResolve rr{};
+                    rr.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+                    rr.srcOffset = { sx0, sy0, 0 };
+                    rr.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, dst->level, dst->face, 1 };
+                    rr.dstOffset = { dx0, dy0, 0 };
+                    rr.extent = { static_cast<uint32_t>(sx1 - sx0), static_cast<uint32_t>(sy1 - sy0), 1 };
+                    vkCmdResolveImage(cmd, srec->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                      drec->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &rr);
+                } else {
+                    static bool warned = false;
+                    if (!warned) std::fprintf(stderr, "[scarborough VK] StretchRect: multisampled copy not supported (%ux%u -> %ux%u)\n",
+                                              srec->width, srec->height, drec->width, drec->height);
+                    warned = true;
+                }
+                ret_stdcall(ctx, 24, 0);
+                return;
             }
             if (srec == drec) {
                 dev->transition_image(cmd, *srec, VK_IMAGE_LAYOUT_GENERAL, true);
