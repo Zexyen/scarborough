@@ -142,10 +142,11 @@ struct NativeSteam {
             return false;
         }
 
-        // Tell steamclient which Steam AppID we are (don't overwrite if Steam launched us)
+        // Tell steamclient which Steam AppID we are. Always overwrite: a non-Steam shortcut that
+        // starts us passes its own id down, and ConnectToGlobalUser fails with it (#95).
 #ifdef _WIN32
-        if (!std::getenv("SteamAppId"))  SetEnvironmentVariableA("SteamAppId", "460790");
-        if (!std::getenv("SteamGameId")) SetEnvironmentVariableA("SteamGameId", "460790");
+        SetEnvironmentVariableA("SteamAppId", "460790");
+        SetEnvironmentVariableA("SteamGameId", "460790");
 
         std::vector<std::string> candidates;
         if (const char* env_so = std::getenv("SCARBOROUGH_STEAMCLIENT"); env_so && env_so[0]) {
@@ -180,8 +181,8 @@ struct NativeSteam {
             if (so) { FreeLibrary(static_cast<HMODULE>(so)); so = nullptr; }
         };
 #else
-        setenv("SteamAppId", "460790", 0);
-        setenv("SteamGameId", "460790", 0);
+        setenv("SteamAppId", "460790", 1);
+        setenv("SteamGameId", "460790", 1);
 
         const char* home = std::getenv("HOME");
         std::vector<std::string> candidates;
