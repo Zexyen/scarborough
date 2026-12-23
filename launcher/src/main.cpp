@@ -1243,7 +1243,7 @@ int main(int argc, char** argv) {
     SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
     SDL_SetRenderLogicalPresentation(ren, WIN_W, WIN_H, SDL_LOGICAL_PRESENTATION_LETTERBOX);
 
-    // Load official Scarborough logo & Umbran sigil icon
+    // Load the Scarborough wordmark & icon
     RgbaImage logo_img{}, icon_img{};
     load_png_rgba(root / "launcher/ui/img/logo.png", logo_img);
     load_png_rgba(root / "launcher/ui/img/icon.png", icon_img);
@@ -1527,10 +1527,14 @@ int main(int argc, char** argv) {
             f_sans.draw(ren, v2, WIN_W - 48.0f - f_sans.measure(v2, 15.0f), 49.0f, 15.0f, col_sepia);
 
             if (logo_tex && logo_img.width > 0) {
-                float lw = 640.0f;
+                float lw = 800.0f;
                 float lh = lw * (static_cast<float>(logo_img.height) / static_cast<float>(logo_img.width));
-                SDL_FRect dst{ (WIN_W - lw) * 0.5f, 34.0f, lw, lh };
+                SDL_FRect dst{ (WIN_W - lw) * 0.5f, 140.0f, lw, lh };
                 SDL_RenderTexture(ren, logo_tex, nullptr, &dst);
+
+                std::string tag = "RECOMPILED FOR PC";
+                float gw = f_serif_bold.measure(tag, 18.0f, 6.0f);
+                f_serif_bold.draw(ren, tag, (WIN_W - gw) * 0.5f, 140.0f + lh + 24.0f, 18.0f, col_gold, 6.0f);
             }
 
             // Fiery centered menu list
@@ -1581,7 +1585,7 @@ int main(int argc, char** argv) {
             draw_diamond(ren, 640, 58,  10.0f, col_gold);
             draw_diamond(ren, 640, 698, 10.0f, col_gold);
 
-            // Small Umbran sigil emblem above left heading
+            // Small icon beside the left heading
             if (icon_tex) {
                 SDL_FRect dst{ 120, 96, 58, 58 };
                 SDL_RenderTexture(ren, icon_tex, nullptr, &dst);
@@ -1699,20 +1703,13 @@ int main(int argc, char** argv) {
                 ok = build_st.succeeded;
             }
 
-            // Left: Umbran Seal Progress Ring (centered at 330, 340, R=175)
+            // Left: progress ring (centered at 330, 340, R=165)
             const float scx = 330.0f, scy = 340.0f;
-            if (icon_tex) {
-                SDL_SetTextureAlphaMod(icon_tex, 145);
-                SDL_FRect dst{ scx - 185.0f, scy - 185.0f, 370.0f, 370.0f };
-                float angle = fin ? 0.0f : std::fmod(t_sec * 8.0f, 360.0f);
-                SDL_RenderTextureRotated(ren, icon_tex, nullptr, &dst, angle, nullptr, SDL_FLIP_NONE);
-                SDL_SetTextureAlphaMod(icon_tex, 255);
-            }
-            draw_circle_filled(ren, scx, scy, 116.0f, rgba_f(14, 4, 5, 240), rgba_f(14, 4, 5, 232), 56);
-            draw_arc_ring(ren, scx, scy, 110.0f, 120.0f, 1.0f, rgba_f(58, 26, 18, 230), rgba_f(58, 26, 18, 230), 72);
-            draw_arc_ring(ren, scx, scy, 108.0f, 122.0f, prog,
-                          rgba_f(255, 227, 154, 90), rgba_f(226, 50, 26, 90), 80);
-            draw_arc_ring(ren, scx, scy, 110.0f, 120.0f, prog, col_ember_top, col_ember_bot, 80);
+            draw_circle_filled(ren, scx, scy, 160.0f, rgba_f(14, 4, 5, 240), rgba_f(14, 4, 5, 232), 72);
+            draw_arc_ring(ren, scx, scy, 153.0f, 165.0f, 1.0f, rgba_f(58, 26, 18, 230), rgba_f(58, 26, 18, 230), 96);
+            draw_arc_ring(ren, scx, scy, 151.0f, 167.0f, prog,
+                          rgba_f(255, 227, 154, 90), rgba_f(226, 50, 26, 90), 96);
+            draw_arc_ring(ren, scx, scy, 153.0f, 165.0f, prog, col_ember_top, col_ember_bot, 96);
 
             int pct_i = static_cast<int>(std::round(prog * 100.0f));
             std::string pct_s = std::to_string(pct_i) + "%";
