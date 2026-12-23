@@ -888,6 +888,7 @@ struct D3D9Device {
     ShaderConstBlock ps_consts{};
     bool vs_consts_dirty = true;
     bool ps_consts_dirty = true;
+    uint64_t vs_quad_hp_vp = 0; // viewport the last pushed fullscreen quad half-pixel offset was scaled for, 0 if not scaled
     bool ps_taps_fixed = false; // whether the pixel shader constants last pushed carry the 720p-equivalent c194
 
     uint32_t render_states[256] = {};
@@ -2564,8 +2565,28 @@ struct D3D9Device {
         }
 
         FrameData& f = frames[frame_idx];
-        if (vs_consts_dirty || !f.ubo_vs_pushed) {
+        // Fullscreen post-process passes (Filter08 / FilterShadow) project a 0..1 quad through a 1280x720 ortho
+        // matrix (c8..11) with W = scale(1280, 720) * translate(-0.5, -0.5) (c16..19). They scale the quad size
+        // into 720p ortho units but leave the -0.5 D3D9 half-pixel offset unscaled, shifting the quad left/up
+        // by 0.5*(scale - 1) pixels above 720p (1 px at 4K) and stopping short of the last column/row. Scale
+        // that translation into native half-pixels so the quad covers [0, vp_w] x [0, vp_h] at every resolution.
+        float* vs_vp = &vs_consts.c[8 * 4];
+        float* vs_w  = &vs_consts.c[16 * 4];
+        const bool fix_quad_hp = (vp_w != 1280 || vp_h != 720) &&
+            std::fabs(vs_vp[0] - (1.0f / 640.0f)) < 1e-5f && std::fabs(vs_vp[3] + 1.0f) < 1e-5f &&
+            std::fabs(vs_vp[5] + (1.0f / 360.0f)) < 1e-5f && std::fabs(vs_vp[7] - 1.0f) < 1e-5f &&
+            std::fabs(vs_w[0] - 1280.0f) < 1e-3f && std::fabs(vs_w[3] + 0.5f) < 1e-5f &&
+            std::fabs(vs_w[5] - 720.0f)  < 1e-3f && std::fabs(vs_w[7] + 0.5f) < 1e-5f;
+        const uint64_t quad_vp = fix_quad_hp ? (static_cast<uint64_t>(vp_w) << 32 | static_cast<uint32_t>(vp_h)) : 0;
+        if (vs_consts_dirty || !f.ubo_vs_pushed || quad_vp != vs_quad_hp_vp) {
+            vs_quad_hp_vp = quad_vp;
+            const float wx = vs_w[3], wy = vs_w[7];
+            if (fix_quad_hp) {
+                vs_w[3] = -0.5f * 1280.0f / static_cast<float>(std::max(1, vp_w));
+                vs_w[7] = -0.5f * 720.0f  / static_cast<float>(std::max(1, vp_h));
+            }
             push_ubo_slot(vs_consts, f.cur_vs_ubo_buf, f.cur_vs_ubo_off);
+            if (fix_quad_hp) { vs_w[3] = wx; vs_w[7] = wy; }
             vs_consts_dirty = false;
             f.ubo_vs_pushed = true;
         }
@@ -2575,9 +2596,10 @@ struct D3D9Device {
         // picture at any resolution. The shaders that draw shadows also step by 1 / c194, but through the
         // shadow map (R32F, sampler 14), where a wider step reads texels the filter was not built for and
         // leaves stray lines and gaps along shadow edges, so those draws keep the size the game gave.
+        // Single-tap alignment passes (filtershadow_0, motion blur, refraction) also keep the native size.
         float* ps_size = &ps_consts.c[194 * 4];
         const float sw = ps_size[0], sh = ps_size[1];
-        bool fix_taps = sh > 720.0f && sw == static_cast<float>(width) && sh == static_cast<float>(height);
+        bool fix_taps = ps->translated.c194_is_blur && sh > 720.0f && sw == static_cast<float>(width) && sh == static_cast<float>(height);
         if (fix_taps && (ps->translated.sampler_mask & (1u << 14)) && cur_tex_va[14]) {
             auto* t14 = com_get<D3D9Texture>(ctx, cur_tex_va[14]);
             if (t14 && t14->format == 114 /*R32F*/ && (t14->usage & 1u) && t14->orig_width != width) fix_taps = false;
