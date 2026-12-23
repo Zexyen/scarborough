@@ -318,6 +318,33 @@ static const char* kBlurTapGlsl = R"(vec4 sc_tap(sampler2D s, vec2 uv) {
 }
 )";
 
+// All nine DoF pixel shaders (filter08_0..4, filtershadow_1..4) add +0.5 / c194 to their point-sampled
+// depth reads (u_tex_1), even though u_tex_0 and u_tex_1 share the same pixel grid. Combined with the
+// quad's +0.5/W UV offset and 720p-equivalent c194, that shifts the DoF mask 1 px left/up at 720p and
+// 3 px at 4K. Cancel +0.5 / c194 here after removing the quad's +0.5/W bias from v_in[0].xy.
+static const char* kDofDepthGlsl = R"(vec4 sc_dof_depth(sampler2D s, vec2 uv) {
+  return texture(s, uv - 0.5 / max(ps_c[194].xy, vec2(1.0)));
+}
+)";
+
+// filter08_1..4 sample the centre colour pixel at v_in[0].xy - 0.5 / c194 to undo the quad's +0.5/W bias.
+// Once v_in[0].xy is centred on the texel, drop that subtraction so the centre tap stays at (0, 0) instead
+// of shifting right/down by 0.5 / c194 (1.5 px at 4K).
+static void fix_dof_center_tap(std::string& body) {
+    const std::string needle = ".xy = ((-r[";
+    for (size_t p = body.find(needle); p != std::string::npos; p = body.find(needle, p + 1)) {
+        size_t d = p + needle.size();
+        size_t d_end = d;
+        while (d_end < body.size() && body[d_end] >= '0' && body[d_end] <= '9') ++d_end;
+        const std::string tail = "].xy) + v_in[0].xy);\n";
+        if (d_end > d && body.compare(d_end, tail.size(), tail) == 0) {
+            const size_t expr_start = p + 6; // start of "((-r["
+            const size_t expr_len = (d_end + tail.size() - 2) - expr_start; // up to before ";\n"
+            body.replace(expr_start, expr_len, "v_in[0].xy");
+        }
+    }
+}
+
 static void replace_all(std::string& str, const std::string& from, const std::string& to) {
     for (size_t p = str.find(from); p != std::string::npos; p = str.find(from, p + to.size())) str.replace(p, from.size(), to);
 }
@@ -866,13 +893,31 @@ TranslatedShader translate_d3d9_shader_to_spirv(const uint32_t* tokens) {
         std::string ps_body = body.str();
         if (soften_shadow_receiver(ps_body)) glsl << kShadowSoftGlsl;
         // A blur pass reads c194 and takes several taps of sampler 0 around the pixel. The tap on the pixel
-        // itself stays as it is: other full screen passes (edge smoothing) copy the picture through it.
+        // itself stays as it is: other full screen passes (SSAO) copy the picture through it.
         replace_all(ps_body, "SC_TAP(u_tex_0, v_in[0].xy)", "texture(u_tex_0, v_in[0].xy)");
-        size_t taps = 0;
-        for (size_t p = ps_body.find("SC_TAP("); p != std::string::npos; p = ps_body.find("SC_TAP(", p + 1)) ++taps;
-        const bool blur_taps = taps >= 4 && ps_body.find("c[194]") != std::string::npos;
+        auto count_sub = [](const std::string& s, const char* sub) {
+            size_t n = 0;
+            for (size_t p = s.find(sub); p != std::string::npos; p = s.find(sub, p + 1)) ++n;
+            return n;
+        };
+        const bool reads_c194 = ps_body.find("c[194]") != std::string::npos;
+        const size_t taps = count_sub(ps_body, "SC_TAP(");
+        const bool blur_taps = taps >= 4 && reads_c194;
+        // The 9 DoF shaders (filter08_0..4, filtershadow_1..4) are the only c194 multi-tap s0 blurs that also
+        // sample only s1 (ZTexture).
+        const bool dof_shader = blur_taps && out.sampler_mask == 0x3u;
+        // SSAO (filtershaderssao) steps 33 taps on s1 and s2 by 1/c194; alignment-only passes (filtershadow_0,
+        // modelshaderblur*, refraction shaders) do not and must keep native c194.
+        const bool ssao_taps = reads_c194 && count_sub(ps_body, "texture(u_tex_1,") >= 16 &&
+                               count_sub(ps_body, "texture(u_tex_2,") >= 16;
+        out.c194_is_blur = blur_taps || ssao_taps;
         replace_all(ps_body, "SC_TAP(", blur_taps ? "sc_tap(" : "texture(");
         if (blur_taps) glsl << kBlurTapGlsl;
+        if (dof_shader) {
+            fix_dof_center_tap(ps_body);
+            replace_all(ps_body, "texture(u_tex_1, ", "sc_dof_depth(u_tex_1, ");
+            glsl << kDofDepthGlsl;
+        }
         glsl << "vec4 c_rel(int i) {\n  i = clamp(i, 0, 255);\n" << rel_defs.str() << "  return ps_c[i];\n}\n";
         glsl << "void main() {\n";
         glsl << "  vec4 c[256] = ps_c;\n";
@@ -888,8 +933,11 @@ TranslatedShader translate_d3d9_shader_to_spirv(const uint32_t* tokens) {
                 glsl << "  v_in[" << static_cast<int>(id.reg) << "] = v_sem[" << slot << "];\n";
                 // Only TEXCOORD0: the droplet shader reads its screen position and strength from TEXCOORD1,
                 // and replacing TEXCOORD0 alone matches the console look.
-                if (id.usage == 5 && id.usage_index == 0)
+                if (id.usage == 5 && id.usage_index == 0) {
                     glsl << "  if (ps_point_sprite) v_in[" << static_cast<int>(id.reg) << "] = vec4(gl_PointCoord, 0.0, 1.0);\n";
+                    if (dof_shader)
+                        glsl << "  v_in[" << static_cast<int>(id.reg) << "].xy -= 0.5 / vec2(textureSize(u_tex_0, 0));\n";
+                }
             }
         } else {
             // SM2 defaults: v0/v1 = COLOR0/1, t0..t7 = TEXCOORD0..7
