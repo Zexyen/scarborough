@@ -20,6 +20,9 @@
 *.dat
 *.dtt
 
+# Python
+__pycache__/
+
 # Editor / OS
 .vscode/
 .idea/

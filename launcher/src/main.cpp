@@ -168,6 +168,94 @@ SDL_Texture* create_tex_from_rgba(SDL_Renderer* ren, const RgbaImage& img) {
 }
 
 // ============================================================================
+// The title's logo drawing itself, once per start
+// ============================================================================
+
+// logo-intro.png, top to bottom: the letters, the sprig, when the sprig reaches each pixel (0-250 over INTRO_MAP_S)
+// and the butterfly's wings and body (200 px squares). It ends on the same picture as logo.png.
+constexpr float INTRO_MAP_S = 5.0f;
+constexpr float INTRO_END_S = 5.5f;
+constexpr float INTRO_SPEED = 1.35f;
+
+struct LogoIntro {
+    RgbaImage parts;
+    SDL_Texture* atlas = nullptr;
+    SDL_Texture* sprig = nullptr;
+    int w = 0, h = 0;
+};
+
+// The butterfly's flight in logo.png pixels: just ahead of the growing stem, then up above the last letter.
+// tools/logo/logo.py writes logo-intro.png and prints this table.
+struct FlightKey { float t, x, y, deg, scale; };
+constexpr FlightKey FLIGHT[] = {
+    {0.40f, 59, 344, 58, 0.68f}, {0.56f, 63, 353, 62, 0.68f}, {0.71f, 80, 363, 65, 0.68f}, {0.87f, 110, 370, 65, 0.68f},
+    {1.02f, 146, 372, 63, 0.68f}, {1.18f, 197, 375, 59, 0.68f}, {1.33f, 267, 378, 55, 0.68f}, {1.49f, 340, 380, 52, 0.68f},
+    {1.64f, 418, 381, 51, 0.68f}, {1.80f, 509, 373, 53, 0.68f}, {1.95f, 602, 361, 57, 0.68f}, {2.11f, 687, 353, 61, 0.68f},
+    {2.26f, 781, 358, 64, 0.68f}, {2.42f, 891, 371, 65, 0.68f}, {2.57f, 987, 386, 64, 0.68f}, {2.73f, 1093, 393, 60, 0.68f},
+    {2.89f, 1187, 387, 56, 0.68f}, {3.04f, 1269, 373, 53, 0.68f}, {3.20f, 1360, 358, 51, 0.68f}, {3.35f, 1435, 338, 52, 0.68f},
+    {3.51f, 1486, 302, 55, 0.68f}, {3.66f, 1514, 253, 59, 0.69f}, {3.82f, 1507, 200, 59, 0.72f}, {3.97f, 1483, 162, 53, 0.77f},
+    {4.13f, 1471, 151, 43, 0.83f}, {4.28f, 1476, 138, 32, 0.89f}, {4.44f, 1480, 121, 22, 0.95f}, {4.59f, 1482, 107, 16, 0.99f},
+    {4.75f, 1484, 101, 14, 1.00f}
+};
+
+bool load_logo_intro(SDL_Renderer* ren, const fs::path& path, const RgbaImage& logo, LogoIntro& in) {
+    if (!load_png_rgba(path, in.parts) || in.parts.width != logo.width || in.parts.height != logo.height * 3 + 200)
+        return false;
+    in.w = logo.width;
+    in.h = logo.height;
+    in.atlas = create_tex_from_rgba(ren, in.parts);
+    in.sprig = SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STREAMING, in.w, in.h);
+    if (!in.atlas || !in.sprig) return false;
+    SDL_SetTextureBlendMode(in.sprig, SDL_BLENDMODE_BLEND);
+    SDL_SetTextureScaleMode(in.sprig, SDL_SCALEMODE_LINEAR);
+    return true;
+}
+
+void draw_logo_intro(SDL_Renderer* ren, LogoIntro& in, const SDL_FRect& dst, float t) {
+    const SDL_FRect letters{ 0, 0, static_cast<float>(in.w), static_cast<float>(in.h) };
+    SDL_RenderTexture(ren, in.atlas, &letters, &dst);
+
+    void* locked = nullptr;
+    int pitch = 0;
+    if (SDL_LockTexture(in.sprig, nullptr, &locked, &pitch)) {
+        const size_t part = static_cast<size_t>(in.w) * in.h * 4;
+        for (int y = 0; y < in.h; ++y) {
+            const uint8_t* src = in.parts.pixels.data() + part + static_cast<size_t>(y) * in.w * 4;
+            uint8_t* out = static_cast<uint8_t*>(locked) + static_cast<size_t>(y) * pitch;
+            std::memcpy(out, src, static_cast<size_t>(in.w) * 4);
+            for (int x = 0; x < in.w; ++x) {
+                if (!src[x * 4 + 3]) continue;
+                const float when = src[part + x * 4] * (INTRO_MAP_S / 250.0f);
+                out[x * 4 + 3] = static_cast<uint8_t>(src[x * 4 + 3] * std::clamp((t - when) / 0.04f, 0.0f, 1.0f));
+            }
+        }
+        SDL_UnlockTexture(in.sprig);
+        SDL_RenderTexture(ren, in.sprig, nullptr, &dst);
+    }
+
+    if (t < FLIGHT[0].t) return;
+    size_t i = 1;
+    while (i + 1 < std::size(FLIGHT) && FLIGHT[i].t < t) ++i;
+    const FlightKey &a = FLIGHT[i - 1], &b = FLIGHT[i];
+    const float k = std::clamp((t - a.t) / (b.t - a.t), 0.0f, 1.0f);
+    // quick wingbeats in the air, one slow one after landing
+    const bool landed = t >= FLIGHT[std::size(FLIGHT) - 1].t;
+    const float beat = landed ? std::clamp((t - 4.9f) / 0.5f, 0.0f, 1.0f) : t / 0.2f;
+    const float shut = 0.5f - 0.5f * std::cos(beat * 6.2831853f);
+    const float px = dst.w / static_cast<float>(in.w);
+    const float size = 200.0f * px * (a.scale + (b.scale - a.scale) * k);
+    const float cx = dst.x + (a.x + (b.x - a.x) * k) * px, cy = dst.y + (a.y + (b.y - a.y) * k) * px;
+    const double deg = a.deg + (b.deg - a.deg) * k;
+    for (int part = 0; part < 2; ++part) { // wings, then body
+        const float w = part ? size : size * (1.0f - 0.55f * shut);
+        const SDL_FRect from{ part * 200.0f, in.h * 3.0f, 200, 200 }, to{ cx - w * 0.5f, cy - size * 0.5f, w, size };
+        SDL_SetTextureAlphaModFloat(in.atlas, std::clamp((t - FLIGHT[0].t) / 0.25f, 0.0f, 1.0f));
+        SDL_RenderTextureRotated(ren, in.atlas, &from, &to, deg, nullptr, SDL_FLIP_NONE);
+    }
+    SDL_SetTextureAlphaModFloat(in.atlas, 1.0f);
+}
+
+// ============================================================================
 // FreeType Font Atlas (SDL3 Texture-backed, supports gradient text!)
 // ============================================================================
 
@@ -1206,6 +1294,7 @@ enum class Screen { Title, Setup, Build };
 
 int main(int argc, char** argv) {
     // Optional automated screenshot mode: --screenshot <title|setup|build> <out.png>
+    // With SCARBOROUGH_INTRO=<seconds>, the title's logo is captured at that moment of drawing itself.
     std::string shot_screen;
     std::string shot_out;
     for (int i = 1; i < argc; ++i) {
@@ -1248,7 +1337,15 @@ int main(int argc, char** argv) {
     load_png_rgba(root / "launcher/ui/img/logo.png", logo_img);
     load_png_rgba(root / "launcher/ui/img/icon.png", icon_img);
     SDL_Texture* logo_tex = create_tex_from_rgba(ren, logo_img);
-    SDL_Texture* icon_tex = create_tex_from_rgba(ren, icon_img);
+    LogoIntro intro{};
+    bool intro_on = load_logo_intro(ren, root / "launcher/ui/img/logo-intro.png", logo_img, intro);
+    uint64_t intro_t0_ns = 0; // when the title was first shown
+    const char* intro_shot = shot_screen.empty() ? nullptr : std::getenv("SCARBOROUGH_INTRO");
+    if (!shot_screen.empty() && !intro_shot) intro_on = false;
+    // The patcher heading draws the icon at 58 px, where shrinking the 512 px one leaves jagged lines.
+    RgbaImage icon_small_img{};
+    load_png_rgba(root / "launcher/ui/img/icon-128.png", icon_small_img);
+    SDL_Texture* icon_tex = create_tex_from_rgba(ren, icon_small_img);
 
     if (!icon_img.pixels.empty()) {
         SDL_Surface* isurf = SDL_CreateSurfaceFrom(icon_img.width, icon_img.height, SDL_PIXELFORMAT_RGBA32,
@@ -1527,14 +1624,22 @@ int main(int argc, char** argv) {
             f_sans.draw(ren, v2, WIN_W - 48.0f - f_sans.measure(v2, 15.0f), 49.0f, 15.0f, col_sepia);
 
             if (logo_tex && logo_img.width > 0) {
-                float lw = 800.0f;
+                float lw = 760.0f;
                 float lh = lw * (static_cast<float>(logo_img.height) / static_cast<float>(logo_img.width));
-                SDL_FRect dst{ (WIN_W - lw) * 0.5f, 140.0f, lw, lh };
-                SDL_RenderTexture(ren, logo_tex, nullptr, &dst);
+                SDL_FRect dst{ (WIN_W - lw) * 0.5f, 52.0f, lw, lh };
+                if (intro_on) {
+                    if (!intro_t0_ns) intro_t0_ns = SDL_GetTicksNS();
+                    float it = intro_shot ? static_cast<float>(std::atof(intro_shot))
+                                          : static_cast<float>(SDL_GetTicksNS() - intro_t0_ns) * 1e-9f;
+                    it *= INTRO_SPEED;
+                    if (it < INTRO_END_S) draw_logo_intro(ren, intro, dst, it);
+                    else intro_on = false;
+                }
+                if (!intro_on) SDL_RenderTexture(ren, logo_tex, nullptr, &dst);
 
                 std::string tag = "RECOMPILED FOR PC";
                 float gw = f_serif_bold.measure(tag, 18.0f, 6.0f);
-                f_serif_bold.draw(ren, tag, (WIN_W - gw) * 0.5f, 140.0f + lh + 24.0f, 18.0f, col_gold, 6.0f);
+                f_serif_bold.draw(ren, tag, (WIN_W - gw) * 0.5f, 52.0f + lh + 16.0f, 18.0f, col_gold, 6.0f);
             }
 
             // Fiery centered menu list
@@ -1826,6 +1931,8 @@ int main(int argc, char** argv) {
     if (build_thread.joinable()) build_thread.join();
 
     if (logo_tex) SDL_DestroyTexture(logo_tex);
+    if (intro.atlas) SDL_DestroyTexture(intro.atlas);
+    if (intro.sprig) SDL_DestroyTexture(intro.sprig);
     if (icon_tex) SDL_DestroyTexture(icon_tex);
     if (f_serif_bold.tex) SDL_DestroyTexture(f_serif_bold.tex);
     if (f_serif.tex) SDL_DestroyTexture(f_serif.tex);
