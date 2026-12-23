@@ -626,24 +626,31 @@ fs::path get_launcher_config_path() {
     return dir / "launcher.ini";
 }
 
-void save_saved_game_dir(const std::string& dir) {
-    std::ofstream f(get_launcher_config_path());
-    if (f) f << "game_dir=" << dir << "\n";
-}
-
-std::string load_saved_game_dir() {
+std::string load_config(const std::string& key) {
     std::ifstream f(get_launcher_config_path());
     std::string line;
     while (std::getline(f, line)) {
         while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
-        if (line.rfind("game_dir=", 0) == 0) return line.substr(9);
+        if (line.rfind(key + "=", 0) == 0) return line.substr(key.size() + 1);
     }
     return {};
 }
 
+void save_config(const std::string& key, const std::string& value) {
+    std::string kept, line; // the other keys
+    {
+        std::ifstream f(get_launcher_config_path());
+        while (std::getline(f, line)) {
+            if (line.rfind(key + "=", 0) != 0) kept += line + "\n";
+        }
+    }
+    std::ofstream f(get_launcher_config_path());
+    if (f) f << kept << key << "=" << value << "\n";
+}
+
 std::string detect_steam_bayonetta_dir() {
     std::error_code ec;
-    std::string saved = load_saved_game_dir();
+    std::string saved = load_config("game_dir");
     if (!saved.empty() && fs::exists(fs::path(saved) / "Bayonetta.exe", ec)) return saved;
 
     std::vector<fs::path> steam_roots;
@@ -1117,7 +1124,7 @@ void run_patch_pipeline(const fs::path& root, const std::string& game_dir, Build
         fail("Validation failed: " + (!val.exe_ok ? val.exe_msg : !val.data_ok ? val.data_msg : val.tools_msg));
         return;
     }
-    save_saved_game_dir(game_dir);
+    save_config("game_dir", game_dir);
     st.push_log("[check] " + val.exe_msg);
     st.push_log("[check] " + val.data_msg);
     if (game_lib_outdated(root)) {
@@ -1332,29 +1339,40 @@ int main(int argc, char** argv) {
     SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
     SDL_SetRenderLogicalPresentation(ren, WIN_W, WIN_H, SDL_LOGICAL_PRESENTATION_LETTERBOX);
 
-    // Load the Scarborough wordmark & icon
-    RgbaImage logo_img{}, icon_img{};
+    // Load the Scarborough wordmark
+    RgbaImage logo_img{};
     load_png_rgba(root / "launcher/ui/img/logo.png", logo_img);
-    load_png_rgba(root / "launcher/ui/img/icon.png", icon_img);
     SDL_Texture* logo_tex = create_tex_from_rgba(ren, logo_img);
     LogoIntro intro{};
     bool intro_on = load_logo_intro(ren, root / "launcher/ui/img/logo-intro.png", logo_img, intro);
     uint64_t intro_t0_ns = 0; // when the title was first shown
     const char* intro_shot = shot_screen.empty() ? nullptr : std::getenv("SCARBOROUGH_INTRO");
     if (!shot_screen.empty() && !intro_shot) intro_on = false;
-    // The patcher heading draws the icon at 58 px, where shrinking the 512 px one leaves jagged lines.
-    RgbaImage icon_small_img{};
-    load_png_rgba(root / "launcher/ui/img/icon-128.png", icon_small_img);
-    SDL_Texture* icon_tex = create_tex_from_rgba(ren, icon_small_img);
 
-    if (!icon_img.pixels.empty()) {
-        SDL_Surface* isurf = SDL_CreateSurfaceFrom(icon_img.width, icon_img.height, SDL_PIXELFORMAT_RGBA32,
-                                                   icon_img.pixels.data(), icon_img.width * 4);
+    // The icon chosen on the title screen: the window's, and the one drawn on the screens
+    bool icon_ornate = load_config("icon") == "ornate";
+    SDL_Texture* icon_tex = nullptr;
+    auto use_icon = [&]() {
+        const std::string name = icon_ornate ? "icon-ornate" : "icon";
+        // The screens draw it at 58 px, where shrinking the 512 px one leaves jagged lines.
+        RgbaImage small_img{}, img{};
+        load_png_rgba(root / ("launcher/ui/img/" + name + "-128.png"), small_img);
+        if (icon_tex) SDL_DestroyTexture(icon_tex);
+        icon_tex = create_tex_from_rgba(ren, small_img);
+        if (!load_png_rgba(root / ("launcher/ui/img/" + name + ".png"), img)) return;
+        SDL_Surface* isurf = SDL_CreateSurfaceFrom(img.width, img.height, SDL_PIXELFORMAT_RGBA32,
+                                                   img.pixels.data(), img.width * 4);
         if (isurf) {
             SDL_SetWindowIcon(win, isurf);
             SDL_DestroySurface(isurf);
         }
-    }
+    };
+    use_icon();
+    auto switch_icon = [&]() {
+        icon_ornate = !icon_ornate;
+        save_config("icon", icon_ornate ? "ornate" : "wing");
+        use_icon();
+    };
 
     // Build crisp FreeType font atlases (Serif Bold, Serif Regular, Sans, Mono)
     FT_Library ft = nullptr;
@@ -1471,6 +1489,7 @@ int main(int argc, char** argv) {
     };
 
     // Layout rects
+    const Rect r_icon     = { 40,   20,  212, 66 };
     const Rect r_browse   = { 1036, 186, 124, 46 };
     const Rect r_build    = { 640,  496, 250, 48 };
     const Rect r_back     = { 906,  496, 128, 48 };
@@ -1520,6 +1539,7 @@ int main(int argc, char** argv) {
             } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN && ev.button.button == SDL_BUTTON_LEFT) {
                 SDL_RenderCoordinatesFromWindow(ren, ev.button.x, ev.button.y, &mx, &my);
                 if (screen == Screen::Title) {
+                    if (hit(r_icon, mx, my)) switch_icon();
                     for (int i = 0; i < 3; ++i) {
                         Rect r{ 340.0f, 344.0f + i * 76.0f, 600.0f, 62.0f };
                         if (hit(r, mx, my)) {
@@ -1566,6 +1586,7 @@ int main(int argc, char** argv) {
                 if (screen == Screen::Title) {
                     if (sc == SDL_SCANCODE_DOWN || sc == SDL_SCANCODE_S) title_idx = (title_idx + 1) % 3;
                     else if (sc == SDL_SCANCODE_UP || sc == SDL_SCANCODE_W) title_idx = (title_idx + 2) % 3;
+                    else if (sc == SDL_SCANCODE_I && !ev.key.repeat) switch_icon();
                     else if (sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_SPACE) {
                         if (title_idx == 0 && game_is_built) {
                             launch_game_detached(game_bin, game_dir);
@@ -1622,6 +1643,15 @@ int main(int argc, char** argv) {
             std::string v2 = "Built from your Steam copy";
             f_sans.draw(ren, v1, WIN_W - 48.0f - f_sans.measure(v1, 15.0f), 28.0f, 15.0f, col_sepia);
             f_sans.draw(ren, v2, WIN_W - 48.0f - f_sans.measure(v2, 15.0f), 49.0f, 15.0f, col_sepia);
+
+            // The launcher's icon: click it or press I for the other one
+            if (icon_tex) {
+                SDL_FRect dst{ 44, 24, 58, 58 };
+                SDL_RenderTexture(ren, icon_tex, nullptr, &dst);
+            }
+            f_sans.draw(ren, "Launcher icon", 112.0f, 35.0f, 15.0f, col_sepia);
+            f_sans.draw(ren, icon_ornate ? "Ornate dial" : "Moon on the wing", 112.0f, 56.0f, 15.0f,
+                        hit(r_icon, mx, my) ? col_bright : col_parchment);
 
             if (logo_tex && logo_img.width > 0) {
                 float lw = 760.0f;
@@ -1902,6 +1932,7 @@ int main(int argc, char** argv) {
             return x + kw + 10.0f + f_serif.measure(action, 23.0f) + 28.0f;
         };
         float kx = WIN_W - 290.0f;
+        if (screen == Screen::Title) draw_keycap(kx - 110.0f, "I", "Icon");
         kx = draw_keycap(kx, "Enter", "Ok");
         draw_keycap(kx, "Esc", screen == Screen::Title ? "Quit" : "Back");
 
