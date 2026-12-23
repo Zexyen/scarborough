@@ -114,11 +114,13 @@ Environment variables:
 ## Design
 
 - **Launcher mockups:** [`docs/design/launcher-mockups.html`](docs/design/launcher-mockups.html) shows the title, first run, build and reference visual tokens.
-- **Logo:** [`docs/images/scarborough-logo.svg`](docs/images/scarborough-logo.svg) for dark backgrounds, with a 1600 px wide PNG, plus [light](docs/images/scarborough-logo-light.svg), [white](docs/images/scarborough-logo-white.svg) and [black](docs/images/scarborough-logo-black.svg) versions. The letters are drawn as paths, so no font is needed.
-- **Program icon:** the butterfly B from the logo, as [`assets/icon.svg`](assets/icon.svg). [`assets/icon-small.svg`](assets/icon-small.svg) is a bolder version for 32 px and below. [`assets/icon-mark.svg`](assets/icon-mark.svg) is the letter on its own, with no background tile. Both are rendered to PNG in [`assets/icon/`](assets/icon) at 16 to 1024 px, and to [`launcher/win32/scarborough.ico`](launcher/win32/scarborough.ico) at 16, 24, 32, 48, 64, 128 and 256 px.
-- **Launcher images:** `launcher/ui/img/icon.png` (512 px) and `launcher/ui/img/logo.png`.
+- **Logo:** [`docs/images/scarborough-logo.svg`](docs/images/scarborough-logo.svg) for dark backgrounds, with a 1600 px wide PNG, plus [light](docs/images/scarborough-logo-light.svg), [white](docs/images/scarborough-logo-white.svg) and [black](docs/images/scarborough-logo-black.svg) versions. The word sits above a sprig of parsley, sage, rosemary and thyme. The letters are outlines based on Berkshire Swash (SIL Open Font License), so no font is needed.
+- **Program icon:** a butterfly wing whose eyespot is a crescent moon, as [`assets/icon.svg`](assets/icon.svg). [`assets/icon-small.svg`](assets/icon-small.svg) is a simpler version for 48 px and below. Both are rendered to PNG in [`assets/icon/`](assets/icon) at 16 to 1024 px, and to [`launcher/win32/scarborough.ico`](launcher/win32/scarborough.ico) at 16, 24, 32, 48, 64, 128 and 256 px.
+- **Drawing scripts:** [`tools/logo/logo.py`](tools/logo/logo.py) and [`tools/logo/icon.py`](tools/logo/icon.py) write every logo and icon file listed here.
+- **Animated versions:** the logo for [dark](docs/images/scarborough-logo-animated.svg) and [light](docs/images/scarborough-logo-animated-light.svg) backgrounds, and the [icon](docs/images/scarborough-icon-animated.svg). They loop every 9 seconds, and stay still for people who have reduced motion turned on.
+- **Launcher images:** `launcher/ui/img/icon.png` (512 px), `launcher/ui/img/icon-128.png`, `launcher/ui/img/logo.png` and `launcher/ui/img/logo-intro.png`, the parts the title uses to draw the logo once at start-up.
 
-The logo and icon are original artwork made for this project. They use no official logos, emblems or game assets. The launcher mockups predate the current logo and still show the earlier sigil.
+The logo and icon are original artwork made for this project. They use no official logos, emblems or game assets.
 
 ## License
 
