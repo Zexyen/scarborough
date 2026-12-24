@@ -14,14 +14,18 @@
 #include <atomic>
 #include <bit>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -585,6 +589,13 @@ struct D3D9VertexDecl {
     std::atomic<uint32_t> refcount{1};
 };
 
+// One shader compiled ahead of its first draw (VK_EXT_graphics_pipeline_library). Pixel shaders have a second
+// variant with the point sprite spec constant set. Guarded by D3D9Device::job_mtx until done.
+struct StageLib {
+    VkPipeline pipe[2] = {};
+    bool done = false;
+};
+
 struct D3D9Shader {
     D3D9Device* dev = nullptr;
     uint32_t self_va = 0;
@@ -592,6 +603,7 @@ struct D3D9Shader {
     bool is_pixel = false;
     std::vector<uint32_t> bytecode;
     TranslatedShader translated;
+    StageLib* lib = nullptr; // owned by D3D9Device::stage_libs, null without pipeline library support
     VkShaderModule vk_module = VK_NULL_HANDLE;
     bool compile_attempted = false;
     std::atomic<uint32_t> refcount{1};
@@ -822,6 +834,16 @@ struct D3D9Device {
     // Caches
     std::unordered_map<SamplerKey, VkSampler, SamplerKeyHash> sampler_cache;
     std::unordered_map<PipelineKey, VkPipeline, PipelineKeyHash> pipeline_cache_map;
+
+    // Background shader compiles (job_mtx guards everything here except has_pipeline_library)
+    bool                                               has_pipeline_library = false;
+    std::mutex                                         job_mtx;
+    std::condition_variable                            job_cv;  // a job was queued
+    std::condition_variable                            done_cv; // a job finished
+    std::deque<std::function<void()>>                  jobs;
+    uint32_t                                           jobs_running = 0;
+    std::map<std::vector<uint32_t>, StageLib>          stage_libs; // by SPIR-V: the game creates many shaders twice
+    std::vector<std::pair<PipelineKey, VkPipeline>>    optimized_pipelines; // waiting to replace fast-linked ones
 
     // Tracked resolution-scaled post-processing RTs (720p DoF/Bloom & Shadow Filter fix)
     std::mutex                scaled_rt_mtx;
@@ -1121,6 +1143,135 @@ struct D3D9Device {
             std::error_code ec;
             std::filesystem::rename(tmp, path, ec);
         }
+    }
+
+    // ---- Background Shader Compiles ----
+
+    bool supports_pipeline_library() {
+        uint32_t n = 0;
+        vkEnumerateDeviceExtensionProperties(phys_dev, nullptr, &n, nullptr);
+        std::vector<VkExtensionProperties> exts(n);
+        vkEnumerateDeviceExtensionProperties(phys_dev, nullptr, &n, exts.data());
+        auto has = [&](const char* name) {
+            return std::any_of(exts.begin(), exts.end(), [&](const auto& e) { return !std::strcmp(e.extensionName, name); });
+        };
+        if (!has(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) || !has(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME)) return false;
+
+        VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT feat{};
+        feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT;
+        VkPhysicalDeviceFeatures2 f2{}; f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &feat;
+        vkGetPhysicalDeviceFeatures2(phys_dev, &f2);
+        VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT props{};
+        props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_PROPERTIES_EXT;
+        VkPhysicalDeviceProperties2 p2{}; p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        p2.pNext = &props;
+        vkGetPhysicalDeviceProperties2(phys_dev, &p2);
+        return feat.graphicsPipelineLibrary && props.graphicsPipelineLibraryFastLinking;
+    }
+
+    void start_compile_workers() {
+        const uint32_t n = std::clamp(std::thread::hardware_concurrency() / 2, 1u, 8u);
+        for (uint32_t i = 0; i < n; ++i) {
+            std::thread([this]() {
+                std::unique_lock<std::mutex> lk(job_mtx);
+                while (true) {
+                    job_cv.wait(lk, [this]() { return !jobs.empty(); });
+                    auto job = std::move(jobs.front());
+                    jobs.pop_front();
+                    ++jobs_running;
+                    lk.unlock();
+                    job();
+                    lk.lock();
+                    --jobs_running;
+                    done_cv.notify_all();
+                }
+            }).detach();
+        }
+        // The driver must not be unloaded under a compile when the game quits
+        static D3D9Device* s_dev;
+        s_dev = this;
+        std::atexit([]() {
+            std::unique_lock<std::mutex> lk(s_dev->job_mtx);
+            s_dev->jobs.clear();
+            s_dev->done_cv.wait(lk, []() { return s_dev->jobs_running == 0; });
+        });
+    }
+
+    // The game creates every shader while it boots, so compiling here has them all ready before the first level
+    void precompile_shader(D3D9Shader* sh) {
+        if (!has_pipeline_library || sh->translated.spirv.empty()) return;
+        std::lock_guard<std::mutex> lk(job_mtx);
+        auto [it, is_new] = stage_libs.try_emplace(sh->translated.spirv);
+        sh->lib = &it->second;
+        if (!is_new) return;
+        jobs.push_back([this, spirv = &it->first, lib = &it->second, is_ps = sh->is_pixel]() {
+            VkPipeline pipe[2] = {};
+            if (VkShaderModule mod = create_shader_module(*spirv)) {
+                PipelineKey key;
+                for (int v = 0; v < (is_ps ? 2 : 1); ++v) {
+                    key.point_sprite = static_cast<uint8_t>(v);
+                    pipe[v] = is_ps ? create_pipeline(key, VK_NULL_HANDLE, mod, VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT)
+                                    : create_pipeline(key, mod, VK_NULL_HANDLE, VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT);
+                }
+                vkDestroyShaderModule(device, mod, nullptr);
+            }
+            std::lock_guard<std::mutex> done_lk(job_mtx);
+            std::copy(pipe, pipe + 2, lib->pipe);
+            lib->done = true;
+        });
+        job_cv.notify_one();
+    }
+
+    VkPipeline link_pipeline(const VkPipeline (&libs)[4], VkPipelineCreateFlags flags) {
+        VkPipelineLibraryCreateInfoKHR li{}; li.sType = VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR;
+        li.libraryCount = 4;
+        li.pLibraries = libs;
+        VkGraphicsPipelineCreateInfo ci{}; ci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        ci.pNext = &li;
+        ci.flags = flags;
+        ci.layout = pipe_layout;
+        VkPipeline pipe = VK_NULL_HANDLE;
+        if (vkCreateGraphicsPipelines(device, pipeline_cache, 1, &ci, nullptr, &pipe) != VK_SUCCESS) return VK_NULL_HANDLE;
+        return pipe;
+    }
+
+    // Links precompiled shaders at once and queues an optimised link of the same pipeline to replace it
+    VkPipeline fast_link_pipeline(const PipelineKey& key, StageLib* vs, StageLib* ps) {
+        if (!vs || !ps) return VK_NULL_HANDLE;
+        {
+            std::unique_lock<std::mutex> lk(job_mtx);
+            done_cv.wait(lk, [&]() { return vs->done && ps->done; });
+        }
+        // Never destroyed: a library has to outlive the pipelines linked from it
+        const VkPipeline libs[4] = {
+            create_pipeline(key, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT),
+            vs->pipe[0],
+            ps->pipe[key.point_sprite],
+            create_pipeline(key, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT),
+        };
+        VkPipeline pipe = (libs[0] && libs[1] && libs[2] && libs[3]) ? link_pipeline(libs, 0) : VK_NULL_HANDLE;
+        if (!pipe) return VK_NULL_HANDLE;
+        std::lock_guard<std::mutex> lk(job_mtx);
+        jobs.push_back([this, key, libs]() {
+            VkPipeline opt = link_pipeline(libs, VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT);
+            if (!opt) return;
+            std::lock_guard<std::mutex> opt_lk(job_mtx);
+            optimized_pipelines.emplace_back(key, opt);
+        });
+        job_cv.notify_one();
+        return pipe;
+    }
+
+    // Caller holds cmd_mtx
+    void swap_in_optimized_pipelines() {
+        std::lock_guard<std::mutex> lk(job_mtx);
+        for (auto& [key, opt] : optimized_pipelines) {
+            VkPipeline& slot = pipeline_cache_map[key];
+            enqueue_delete([this, old = slot]() { vkDestroyPipeline(device, old, nullptr); });
+            slot = opt;
+        }
+        optimized_pipelines.clear();
     }
 
     // ---- Descriptor Pool Creation ----
@@ -1689,13 +1840,22 @@ struct D3D9Device {
         qci.queueCount = 1;
         qci.pQueuePriorities = &qprio;
 
-        const char* dev_exts[] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
+        std::vector<const char*> dev_exts = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
+        VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gpl_f{};
+        gpl_f.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT;
+        if (supports_pipeline_library()) {
+            has_pipeline_library = true;
+            dev_exts.push_back(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
+            dev_exts.push_back(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
+            gpl_f.graphicsPipelineLibrary = VK_TRUE;
+            en_13.pNext = &gpl_f;
+        }
         VkDeviceCreateInfo dci{}; dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.pNext = &en_12;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
-        dci.enabledExtensionCount = 1;
-        dci.ppEnabledExtensionNames = dev_exts;
+        dci.enabledExtensionCount = static_cast<uint32_t>(dev_exts.size());
+        dci.ppEnabledExtensionNames = dev_exts.data();
         dci.pEnabledFeatures = &en_f;
 
         if (vkCreateDevice(phys_dev, &dci, nullptr, &device) != VK_SUCCESS) {
@@ -1749,6 +1909,7 @@ struct D3D9Device {
         plci.setLayoutCount = 1;
         plci.pSetLayouts = &desc_layout;
         vkCreatePipelineLayout(device, &plci, nullptr, &pipe_layout);
+        if (has_pipeline_library) start_compile_workers();
 
         // Per-frame resources
         for (uint32_t i = 0; i < MAX_FRAMES; ++i) {
@@ -1826,10 +1987,11 @@ struct D3D9Device {
             transition_image(cmd, fallback_cube, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         }
 
-        std::fprintf(stderr, "[scarborough] Vulkan 1.3 ready (%s, depth=%s, validation=%s)\n",
+        std::fprintf(stderr, "[scarborough] Vulkan 1.3 ready (%s, depth=%s, validation=%s, shader precompile=%s)\n",
                      gpu_name.c_str(),
                      depth_stencil_fmt == VK_FORMAT_D24_UNORM_S8_UINT ? "D24S8" : "D32S8",
-                     !inst_layers.empty() ? "ON" : "OFF");
+                     !inst_layers.empty() ? "ON" : "OFF",
+                     has_pipeline_library ? "ON" : "OFF (no graphics pipeline library)");
     }
 
     // ---- Resource Upload / Preparation (caller holds cmd_mtx, outside render pass when dirty) ----
@@ -2002,13 +2164,17 @@ struct D3D9Device {
         if (!sh || sh->compile_attempted || !vk_ready) return;
         sh->compile_attempted = true;
         if (sh->translated.spirv.empty()) return;
+        sh->vk_module = create_shader_module(sh->translated.spirv);
+        if (!sh->vk_module) std::fprintf(stderr, "[scarborough VK] vkCreateShaderModule failed (%s)\n", sh->is_pixel ? "PS" : "VS");
+    }
+
+    VkShaderModule create_shader_module(const std::vector<uint32_t>& spirv) {
         VkShaderModuleCreateInfo ci{}; ci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-        ci.codeSize = sh->translated.spirv.size() * sizeof(uint32_t);
-        ci.pCode = sh->translated.spirv.data();
-        if (vkCreateShaderModule(device, &ci, nullptr, &sh->vk_module) != VK_SUCCESS) {
-            std::fprintf(stderr, "[scarborough VK] vkCreateShaderModule failed (%s)\n", sh->is_pixel ? "PS" : "VS");
-            sh->vk_module = VK_NULL_HANDLE;
-        }
+        ci.codeSize = spirv.size() * sizeof(uint32_t);
+        ci.pCode = spirv.data();
+        VkShaderModule mod = VK_NULL_HANDLE;
+        if (vkCreateShaderModule(device, &ci, nullptr, &mod) != VK_SUCCESS) return VK_NULL_HANDLE;
+        return mod;
     }
 
     // ---- Sampler Cache ----
@@ -2122,14 +2288,24 @@ struct D3D9Device {
         auto it = pipeline_cache_map.find(key);
         if (it != pipeline_cache_map.end()) return it->second;
 
+        VkPipeline pipe = fast_link_pipeline(key, vs->lib, ps->lib);
+        if (!pipe) pipe = create_pipeline(key, vs->vk_module, ps->vk_module);
+        if (!pipe) std::fprintf(stderr, "[scarborough VK] vkCreateGraphicsPipelines failed (vs=%u ps=%u)\n", key.vs_id, key.ps_id);
+        pipeline_cache_map[key] = pipe;
+        return pipe;
+    }
+
+    // A whole pipeline, or with lib_part set just that part of one as a library (the driver ignores the other state)
+    VkPipeline create_pipeline(const PipelineKey& key, VkShaderModule vs, VkShaderModule ps,
+                               VkGraphicsPipelineLibraryFlagsEXT lib_part = 0) {
         VkPipelineShaderStageCreateInfo stages[2]{};
         stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-        stages[0].module = vs->vk_module;
+        stages[0].module = vs;
         stages[0].pName = "main";
         stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-        stages[1].module = ps->vk_module;
+        stages[1].module = ps;
         stages[1].pName = "main";
         const VkBool32 point_sprite = key.point_sprite ? VK_TRUE : VK_FALSE;
         const VkSpecializationMapEntry ps_spec_entry{ 0, 0, sizeof(VkBool32) };
@@ -2227,24 +2403,27 @@ struct D3D9Device {
 
         VkGraphicsPipelineCreateInfo gpci{}; gpci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
         gpci.pNext = &rend;
-        gpci.stageCount = 2;
-        gpci.pStages = stages;
+        VkGraphicsPipelineLibraryCreateInfoEXT gpl{}; gpl.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT;
+        if (lib_part) {
+            gpl.flags = lib_part;
+            rend.pNext = &gpl;
+            gpci.flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR | VK_PIPELINE_CREATE_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT;
+        }
+        gpci.stageCount = (vs ? 1u : 0u) + (ps ? 1u : 0u);
+        gpci.pStages = vs ? stages : stages + 1;
         gpci.pVertexInputState = &vi;
         gpci.pInputAssemblyState = &ia;
         gpci.pViewportState = &vp;
         gpci.pRasterizationState = &rs;
-        gpci.pMultisampleState = &ms;
+        // A fragment shader library must leave it out: the sample count is only known when drawing
+        gpci.pMultisampleState = (lib_part & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT) ? nullptr : &ms;
         gpci.pDepthStencilState = &ds;
         gpci.pColorBlendState = &cb;
         gpci.pDynamicState = &dyn;
         gpci.layout = pipe_layout;
 
         VkPipeline pipe = VK_NULL_HANDLE;
-        if (vkCreateGraphicsPipelines(device, pipeline_cache, 1, &gpci, nullptr, &pipe) != VK_SUCCESS) {
-            std::fprintf(stderr, "[scarborough VK] vkCreateGraphicsPipelines failed (vs=%u ps=%u)\n", key.vs_id, key.ps_id);
-            pipe = VK_NULL_HANDLE;
-        }
-        pipeline_cache_map[key] = pipe;
+        if (vkCreateGraphicsPipelines(device, pipeline_cache, 1, &gpci, nullptr, &pipe) != VK_SUCCESS) return VK_NULL_HANDLE;
         return pipe;
     }
 
@@ -3281,6 +3460,7 @@ void main() {
         mods_on_frame(ctx, width, height);
 
         std::lock_guard<std::mutex> lk(cmd_mtx);
+        swap_in_optimized_pipelines();
         // Check if window resized
         int win_w = 0, win_h = 0;
         if (g_main_sdl_window) SDL_GetWindowSizeInPixels(g_main_sdl_window, &win_w, &win_h);
@@ -4622,6 +4802,7 @@ uint32_t create_shader_common(CpuCtx* ctx, bool is_ps) {
             }
         }
         sh->translated = translate_d3d9_shader_to_spirv(toks);
+        if (dev) dev->precompile_shader(sh);
     }
     sh->self_va = com_create_object(is_ps ? g_vt_ps : g_vt_vs, sh);
     return sh->self_va;

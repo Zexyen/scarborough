@@ -15,6 +15,7 @@ A native 64-bit **Linux & Windows** static recompilation of **Bayonetta 1 PC** (
 
 - **Native Vulkan 1.3 Renderer (`runtime/src/gfx/`)**
   - Translates D3D9 Shader Model 2.0/3.0 bytecode directly into SPIR-V via `shaderc` with persistent disk shader & pipeline caching.
+  - Compiles every shader in the background while the game starts (`VK_EXT_graphics_pipeline_library`), so new enemies and cutscenes don't hitch the first time they appear. Drivers without that extension compile on first use.
   - Dynamic rendering (`VK_KHR_dynamic_rendering`), slab-allocated device memory, deferred frame-serial resource deletion, and zero validation errors at native 4K (`3840x2160`, locked 60 FPS).
   - Fixes the cloth/wing skinning matrix array bug (`D3DXConstantTable::SetMatrixArray`).
 - **1:1 Native 64-bit Steamworks (`runtime/src/steam/steam_api.cpp`)**
