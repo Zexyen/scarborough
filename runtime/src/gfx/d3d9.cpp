@@ -352,6 +352,7 @@ struct VkSlabAllocator {
         VkDeviceSize   total_size = 0;
         uint32_t       mem_type_idx = 0;
         bool           host_visible = false;
+        bool           images = false;
         uint8_t*       mapped = nullptr;
         std::vector<FreeBlock> free_list;
     };
@@ -375,7 +376,8 @@ struct VkSlabAllocator {
         return UINT32_MAX;
     }
 
-    SlabAlloc alloc(const VkMemoryRequirements& req, VkMemoryPropertyFlags props) {
+    // Images & buffers get separate slabs: sharing one would need bufferImageGranularity spacing (1024 bytes on some GPUs).
+    SlabAlloc alloc(const VkMemoryRequirements& req, VkMemoryPropertyFlags props, bool image) {
         std::lock_guard<std::mutex> lk(mtx);
         uint32_t mtype = find_mem_type(req.memoryTypeBits, props);
         if (mtype == UINT32_MAX && (props & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
@@ -390,7 +392,7 @@ struct VkSlabAllocator {
         // First-fit in existing slabs of the same memory type
         for (uint32_t si = 0; si < slabs.size(); ++si) {
             auto& sl = slabs[si];
-            if (sl.mem_type_idx != mtype || sl.host_visible != host_vis) continue;
+            if (sl.mem_type_idx != mtype || sl.host_visible != host_vis || sl.images != image) continue;
             for (size_t fi = 0; fi < sl.free_list.size(); ++fi) {
                 auto fb = sl.free_list[fi];
                 VkDeviceSize aligned_off = align_up(fb.offset, align);
@@ -435,6 +437,7 @@ struct VkSlabAllocator {
         sl.total_size = slab_sz;
         sl.mem_type_idx = mtype;
         sl.host_visible = host_vis;
+        sl.images = image;
         sl.mapped = mapped;
         if (need < slab_sz) sl.free_list.push_back({ need, slab_sz - need });
         uint32_t si = static_cast<uint32_t>(slabs.size());
@@ -1254,7 +1257,7 @@ struct D3D9Device {
         if (vkCreateBuffer(device, &ci, nullptr, &out_buf) != VK_SUCCESS) return false;
         VkMemoryRequirements req{};
         vkGetBufferMemoryRequirements(device, out_buf, &req);
-        out_alloc = allocator.alloc(req, props);
+        out_alloc = allocator.alloc(req, props, false);
         if (!out_alloc.valid()) {
             vkDestroyBuffer(device, out_buf, nullptr);
             out_buf = VK_NULL_HANDLE;
@@ -1326,7 +1329,7 @@ struct D3D9Device {
 
         VkMemoryRequirements req{};
         vkGetImageMemoryRequirements(device, rec.image, &req);
-        rec.alloc = allocator.alloc(req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        rec.alloc = allocator.alloc(req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true);
         if (!rec.alloc.valid() || vkBindImageMemory(device, rec.image, rec.alloc.memory, rec.alloc.offset) != VK_SUCCESS) {
             if (rec.alloc.valid()) allocator.free(rec.alloc);
             vkDestroyImage(device, rec.image, nullptr);
@@ -2998,7 +3001,7 @@ struct D3D9Device {
 
             VkMemoryRequirements req{};
             vkGetImageMemoryRequirements(device, ui_font_img.image, &req);
-            ui_font_img.alloc = allocator.alloc(req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            ui_font_img.alloc = allocator.alloc(req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true);
             if (!ui_font_img.alloc.valid() ||
                 vkBindImageMemory(device, ui_font_img.image, ui_font_img.alloc.memory, ui_font_img.alloc.offset) != VK_SUCCESS) {
                 return false;
