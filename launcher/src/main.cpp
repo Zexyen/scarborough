@@ -1224,7 +1224,7 @@ void run_patch_pipeline(const fs::path& root, const std::string& game_dir, Build
                              ": the launcher will build the game again next time");
     }
     st.push_log("[done] Native binary built: " + built_bin.filename().string());
-    st.push_log("[done] Ready to play! Press F1 or Tab in Options for Scarborough settings.");
+    st.push_log("[done] Ready to play! Scarborough settings are in the game's Options menu.");
     {
         std::lock_guard<std::mutex> lk(st.mtx);
         st.stage = 4;
@@ -1698,7 +1698,7 @@ int main(int argc, char** argv) {
             f_serif.draw(ren, desc, (WIN_W - dw) * 0.5f, 628.0f, 26.0f, col_bright, 0.5f);
 
             // Subtle reminder pill: all settings live natively in-game
-            std::string hint = "All graphics fixes & BayoHook options are configured natively in-game (Options / F1)";
+            std::string hint = "All graphics fixes & BayoHook options are configured natively in-game (Options menu)";
             float hw = f_sans.measure(hint, 15.0f);
             f_sans.draw(ren, hint, (WIN_W - hw) * 0.5f, 672.0f, 15.0f, col_sepia);
         }
@@ -1744,7 +1744,7 @@ int main(int argc, char** argv) {
                 "binary once, preserving 1:1 Steamworks support.",
                 "",
                 "All graphics fixes and BayoHook features live",
-                "natively in-game (Options menu or press F1)."
+                "natively in-game, in the Options menu."
             };
             float py = 292.0f;
             for (const char* line : p1) {
