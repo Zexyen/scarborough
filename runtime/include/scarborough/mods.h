@@ -49,6 +49,7 @@ struct ScarboroughSettings {
     bool           hide_hud        = false;
     bool           skip_intro_movies = true; // Hide the SEGA / PlatinumGames logos and the opening movie from the game
     bool           disable_gradient = false; // BayoHook's "Disable Gradient": no colour gradient over the 3D scene
+    int            bloom_pct       = 100;   // Strength of the game's bloom, 0..100 %; replaces the game's HDR option, which is kept on
     bool           color_16bit     = false; // Render targets with 16 bits a colour instead of 8, dithered at the end; read at start
     bool           cutscenes_60fps = false; // BayoHook's "60 FPS Cutscenes": the game never drops to 30 fps
 
