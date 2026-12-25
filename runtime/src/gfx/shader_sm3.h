@@ -24,7 +24,7 @@ struct TranslatedShader {
     std::vector<uint32_t> spirv;
     uint32_t sampler_mask = 0; // bitmask of samplers s0..s15 used
     uint32_t input_mask = 0;   // bitmask of VS inputs a_in_0..a_in_15 declared/used
-    bool c194_is_blur = false; // true if shader steps multi-tap blur/SSAO offsets by 1/c194 (not single-tap alignment)
+    bool c194_is_blur = false; // true if shader steps multi-tap blur offsets by 1/c194 (not SSAO or single-tap alignment)
     SamplerDim sampler_dim[16] = {};
     std::vector<ShaderSemanticDecl> inputs;
     std::vector<ShaderSemanticDecl> outputs;

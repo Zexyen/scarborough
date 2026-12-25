@@ -50,6 +50,7 @@ struct ScarboroughSettings {
     bool           skip_intro_movies = true; // Hide the SEGA / PlatinumGames logos and the opening movie from the game
     bool           disable_gradient = false; // BayoHook's "Disable Gradient": no colour gradient over the 3D scene
     int            bloom_pct       = 100;   // Strength of the game's bloom, 0..100 %; replaces the game's HDR option, which is kept on
+    bool           color_16bit     = false; // Render targets with 16 bits a colour instead of 8, dithered at the end; read at start
     bool           cutscenes_60fps = false; // BayoHook's "60 FPS Cutscenes": the game never drops to 30 fps
 
     // --- Tab 2: Combat & Cheats (Native BayoHook) ---
@@ -85,6 +86,7 @@ struct NativeUiVertex {
 };
 constexpr uint32_t kUiTextured = 1; // multiply by the menu atlas
 constexpr uint32_t kUiAdditive = 2; // add to the picture instead of covering it
+constexpr uint32_t kUiDither   = 4; // the finished 16-bit picture on its way to the screen (d3d9.cpp)
 
 // Lifecycle & per-frame hooks
 void mods_init(uint8_t* guest_mem);
