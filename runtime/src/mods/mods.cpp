@@ -290,6 +290,7 @@ void save_settings() {
     f << "hide_hud="        << (g_settings.hide_hud ? 1 : 0) << "\n";
     f << "skip_intro_movies=" << (g_settings.skip_intro_movies ? 1 : 0) << "\n";
     f << "disable_gradient=" << (g_settings.disable_gradient ? 1 : 0) << "\n";
+    f << "color_16bit="     << (g_settings.color_16bit ? 1 : 0) << "\n";
     f << "cutscenes_60fps=" << (g_settings.cutscenes_60fps ? 1 : 0) << "\n";
     f << "easier_mashing=" << (g_settings.easier_mashing ? 1 : 0) << "\n";
     f << "qte_mode="        << g_settings.qte_mode << "\n";
@@ -325,6 +326,7 @@ void load_settings() {
         else if (k == "hide_hud")   g_settings.hide_hud = (v != 0);
         else if (k == "skip_intro_movies") g_settings.skip_intro_movies = (v != 0);
         else if (k == "disable_gradient") g_settings.disable_gradient = (v != 0);
+        else if (k == "color_16bit") g_settings.color_16bit = (v != 0);
         else if (k == "cutscenes_60fps") g_settings.cutscenes_60fps = (v != 0);
         else if (k == "easier_mashing") g_settings.easier_mashing = (v != 0);
         else if (k == "qte_mode")   g_settings.qte_mode = std::clamp(v, 0, 2);
@@ -907,6 +909,17 @@ static const MenuItemDef kTab0Items[] = {
         "Removes the colour gradient the game draws over the 3D scene, like BayoHook's Disable Gradient.",
         []() -> std::string { return yes_no(g_settings.disable_gradient); },
         [](int) { g_settings.disable_gradient = !g_settings.disable_gradient; save_settings(); },
+        false
+    },
+    {
+        "Colour Depth",
+        "16-bit keeps finer steps in fog, glows and dark skies. Costs GPU time, most of all at 4K with anti-aliasing. Takes effect after a restart.",
+        []() -> std::string { return g_settings.color_16bit ? "16-bit" : "8-bit (Original)"; },
+        [](int) {
+            g_settings.color_16bit = !g_settings.color_16bit;
+            save_settings();
+            show_toast("Restart to Apply Colour Depth");
+        },
         false
     },
     {
