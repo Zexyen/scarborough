@@ -906,11 +906,11 @@ TranslatedShader translate_d3d9_shader_to_spirv(const uint32_t* tokens) {
         // The 9 DoF shaders (filter08_0..4, filtershadow_1..4) are the only c194 multi-tap s0 blurs that also
         // sample only s1 (ZTexture).
         const bool dof_shader = blur_taps && out.sampler_mask == 0x3u;
-        // SSAO (filtershaderssao) steps 33 taps on s1 and s2 by 1/c194; alignment-only passes (filtershadow_0,
-        // modelshaderblur*, refraction shaders) do not and must keep native c194.
-        const bool ssao_taps = reads_c194 && count_sub(ps_body, "texture(u_tex_1,") >= 16 &&
-                               count_sub(ps_body, "texture(u_tex_2,") >= 16;
-        out.c194_is_blur = blur_taps || ssao_taps;
+        // SSAO (filtershaderssao) also steps its 33 taps on s1 and s2 by 1/c194, but it takes single point
+        // samples: spread to the 720p spacing they land three pixels apart at 4K and the High setting draws
+        // each one as a faint copy of nearby edges (glasses on a face). It keeps native c194, like the
+        // alignment-only passes (filtershadow_0, modelshaderblur*, refraction shaders).
+        out.c194_is_blur = blur_taps;
         replace_all(ps_body, "SC_TAP(", blur_taps ? "sc_tap(" : "texture(");
         if (blur_taps) glsl << kBlurTapGlsl;
         if (dof_shader) {
