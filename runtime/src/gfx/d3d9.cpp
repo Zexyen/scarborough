@@ -3196,13 +3196,13 @@ struct D3D9Device {
         if (!ui_vk_init) {
             ui_vk_init = true;
 
-            // 1. Upload FreeType serif font atlas (R8_UNORM)
+            // 1. Upload the menu atlas
             NativeFontAtlas atlas = mods_get_font_atlas();
-            if (atlas.width == 0 || atlas.height == 0 || !atlas.alpha_pixels) return false;
+            if (atlas.width == 0 || atlas.height == 0 || !atlas.pixels) return false;
 
             VkImageCreateInfo ici{}; ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
             ici.imageType = VK_IMAGE_TYPE_2D;
-            ici.format = VK_FORMAT_R8_UNORM;
+            ici.format = VK_FORMAT_R8G8B8A8_UNORM;
             ici.extent = { atlas.width, atlas.height, 1 };
             ici.mipLevels = 1;
             ici.arrayLayers = 1;
@@ -3220,7 +3220,7 @@ struct D3D9Device {
                 vkBindImageMemory(device, ui_font_img.image, ui_font_img.alloc.memory, ui_font_img.alloc.offset) != VK_SUCCESS) {
                 return false;
             }
-            ui_font_img.vk_fmt = VK_FORMAT_R8_UNORM;
+            ui_font_img.vk_fmt = VK_FORMAT_R8G8B8A8_UNORM;
             ui_font_img.width = atlas.width;
             ui_font_img.height = atlas.height;
             ui_font_img.mip_levels = 1;
@@ -3230,14 +3230,14 @@ struct D3D9Device {
             VkImageViewCreateInfo ivci{}; ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
             ivci.image = ui_font_img.image;
             ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-            ivci.format = VK_FORMAT_R8_UNORM;
+            ivci.format = VK_FORMAT_R8G8B8A8_UNORM;
             ivci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
             if (vkCreateImageView(device, &ivci, nullptr, &ui_font_img.sample_view) != VK_SUCCESS) return false;
 
-            size_t px_bytes = static_cast<size_t>(atlas.width) * atlas.height;
+            size_t px_bytes = static_cast<size_t>(atlas.width) * atlas.height * 4;
             auto sl = alloc_staging(px_bytes, 16);
             if (!sl.ptr) return false;
-            std::memcpy(sl.ptr, atlas.alpha_pixels, px_bytes);
+            std::memcpy(sl.ptr, atlas.pixels, px_bytes);
             transition_image(cmd, ui_font_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
             VkBufferImageCopy bic{};
             bic.bufferOffset = sl.offset;
@@ -3246,7 +3246,7 @@ struct D3D9Device {
             vkCmdCopyBufferToImage(cmd, sl.buf, ui_font_img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
             transition_image(cmd, ui_font_img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
-            // 2. Linear font sampler
+            // 2. Linear atlas sampler
             VkSamplerCreateInfo sci{}; sci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
             sci.magFilter = VK_FILTER_LINEAR;
             sci.minFilter = VK_FILTER_LINEAR;
@@ -3319,12 +3319,9 @@ layout(location = 1) in vec4 v_col;
 layout(location = 2) flat in uint v_tex;
 layout(location = 0) out vec4 out_col;
 void main() {
-    if (v_tex != 0u) {
-        float a = texture(u_font, v_uv).r;
-        out_col = vec4(v_col.rgb, v_col.a * a);
-    } else {
-        out_col = v_col;
-    }
+    // Premultiplied alpha: bit 0 = textured, bit 1 = additive
+    vec4 t = (v_tex & 1u) != 0u ? texture(u_font, v_uv) : vec4(1.0);
+    out_col = vec4(t.rgb * v_col.rgb, (v_tex & 2u) != 0u ? 0.0 : t.a) * v_col.a;
 }
 )GLSL";
             shaderc::Compiler compiler;
@@ -3374,7 +3371,7 @@ void main() {
         vattrs[0] = { 0, 0, VK_FORMAT_R32G32_SFLOAT,    static_cast<uint32_t>(offsetof(NativeUiVertex, x)) };
         vattrs[1] = { 1, 0, VK_FORMAT_R32G32_SFLOAT,    static_cast<uint32_t>(offsetof(NativeUiVertex, u)) };
         vattrs[2] = { 2, 0, VK_FORMAT_R8G8B8A8_UNORM,   static_cast<uint32_t>(offsetof(NativeUiVertex, rgba)) };
-        vattrs[3] = { 3, 0, VK_FORMAT_R32_UINT,         static_cast<uint32_t>(offsetof(NativeUiVertex, textured)) };
+        vattrs[3] = { 3, 0, VK_FORMAT_R32_UINT,         static_cast<uint32_t>(offsetof(NativeUiVertex, flags)) };
 
         VkPipelineVertexInputStateCreateInfo vi{}; vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
         vi.vertexBindingDescriptionCount = 1;
@@ -3400,7 +3397,7 @@ void main() {
 
         VkPipelineColorBlendAttachmentState cba{};
         cba.blendEnable = VK_TRUE;
-        cba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+        cba.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
         cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
         cba.colorBlendOp = VK_BLEND_OP_ADD;
         cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;

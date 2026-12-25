@@ -78,10 +78,12 @@ struct ScarboroughSettings {
 // Lightweight 2D quad primitive rendered by our native Vulkan 1.3 UI pass
 struct NativeUiVertex {
     float    x, y;     // Clip-space [-1, 1] (top = -1, bottom = +1)
-    float    u, v;     // Font atlas UV (or 0,0 for untextured solid quads)
+    float    u, v;     // Menu atlas UV (or 0,0 for untextured solid quads)
     uint32_t rgba;     // Packed ABGR8888 (R in low byte)
-    uint32_t textured; // 0 = solid color, 1 = sample native font atlas alpha
+    uint32_t flags;    // kUiTextured | kUiAdditive
 };
+constexpr uint32_t kUiTextured = 1; // multiply by the menu atlas
+constexpr uint32_t kUiAdditive = 2; // add to the picture instead of covering it
 
 // Lifecycle & per-frame hooks
 void mods_init(uint8_t* guest_mem);
@@ -119,11 +121,11 @@ bool mods_consume_dof_dirty();
 bool mods_consume_vsync_dirty();
 void mods_mark_vsync_dirty();
 
-// Native font atlas (RGBA8/R8 alpha bitmap rasterized via FreeType LiberationSerif at high DPI)
+// Lettering and artwork from the game's own files, for the Scarborough menus
 struct NativeFontAtlas {
     uint32_t width  = 0;
     uint32_t height = 0;
-    const uint8_t* alpha_pixels = nullptr; // width * height single-channel alpha
+    const uint8_t* pixels = nullptr; // width * height RGBA8, premultiplied alpha
 };
 NativeFontAtlas mods_get_font_atlas();
 
