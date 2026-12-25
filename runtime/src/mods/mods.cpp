@@ -92,6 +92,9 @@ constexpr uint32_t VA_TAKE_DAMAGE_FN      = 0x00457240u; // Behavior::TakeDamage
 // ecx+0x70 (its patch at 0x0043b06f, the only store to it; nothing after it in the function reads it back). The lifter
 // calls it through dispatch (HOOKED_FUNCS in tools/recomp/src/lifter.rs), so this hook sees every call.
 constexpr uint32_t VA_GRADIENT_BLEND_FN   = 0x0043ad90u;
+// thiscall(scene filter): draws the bloom and adds it to the picture, times the colour at ecx+0x40 (alpha = strength).
+// Only called through its vtable.
+constexpr uint32_t VA_BLOOM_DRAW_FN       = 0x0043d030u;
 // Applies a pending frame rate request (0x51adefc) by setting or clearing the 30 fps bit of the system flags. BayoHook's
 // "60 FPS Cutscenes" patches both of its branches (0x0045b4a7, 0x0045b4ba) so it always clears the bit. HOOKED_FUNCS.
 constexpr uint32_t VA_FPS_APPLY_FN        = 0x0045b4a0u;
@@ -224,6 +227,7 @@ uint32_t    g_room_jump_phase  = 0;
 bool        g_hud_flag_forced  = false;
 GuestFunc   g_orig_take_damage = nullptr;
 GuestFunc   g_orig_gradient_blend = nullptr;
+GuestFunc   g_orig_bloom_draw     = nullptr;
 GuestFunc   g_orig_fps_apply   = nullptr;
 GuestFunc   g_orig_gauge_draw  = nullptr;
 GuestFunc   g_orig_timing_update = nullptr;
@@ -290,6 +294,7 @@ void save_settings() {
     f << "hide_hud="        << (g_settings.hide_hud ? 1 : 0) << "\n";
     f << "skip_intro_movies=" << (g_settings.skip_intro_movies ? 1 : 0) << "\n";
     f << "disable_gradient=" << (g_settings.disable_gradient ? 1 : 0) << "\n";
+    f << "bloom_pct="       << g_settings.bloom_pct << "\n";
     f << "cutscenes_60fps=" << (g_settings.cutscenes_60fps ? 1 : 0) << "\n";
     f << "easier_mashing=" << (g_settings.easier_mashing ? 1 : 0) << "\n";
     f << "qte_mode="        << g_settings.qte_mode << "\n";
@@ -325,6 +330,7 @@ void load_settings() {
         else if (k == "hide_hud")   g_settings.hide_hud = (v != 0);
         else if (k == "skip_intro_movies") g_settings.skip_intro_movies = (v != 0);
         else if (k == "disable_gradient") g_settings.disable_gradient = (v != 0);
+        else if (k == "bloom_pct") g_settings.bloom_pct = std::clamp(v / 10 * 10, 0, 100);
         else if (k == "cutscenes_60fps") g_settings.cutscenes_60fps = (v != 0);
         else if (k == "easier_mashing") g_settings.easier_mashing = (v != 0);
         else if (k == "qte_mode")   g_settings.qte_mode = std::clamp(v, 0, 2);
@@ -635,6 +641,14 @@ void hook_gradient_blend(CpuCtx* __restrict ctx) {
     if (g_settings.disable_gradient) wr32(ctx->mem, self + 0x70u, 0u); // 0.0f
 }
 
+void hook_bloom_draw(CpuCtx* __restrict ctx) {
+    const uint32_t strength_va = ctx->ecx + 0x4cu;
+    const float strength = rdf32(ctx->mem, strength_va);
+    wrf32(ctx->mem, strength_va, strength * static_cast<float>(g_settings.bloom_pct) / 100.0f);
+    g_orig_bloom_draw(ctx);
+    wrf32(ctx->mem, strength_va, strength);
+}
+
 void hook_fps_apply(CpuCtx* __restrict ctx) {
     if (!g_settings.cutscenes_60fps) { g_orig_fps_apply(ctx); return; }
     wr32(ctx->mem, VA_FPS_PENDING, 0u);
@@ -907,6 +921,16 @@ static const MenuItemDef kTab0Items[] = {
         "Removes the colour gradient the game draws over the 3D scene, like BayoHook's Disable Gradient.",
         []() -> std::string { return yes_no(g_settings.disable_gradient); },
         [](int) { g_settings.disable_gradient = !g_settings.disable_gradient; save_settings(); },
+        false
+    },
+    {
+        "Bloom Strength",
+        "How strong the glow around bright surfaces is. The bloom only shows with HDR on in Game Graphics.",
+        []() -> std::string { return std::to_string(g_settings.bloom_pct) + "%"; },
+        [](int d) {
+            g_settings.bloom_pct = (g_settings.bloom_pct / 10 + (d == 0 ? 1 : d) + 11) % 11 * 10; // 0..100, wraps
+            save_settings();
+        },
         false
     },
     {
@@ -2500,6 +2524,8 @@ void mods_init(uint8_t* guest_mem) {
         if (!g_orig_gradient_blend) {
             register_guest_hook(VA_GRADIENT_BLEND_FN, nullptr); // not lifted: leave the slot as it was
         }
+        g_orig_bloom_draw = register_guest_hook(VA_BLOOM_DRAW_FN, &hook_bloom_draw);
+        if (!g_orig_bloom_draw) register_guest_hook(VA_BLOOM_DRAW_FN, nullptr);
         g_orig_fps_apply = register_guest_hook(VA_FPS_APPLY_FN, &hook_fps_apply);
         if (!g_orig_fps_apply) register_guest_hook(VA_FPS_APPLY_FN, nullptr);
         g_orig_cam_gameplay = register_guest_hook(VA_CAM_GAMEPLAY_FN, &hook_cam_gameplay);
