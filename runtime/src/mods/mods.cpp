@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -113,6 +114,9 @@ constexpr uint32_t VA_PROMPT_MGR         = 0x05a57f40u;
 constexpr uint32_t VA_TIMING_UPDATE_FN   = 0x004a89c0u; // thiscall(mgr)
 constexpr uint32_t VA_MASH_UPDATE_FN     = 0x004a8bc0u; // thiscall(mgr), runs before the timed prompts' update
 constexpr uint32_t VA_PAD_STATE          = 0x05acc0e8u;
+// cdecl(): the sound update. Two jobs that run side by side in every frame call it (0x49dc42 after the game update,
+// 0x49dfb5 at the start of the audio job), and it has no lock. HOOKED_FUNCS.
+constexpr uint32_t VA_SOUND_UPDATE_FN    = 0x00514160u;
 // cdecl() -> 0 on PC (it asked the console profile for the player's Y axis choice): the default options invert the
 // camera's up/down when it returns 0. Only the code that builds default options calls it. HOOKED_FUNCS.
 constexpr uint32_t VA_DEFAULT_NO_INVERT_FN = 0x0051a6e0u;
@@ -228,6 +232,7 @@ GuestFunc   g_orig_fps_apply   = nullptr;
 GuestFunc   g_orig_gauge_draw  = nullptr;
 GuestFunc   g_orig_timing_update = nullptr;
 GuestFunc   g_orig_mash_update = nullptr;
+GuestFunc   g_orig_sound_update = nullptr;
 GuestFunc   g_orig_cam_gameplay = nullptr;
 GuestFunc   g_orig_screen_quad_init = nullptr;
 GuestFunc   g_orig_blur_src_draw = nullptr;
@@ -731,6 +736,14 @@ void hook_mash_update(CpuCtx* __restrict ctx) {
             if (rd32(mem, slot) != 0u && rd32(mem, slot + 0x4u) <= 1u) wr32(mem, slot + 0xcu, 1u);
     }
     prompt_update(ctx, g_orig_mash_update, pressed);
+}
+
+// One sound update at a time (issue #71). While the game pauses or quits the game update is short, so both jobs can get
+// here together; each then deletes the same finished sound and the second one reads the cleared block (0x00c58208).
+void hook_sound_update(CpuCtx* __restrict ctx) {
+    static std::mutex mtx;
+    std::lock_guard<std::mutex> lock(mtx);
+    g_orig_sound_update(ctx);
 }
 
 // New saves and "Default" in the Options menu start with the camera not inverted
@@ -2523,6 +2536,8 @@ void mods_init(uint8_t* guest_mem) {
         if (!g_orig_timing_update) register_guest_hook(VA_TIMING_UPDATE_FN, nullptr);
         g_orig_mash_update = register_guest_hook(VA_MASH_UPDATE_FN, &hook_mash_update);
         if (!g_orig_mash_update) register_guest_hook(VA_MASH_UPDATE_FN, nullptr);
+        g_orig_sound_update = register_guest_hook(VA_SOUND_UPDATE_FN, &hook_sound_update);
+        if (!g_orig_sound_update) register_guest_hook(VA_SOUND_UPDATE_FN, nullptr);
         // This one replaces the whole function, so an exe where it is not lifted keeps its own
         if (!register_guest_hook(VA_DEFAULT_NO_INVERT_FN, &hook_default_no_invert)) register_guest_hook(VA_DEFAULT_NO_INVERT_FN, nullptr);
         g_orig_screen_quad_init = register_guest_hook(VA_SCREEN_QUAD_INIT_FN, &hook_screen_quad_init);
