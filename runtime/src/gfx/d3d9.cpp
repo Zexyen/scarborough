@@ -916,6 +916,7 @@ struct D3D9Device {
     float    vs_ui_scale = 1.0f; // horizontal scale of the last pushed 2D sprite projection (ui_sprite_scale)
     uint64_t vs_quad_hp_vp = 0; // viewport the last pushed fullscreen quad half-pixel offset was scaled for, 0 if not scaled
     bool ps_taps_fixed = false; // whether the pixel shader constants last pushed carry the 720p-equivalent c194
+    bool ps_bloom_fixed = false; // whether they carry the 1280x720 c194 of the bloom blur
 
     uint32_t render_states[256] = {};
     uint32_t sampler_states[16][16] = {};
@@ -2826,12 +2827,18 @@ struct D3D9Device {
             }
             fix_taps = reads_color_rt;
         }
-        if (ps_consts_dirty || !f.ubo_ps_pushed || fix_taps != ps_taps_fixed) {
+        // The bloom blur steps its taps by 7.5 and 15 / c194.x, tuned for a 1280 wide picture, but it draws every
+        // level in a 320x176 target and the game puts that size in c194. The taps then land four times too far
+        // apart and the glow breaks up into faint copies. Report 1280x720, which gives the glow the consoles have.
+        const bool fix_bloom = ps->translated.c194_is_blur && sw == 320.0f && sh == 176.0f && active_rt[0] && active_rt[0]->is_dof_rt;
+        if (ps_consts_dirty || !f.ubo_ps_pushed || fix_taps != ps_taps_fixed || fix_bloom != ps_bloom_fixed) {
             ps_taps_fixed = fix_taps;
+            ps_bloom_fixed = fix_bloom;
             if (fix_taps) { ps_size[0] = sw * 720.0f / sh; ps_size[1] = 720.0f; }
+            if (fix_bloom) { ps_size[0] = 1280.0f; ps_size[1] = 720.0f; }
             ps_consts.alpha_test[3] = fix_taps ? sh / 720.0f : 0.0f; // blur taps average over 720p-sized pixels (kBlurTapGlsl)
             push_ubo_slot(ps_consts, f.cur_ps_ubo_buf, f.cur_ps_ubo_off);
-            if (fix_taps) { ps_size[0] = sw; ps_size[1] = sh; }
+            if (fix_taps || fix_bloom) { ps_size[0] = sw; ps_size[1] = sh; }
             ps_consts_dirty = false;
             f.ubo_ps_pushed = true;
         }
