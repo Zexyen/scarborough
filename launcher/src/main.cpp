@@ -168,6 +168,94 @@ SDL_Texture* create_tex_from_rgba(SDL_Renderer* ren, const RgbaImage& img) {
 }
 
 // ============================================================================
+// The title's logo drawing itself, once per start
+// ============================================================================
+
+// logo-intro.png, top to bottom: the letters, the sprig, when the sprig reaches each pixel (0-250 over INTRO_MAP_S)
+// and the butterfly's wings and body (200 px squares). It ends on the same picture as logo.png.
+constexpr float INTRO_MAP_S = 5.0f;
+constexpr float INTRO_END_S = 5.5f;
+constexpr float INTRO_SPEED = 1.35f;
+
+struct LogoIntro {
+    RgbaImage parts;
+    SDL_Texture* atlas = nullptr;
+    SDL_Texture* sprig = nullptr;
+    int w = 0, h = 0;
+};
+
+// The butterfly's flight in logo.png pixels: just ahead of the growing stem, then up above the last letter.
+// tools/logo/logo.py writes logo-intro.png and prints this table.
+struct FlightKey { float t, x, y, deg, scale; };
+constexpr FlightKey FLIGHT[] = {
+    {0.40f, 59, 344, 58, 0.68f}, {0.56f, 63, 353, 62, 0.68f}, {0.71f, 80, 363, 65, 0.68f}, {0.87f, 110, 370, 65, 0.68f},
+    {1.02f, 146, 372, 63, 0.68f}, {1.18f, 197, 375, 59, 0.68f}, {1.33f, 267, 378, 55, 0.68f}, {1.49f, 340, 380, 52, 0.68f},
+    {1.64f, 418, 381, 51, 0.68f}, {1.80f, 509, 373, 53, 0.68f}, {1.95f, 602, 361, 57, 0.68f}, {2.11f, 687, 353, 61, 0.68f},
+    {2.26f, 781, 358, 64, 0.68f}, {2.42f, 891, 371, 65, 0.68f}, {2.57f, 987, 386, 64, 0.68f}, {2.73f, 1093, 393, 60, 0.68f},
+    {2.89f, 1187, 387, 56, 0.68f}, {3.04f, 1269, 373, 53, 0.68f}, {3.20f, 1360, 358, 51, 0.68f}, {3.35f, 1435, 338, 52, 0.68f},
+    {3.51f, 1486, 302, 55, 0.68f}, {3.66f, 1514, 253, 59, 0.69f}, {3.82f, 1507, 200, 59, 0.72f}, {3.97f, 1483, 162, 53, 0.77f},
+    {4.13f, 1471, 151, 43, 0.83f}, {4.28f, 1476, 138, 32, 0.89f}, {4.44f, 1480, 121, 22, 0.95f}, {4.59f, 1482, 107, 16, 0.99f},
+    {4.75f, 1484, 101, 14, 1.00f}
+};
+
+bool load_logo_intro(SDL_Renderer* ren, const fs::path& path, const RgbaImage& logo, LogoIntro& in) {
+    if (!load_png_rgba(path, in.parts) || in.parts.width != logo.width || in.parts.height != logo.height * 3 + 200)
+        return false;
+    in.w = logo.width;
+    in.h = logo.height;
+    in.atlas = create_tex_from_rgba(ren, in.parts);
+    in.sprig = SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STREAMING, in.w, in.h);
+    if (!in.atlas || !in.sprig) return false;
+    SDL_SetTextureBlendMode(in.sprig, SDL_BLENDMODE_BLEND);
+    SDL_SetTextureScaleMode(in.sprig, SDL_SCALEMODE_LINEAR);
+    return true;
+}
+
+void draw_logo_intro(SDL_Renderer* ren, LogoIntro& in, const SDL_FRect& dst, float t) {
+    const SDL_FRect letters{ 0, 0, static_cast<float>(in.w), static_cast<float>(in.h) };
+    SDL_RenderTexture(ren, in.atlas, &letters, &dst);
+
+    void* locked = nullptr;
+    int pitch = 0;
+    if (SDL_LockTexture(in.sprig, nullptr, &locked, &pitch)) {
+        const size_t part = static_cast<size_t>(in.w) * in.h * 4;
+        for (int y = 0; y < in.h; ++y) {
+            const uint8_t* src = in.parts.pixels.data() + part + static_cast<size_t>(y) * in.w * 4;
+            uint8_t* out = static_cast<uint8_t*>(locked) + static_cast<size_t>(y) * pitch;
+            std::memcpy(out, src, static_cast<size_t>(in.w) * 4);
+            for (int x = 0; x < in.w; ++x) {
+                if (!src[x * 4 + 3]) continue;
+                const float when = src[part + x * 4] * (INTRO_MAP_S / 250.0f);
+                out[x * 4 + 3] = static_cast<uint8_t>(src[x * 4 + 3] * std::clamp((t - when) / 0.04f, 0.0f, 1.0f));
+            }
+        }
+        SDL_UnlockTexture(in.sprig);
+        SDL_RenderTexture(ren, in.sprig, nullptr, &dst);
+    }
+
+    if (t < FLIGHT[0].t) return;
+    size_t i = 1;
+    while (i + 1 < std::size(FLIGHT) && FLIGHT[i].t < t) ++i;
+    const FlightKey &a = FLIGHT[i - 1], &b = FLIGHT[i];
+    const float k = std::clamp((t - a.t) / (b.t - a.t), 0.0f, 1.0f);
+    // quick wingbeats in the air, one slow one after landing
+    const bool landed = t >= FLIGHT[std::size(FLIGHT) - 1].t;
+    const float beat = landed ? std::clamp((t - 4.9f) / 0.5f, 0.0f, 1.0f) : t / 0.2f;
+    const float shut = 0.5f - 0.5f * std::cos(beat * 6.2831853f);
+    const float px = dst.w / static_cast<float>(in.w);
+    const float size = 200.0f * px * (a.scale + (b.scale - a.scale) * k);
+    const float cx = dst.x + (a.x + (b.x - a.x) * k) * px, cy = dst.y + (a.y + (b.y - a.y) * k) * px;
+    const double deg = a.deg + (b.deg - a.deg) * k;
+    for (int part = 0; part < 2; ++part) { // wings, then body
+        const float w = part ? size : size * (1.0f - 0.55f * shut);
+        const SDL_FRect from{ part * 200.0f, in.h * 3.0f, 200, 200 }, to{ cx - w * 0.5f, cy - size * 0.5f, w, size };
+        SDL_SetTextureAlphaModFloat(in.atlas, std::clamp((t - FLIGHT[0].t) / 0.25f, 0.0f, 1.0f));
+        SDL_RenderTextureRotated(ren, in.atlas, &from, &to, deg, nullptr, SDL_FLIP_NONE);
+    }
+    SDL_SetTextureAlphaModFloat(in.atlas, 1.0f);
+}
+
+// ============================================================================
 // FreeType Font Atlas (SDL3 Texture-backed, supports gradient text!)
 // ============================================================================
 
@@ -538,24 +626,31 @@ fs::path get_launcher_config_path() {
     return dir / "launcher.ini";
 }
 
-void save_saved_game_dir(const std::string& dir) {
-    std::ofstream f(get_launcher_config_path());
-    if (f) f << "game_dir=" << dir << "\n";
-}
-
-std::string load_saved_game_dir() {
+std::string load_config(const std::string& key) {
     std::ifstream f(get_launcher_config_path());
     std::string line;
     while (std::getline(f, line)) {
         while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
-        if (line.rfind("game_dir=", 0) == 0) return line.substr(9);
+        if (line.rfind(key + "=", 0) == 0) return line.substr(key.size() + 1);
     }
     return {};
 }
 
+void save_config(const std::string& key, const std::string& value) {
+    std::string kept, line; // the other keys
+    {
+        std::ifstream f(get_launcher_config_path());
+        while (std::getline(f, line)) {
+            if (line.rfind(key + "=", 0) != 0) kept += line + "\n";
+        }
+    }
+    std::ofstream f(get_launcher_config_path());
+    if (f) f << kept << key << "=" << value << "\n";
+}
+
 std::string detect_steam_bayonetta_dir() {
     std::error_code ec;
-    std::string saved = load_saved_game_dir();
+    std::string saved = load_config("game_dir");
     if (!saved.empty() && fs::exists(fs::path(saved) / "Bayonetta.exe", ec)) return saved;
 
     std::vector<fs::path> steam_roots;
@@ -1029,7 +1124,7 @@ void run_patch_pipeline(const fs::path& root, const std::string& game_dir, Build
         fail("Validation failed: " + (!val.exe_ok ? val.exe_msg : !val.data_ok ? val.data_msg : val.tools_msg));
         return;
     }
-    save_saved_game_dir(game_dir);
+    save_config("game_dir", game_dir);
     st.push_log("[check] " + val.exe_msg);
     st.push_log("[check] " + val.data_msg);
     if (game_lib_outdated(root)) {
@@ -1206,6 +1301,7 @@ enum class Screen { Title, Setup, Build };
 
 int main(int argc, char** argv) {
     // Optional automated screenshot mode: --screenshot <title|setup|build> <out.png>
+    // With SCARBOROUGH_INTRO=<seconds>, the title's logo is captured at that moment of drawing itself.
     std::string shot_screen;
     std::string shot_out;
     for (int i = 1; i < argc; ++i) {
@@ -1243,21 +1339,40 @@ int main(int argc, char** argv) {
     SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
     SDL_SetRenderLogicalPresentation(ren, WIN_W, WIN_H, SDL_LOGICAL_PRESENTATION_LETTERBOX);
 
-    // Load official Scarborough logo & Umbran sigil icon
-    RgbaImage logo_img{}, icon_img{};
+    // Load the Scarborough wordmark
+    RgbaImage logo_img{};
     load_png_rgba(root / "launcher/ui/img/logo.png", logo_img);
-    load_png_rgba(root / "launcher/ui/img/icon.png", icon_img);
     SDL_Texture* logo_tex = create_tex_from_rgba(ren, logo_img);
-    SDL_Texture* icon_tex = create_tex_from_rgba(ren, icon_img);
+    LogoIntro intro{};
+    bool intro_on = load_logo_intro(ren, root / "launcher/ui/img/logo-intro.png", logo_img, intro);
+    uint64_t intro_t0_ns = 0; // when the title was first shown
+    const char* intro_shot = shot_screen.empty() ? nullptr : std::getenv("SCARBOROUGH_INTRO");
+    if (!shot_screen.empty() && !intro_shot) intro_on = false;
 
-    if (!icon_img.pixels.empty()) {
-        SDL_Surface* isurf = SDL_CreateSurfaceFrom(icon_img.width, icon_img.height, SDL_PIXELFORMAT_RGBA32,
-                                                   icon_img.pixels.data(), icon_img.width * 4);
+    // The icon chosen on the title screen: the window's, and the one drawn on the screens
+    bool icon_ornate = load_config("icon") == "ornate";
+    SDL_Texture* icon_tex = nullptr;
+    auto use_icon = [&]() {
+        const std::string name = icon_ornate ? "icon-ornate" : "icon";
+        // The screens draw it at 58 px, where shrinking the 512 px one leaves jagged lines.
+        RgbaImage small_img{}, img{};
+        load_png_rgba(root / ("launcher/ui/img/" + name + "-128.png"), small_img);
+        if (icon_tex) SDL_DestroyTexture(icon_tex);
+        icon_tex = create_tex_from_rgba(ren, small_img);
+        if (!load_png_rgba(root / ("launcher/ui/img/" + name + ".png"), img)) return;
+        SDL_Surface* isurf = SDL_CreateSurfaceFrom(img.width, img.height, SDL_PIXELFORMAT_RGBA32,
+                                                   img.pixels.data(), img.width * 4);
         if (isurf) {
             SDL_SetWindowIcon(win, isurf);
             SDL_DestroySurface(isurf);
         }
-    }
+    };
+    use_icon();
+    auto switch_icon = [&]() {
+        icon_ornate = !icon_ornate;
+        save_config("icon", icon_ornate ? "ornate" : "wing");
+        use_icon();
+    };
 
     // Build crisp FreeType font atlases (Serif Bold, Serif Regular, Sans, Mono)
     FT_Library ft = nullptr;
@@ -1374,6 +1489,7 @@ int main(int argc, char** argv) {
     };
 
     // Layout rects
+    const Rect r_icon     = { 40,   20,  212, 66 };
     const Rect r_browse   = { 1036, 186, 124, 46 };
     const Rect r_build    = { 640,  496, 250, 48 };
     const Rect r_back     = { 906,  496, 128, 48 };
@@ -1423,6 +1539,7 @@ int main(int argc, char** argv) {
             } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN && ev.button.button == SDL_BUTTON_LEFT) {
                 SDL_RenderCoordinatesFromWindow(ren, ev.button.x, ev.button.y, &mx, &my);
                 if (screen == Screen::Title) {
+                    if (hit(r_icon, mx, my)) switch_icon();
                     for (int i = 0; i < 3; ++i) {
                         Rect r{ 340.0f, 344.0f + i * 76.0f, 600.0f, 62.0f };
                         if (hit(r, mx, my)) {
@@ -1469,6 +1586,7 @@ int main(int argc, char** argv) {
                 if (screen == Screen::Title) {
                     if (sc == SDL_SCANCODE_DOWN || sc == SDL_SCANCODE_S) title_idx = (title_idx + 1) % 3;
                     else if (sc == SDL_SCANCODE_UP || sc == SDL_SCANCODE_W) title_idx = (title_idx + 2) % 3;
+                    else if (sc == SDL_SCANCODE_I && !ev.key.repeat) switch_icon();
                     else if (sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_SPACE) {
                         if (title_idx == 0 && game_is_built) {
                             launch_game_detached(game_bin, game_dir);
@@ -1526,11 +1644,32 @@ int main(int argc, char** argv) {
             f_sans.draw(ren, v1, WIN_W - 48.0f - f_sans.measure(v1, 15.0f), 28.0f, 15.0f, col_sepia);
             f_sans.draw(ren, v2, WIN_W - 48.0f - f_sans.measure(v2, 15.0f), 49.0f, 15.0f, col_sepia);
 
+            // The launcher's icon: click it or press I for the other one
+            if (icon_tex) {
+                SDL_FRect dst{ 44, 24, 58, 58 };
+                SDL_RenderTexture(ren, icon_tex, nullptr, &dst);
+            }
+            f_sans.draw(ren, "Launcher icon", 112.0f, 35.0f, 15.0f, col_sepia);
+            f_sans.draw(ren, icon_ornate ? "Ornate dial" : "Moon on the wing", 112.0f, 56.0f, 15.0f,
+                        hit(r_icon, mx, my) ? col_bright : col_parchment);
+
             if (logo_tex && logo_img.width > 0) {
-                float lw = 640.0f;
+                float lw = 760.0f;
                 float lh = lw * (static_cast<float>(logo_img.height) / static_cast<float>(logo_img.width));
-                SDL_FRect dst{ (WIN_W - lw) * 0.5f, 34.0f, lw, lh };
-                SDL_RenderTexture(ren, logo_tex, nullptr, &dst);
+                SDL_FRect dst{ (WIN_W - lw) * 0.5f, 52.0f, lw, lh };
+                if (intro_on) {
+                    if (!intro_t0_ns) intro_t0_ns = SDL_GetTicksNS();
+                    float it = intro_shot ? static_cast<float>(std::atof(intro_shot))
+                                          : static_cast<float>(SDL_GetTicksNS() - intro_t0_ns) * 1e-9f;
+                    it *= INTRO_SPEED;
+                    if (it < INTRO_END_S) draw_logo_intro(ren, intro, dst, it);
+                    else intro_on = false;
+                }
+                if (!intro_on) SDL_RenderTexture(ren, logo_tex, nullptr, &dst);
+
+                std::string tag = "RECOMPILED FOR PC";
+                float gw = f_serif_bold.measure(tag, 18.0f, 6.0f);
+                f_serif_bold.draw(ren, tag, (WIN_W - gw) * 0.5f, 52.0f + lh + 16.0f, 18.0f, col_gold, 6.0f);
             }
 
             // Fiery centered menu list
@@ -1581,7 +1720,7 @@ int main(int argc, char** argv) {
             draw_diamond(ren, 640, 58,  10.0f, col_gold);
             draw_diamond(ren, 640, 698, 10.0f, col_gold);
 
-            // Small Umbran sigil emblem above left heading
+            // Small icon beside the left heading
             if (icon_tex) {
                 SDL_FRect dst{ 120, 96, 58, 58 };
                 SDL_RenderTexture(ren, icon_tex, nullptr, &dst);
@@ -1699,20 +1838,13 @@ int main(int argc, char** argv) {
                 ok = build_st.succeeded;
             }
 
-            // Left: Umbran Seal Progress Ring (centered at 330, 340, R=175)
+            // Left: progress ring (centered at 330, 340, R=165)
             const float scx = 330.0f, scy = 340.0f;
-            if (icon_tex) {
-                SDL_SetTextureAlphaMod(icon_tex, 145);
-                SDL_FRect dst{ scx - 185.0f, scy - 185.0f, 370.0f, 370.0f };
-                float angle = fin ? 0.0f : std::fmod(t_sec * 8.0f, 360.0f);
-                SDL_RenderTextureRotated(ren, icon_tex, nullptr, &dst, angle, nullptr, SDL_FLIP_NONE);
-                SDL_SetTextureAlphaMod(icon_tex, 255);
-            }
-            draw_circle_filled(ren, scx, scy, 116.0f, rgba_f(14, 4, 5, 240), rgba_f(14, 4, 5, 232), 56);
-            draw_arc_ring(ren, scx, scy, 110.0f, 120.0f, 1.0f, rgba_f(58, 26, 18, 230), rgba_f(58, 26, 18, 230), 72);
-            draw_arc_ring(ren, scx, scy, 108.0f, 122.0f, prog,
-                          rgba_f(255, 227, 154, 90), rgba_f(226, 50, 26, 90), 80);
-            draw_arc_ring(ren, scx, scy, 110.0f, 120.0f, prog, col_ember_top, col_ember_bot, 80);
+            draw_circle_filled(ren, scx, scy, 160.0f, rgba_f(14, 4, 5, 240), rgba_f(14, 4, 5, 232), 72);
+            draw_arc_ring(ren, scx, scy, 153.0f, 165.0f, 1.0f, rgba_f(58, 26, 18, 230), rgba_f(58, 26, 18, 230), 96);
+            draw_arc_ring(ren, scx, scy, 151.0f, 167.0f, prog,
+                          rgba_f(255, 227, 154, 90), rgba_f(226, 50, 26, 90), 96);
+            draw_arc_ring(ren, scx, scy, 153.0f, 165.0f, prog, col_ember_top, col_ember_bot, 96);
 
             int pct_i = static_cast<int>(std::round(prog * 100.0f));
             std::string pct_s = std::to_string(pct_i) + "%";
@@ -1800,6 +1932,7 @@ int main(int argc, char** argv) {
             return x + kw + 10.0f + f_serif.measure(action, 23.0f) + 28.0f;
         };
         float kx = WIN_W - 290.0f;
+        if (screen == Screen::Title) draw_keycap(kx - 110.0f, "I", "Icon");
         kx = draw_keycap(kx, "Enter", "Ok");
         draw_keycap(kx, "Esc", screen == Screen::Title ? "Quit" : "Back");
 
@@ -1829,6 +1962,8 @@ int main(int argc, char** argv) {
     if (build_thread.joinable()) build_thread.join();
 
     if (logo_tex) SDL_DestroyTexture(logo_tex);
+    if (intro.atlas) SDL_DestroyTexture(intro.atlas);
+    if (intro.sprig) SDL_DestroyTexture(intro.sprig);
     if (icon_tex) SDL_DestroyTexture(icon_tex);
     if (f_serif_bold.tex) SDL_DestroyTexture(f_serif_bold.tex);
     if (f_serif.tex) SDL_DestroyTexture(f_serif.tex);

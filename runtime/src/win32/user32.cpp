@@ -4,6 +4,7 @@
 #include "scarborough/mods.h"
 
 #include <SDL3/SDL.h>
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -335,6 +336,9 @@ void u32_GetCursorPos(CpuCtx* ctx) {
     uint32_t pt = arg32(ctx, 0);
     float x = 0, y = 0;
     if (g_main_sdl_window) SDL_GetMouseState(&x, &y);
+    // Only the game's 2D menus read this position, scaled to 1280x720, so undo the squeeze they are drawn with
+    const float cx = static_cast<float>(g_win_w) * 0.5f;
+    x = std::clamp(cx + (x - cx) / mods_ui_squeeze(), 0.0f, cx * 2.0f);
     if (pt) {
         wr32(ctx->mem, pt + 0, static_cast<uint32_t>(static_cast<int32_t>(x)));
         wr32(ctx->mem, pt + 4, static_cast<uint32_t>(static_cast<int32_t>(y)));

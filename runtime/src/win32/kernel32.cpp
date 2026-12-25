@@ -69,6 +69,9 @@ struct WinHandle {
     uint32_t tid = 0;
     uint32_t exit_code = 259; // STILL_ACTIVE
     bool suspended = false;
+    // A thread handle is shared by the handle table and the thread itself: the game closes it while the thread still
+    // runs, and the thread writes its exit code here when it ends (#71).
+    std::atomic<int> refs{ 1 };
 
     // FindFirstFile state
     std::vector<std::filesystem::directory_entry> find_entries;
@@ -97,6 +100,10 @@ std::unordered_set<uint32_t> g_live_tids;
 void mark_thread_dead(uint32_t tid) {
     { std::lock_guard<std::mutex> lk(g_live_mtx); g_live_tids.erase(tid); }
     g_live_cv.notify_all();
+}
+
+void release_handle(WinHandle* h) {
+    if (h->refs.fetch_sub(1) == 1) delete h;
 }
 
 WinHandle* get_handle(uint32_t id) {
@@ -833,8 +840,9 @@ void k32_CloseHandle(CpuCtx* ctx) {
         if (h->kind == HandleKind::Thread && h->th) {
             if (h->th->joinable()) h->th->detach();
             delete h->th;
+            h->th = nullptr;
         }
-        delete h;
+        release_handle(h);
         ret_stdcall(ctx, 4, 1);
         return;
     }
@@ -1092,6 +1100,7 @@ uint32_t spawn_guest_thread(uint32_t entry_va, uint32_t param, uint32_t stack_si
     h->kind = HandleKind::Thread;
     h->tid = region.tid;
     h->suspended = suspended;
+    h->refs = 2; // the handle table's and the thread's
     if (out_tid) *out_tid = region.tid;
 
     uint32_t handle_id = alloc_handle(h);
@@ -1118,6 +1127,7 @@ uint32_t spawn_guest_thread(uint32_t entry_va, uint32_t param, uint32_t stack_si
             h->exit_code = e.exit_code;
         }
         mark_thread_dead(region.tid);
+        release_handle(h);
     });
     return handle_id;
 }

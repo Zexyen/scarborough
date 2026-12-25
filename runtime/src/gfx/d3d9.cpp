@@ -14,14 +14,18 @@
 #include <atomic>
 #include <bit>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -352,6 +356,7 @@ struct VkSlabAllocator {
         VkDeviceSize   total_size = 0;
         uint32_t       mem_type_idx = 0;
         bool           host_visible = false;
+        bool           images = false;
         uint8_t*       mapped = nullptr;
         std::vector<FreeBlock> free_list;
     };
@@ -375,7 +380,8 @@ struct VkSlabAllocator {
         return UINT32_MAX;
     }
 
-    SlabAlloc alloc(const VkMemoryRequirements& req, VkMemoryPropertyFlags props) {
+    // Images & buffers get separate slabs: sharing one would need bufferImageGranularity spacing (1024 bytes on some GPUs).
+    SlabAlloc alloc(const VkMemoryRequirements& req, VkMemoryPropertyFlags props, bool image) {
         std::lock_guard<std::mutex> lk(mtx);
         uint32_t mtype = find_mem_type(req.memoryTypeBits, props);
         if (mtype == UINT32_MAX && (props & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
@@ -390,7 +396,7 @@ struct VkSlabAllocator {
         // First-fit in existing slabs of the same memory type
         for (uint32_t si = 0; si < slabs.size(); ++si) {
             auto& sl = slabs[si];
-            if (sl.mem_type_idx != mtype || sl.host_visible != host_vis) continue;
+            if (sl.mem_type_idx != mtype || sl.host_visible != host_vis || sl.images != image) continue;
             for (size_t fi = 0; fi < sl.free_list.size(); ++fi) {
                 auto fb = sl.free_list[fi];
                 VkDeviceSize aligned_off = align_up(fb.offset, align);
@@ -435,6 +441,7 @@ struct VkSlabAllocator {
         sl.total_size = slab_sz;
         sl.mem_type_idx = mtype;
         sl.host_visible = host_vis;
+        sl.images = image;
         sl.mapped = mapped;
         if (need < slab_sz) sl.free_list.push_back({ need, slab_sz - need });
         uint32_t si = static_cast<uint32_t>(slabs.size());
@@ -585,6 +592,13 @@ struct D3D9VertexDecl {
     std::atomic<uint32_t> refcount{1};
 };
 
+// One shader compiled ahead of its first draw (VK_EXT_graphics_pipeline_library). Pixel shaders have a second
+// variant with the point sprite spec constant set. Guarded by D3D9Device::job_mtx until done.
+struct StageLib {
+    VkPipeline pipe[2] = {};
+    bool done = false;
+};
+
 struct D3D9Shader {
     D3D9Device* dev = nullptr;
     uint32_t self_va = 0;
@@ -592,6 +606,7 @@ struct D3D9Shader {
     bool is_pixel = false;
     std::vector<uint32_t> bytecode;
     TranslatedShader translated;
+    StageLib* lib = nullptr; // owned by D3D9Device::stage_libs, null without pipeline library support
     VkShaderModule vk_module = VK_NULL_HANDLE;
     bool compile_attempted = false;
     std::atomic<uint32_t> refcount{1};
@@ -823,6 +838,16 @@ struct D3D9Device {
     std::unordered_map<SamplerKey, VkSampler, SamplerKeyHash> sampler_cache;
     std::unordered_map<PipelineKey, VkPipeline, PipelineKeyHash> pipeline_cache_map;
 
+    // Background shader compiles (job_mtx guards everything here except has_pipeline_library)
+    bool                                               has_pipeline_library = false;
+    std::mutex                                         job_mtx;
+    std::condition_variable                            job_cv;  // a job was queued
+    std::condition_variable                            done_cv; // a job finished
+    std::deque<std::function<void()>>                  jobs;
+    uint32_t                                           jobs_running = 0;
+    std::map<std::vector<uint32_t>, StageLib>          stage_libs; // by SPIR-V: the game creates many shaders twice
+    std::vector<std::pair<PipelineKey, VkPipeline>>    optimized_pipelines; // waiting to replace fast-linked ones
+
     // Tracked resolution-scaled post-processing RTs (720p DoF/Bloom & Shadow Filter fix)
     std::mutex                scaled_rt_mtx;
     std::vector<D3D9Texture*> scaled_rt_textures;
@@ -888,7 +913,10 @@ struct D3D9Device {
     ShaderConstBlock ps_consts{};
     bool vs_consts_dirty = true;
     bool ps_consts_dirty = true;
+    float    vs_ui_scale = 1.0f; // horizontal scale of the last pushed 2D sprite projection (ui_sprite_scale)
+    uint64_t vs_quad_hp_vp = 0; // viewport the last pushed fullscreen quad half-pixel offset was scaled for, 0 if not scaled
     bool ps_taps_fixed = false; // whether the pixel shader constants last pushed carry the 720p-equivalent c194
+    bool ps_bloom_fixed = false; // whether they carry the 1280x720 c194 of the bloom blur
 
     uint32_t render_states[256] = {};
     uint32_t sampler_states[16][16] = {};
@@ -1122,6 +1150,135 @@ struct D3D9Device {
         }
     }
 
+    // ---- Background Shader Compiles ----
+
+    bool supports_pipeline_library() {
+        uint32_t n = 0;
+        vkEnumerateDeviceExtensionProperties(phys_dev, nullptr, &n, nullptr);
+        std::vector<VkExtensionProperties> exts(n);
+        vkEnumerateDeviceExtensionProperties(phys_dev, nullptr, &n, exts.data());
+        auto has = [&](const char* name) {
+            return std::any_of(exts.begin(), exts.end(), [&](const auto& e) { return !std::strcmp(e.extensionName, name); });
+        };
+        if (!has(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) || !has(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME)) return false;
+
+        VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT feat{};
+        feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT;
+        VkPhysicalDeviceFeatures2 f2{}; f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &feat;
+        vkGetPhysicalDeviceFeatures2(phys_dev, &f2);
+        VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT props{};
+        props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_PROPERTIES_EXT;
+        VkPhysicalDeviceProperties2 p2{}; p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        p2.pNext = &props;
+        vkGetPhysicalDeviceProperties2(phys_dev, &p2);
+        return feat.graphicsPipelineLibrary && props.graphicsPipelineLibraryFastLinking;
+    }
+
+    void start_compile_workers() {
+        const uint32_t n = std::clamp(std::thread::hardware_concurrency() / 2, 1u, 8u);
+        for (uint32_t i = 0; i < n; ++i) {
+            std::thread([this]() {
+                std::unique_lock<std::mutex> lk(job_mtx);
+                while (true) {
+                    job_cv.wait(lk, [this]() { return !jobs.empty(); });
+                    auto job = std::move(jobs.front());
+                    jobs.pop_front();
+                    ++jobs_running;
+                    lk.unlock();
+                    job();
+                    lk.lock();
+                    --jobs_running;
+                    done_cv.notify_all();
+                }
+            }).detach();
+        }
+        // The driver must not be unloaded under a compile when the game quits
+        static D3D9Device* s_dev;
+        s_dev = this;
+        std::atexit([]() {
+            std::unique_lock<std::mutex> lk(s_dev->job_mtx);
+            s_dev->jobs.clear();
+            s_dev->done_cv.wait(lk, []() { return s_dev->jobs_running == 0; });
+        });
+    }
+
+    // The game creates every shader while it boots, so compiling here has them all ready before the first level
+    void precompile_shader(D3D9Shader* sh) {
+        if (!has_pipeline_library || sh->translated.spirv.empty()) return;
+        std::lock_guard<std::mutex> lk(job_mtx);
+        auto [it, is_new] = stage_libs.try_emplace(sh->translated.spirv);
+        sh->lib = &it->second;
+        if (!is_new) return;
+        jobs.push_back([this, spirv = &it->first, lib = &it->second, is_ps = sh->is_pixel]() {
+            VkPipeline pipe[2] = {};
+            if (VkShaderModule mod = create_shader_module(*spirv)) {
+                PipelineKey key;
+                for (int v = 0; v < (is_ps ? 2 : 1); ++v) {
+                    key.point_sprite = static_cast<uint8_t>(v);
+                    pipe[v] = is_ps ? create_pipeline(key, VK_NULL_HANDLE, mod, VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT)
+                                    : create_pipeline(key, mod, VK_NULL_HANDLE, VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT);
+                }
+                vkDestroyShaderModule(device, mod, nullptr);
+            }
+            std::lock_guard<std::mutex> done_lk(job_mtx);
+            std::copy(pipe, pipe + 2, lib->pipe);
+            lib->done = true;
+        });
+        job_cv.notify_one();
+    }
+
+    VkPipeline link_pipeline(const VkPipeline (&libs)[4], VkPipelineCreateFlags flags) {
+        VkPipelineLibraryCreateInfoKHR li{}; li.sType = VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR;
+        li.libraryCount = 4;
+        li.pLibraries = libs;
+        VkGraphicsPipelineCreateInfo ci{}; ci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        ci.pNext = &li;
+        ci.flags = flags;
+        ci.layout = pipe_layout;
+        VkPipeline pipe = VK_NULL_HANDLE;
+        if (vkCreateGraphicsPipelines(device, pipeline_cache, 1, &ci, nullptr, &pipe) != VK_SUCCESS) return VK_NULL_HANDLE;
+        return pipe;
+    }
+
+    // Links precompiled shaders at once and queues an optimised link of the same pipeline to replace it
+    VkPipeline fast_link_pipeline(const PipelineKey& key, StageLib* vs, StageLib* ps) {
+        if (!vs || !ps) return VK_NULL_HANDLE;
+        {
+            std::unique_lock<std::mutex> lk(job_mtx);
+            done_cv.wait(lk, [&]() { return vs->done && ps->done; });
+        }
+        // Never destroyed: a library has to outlive the pipelines linked from it
+        const VkPipeline libs[4] = {
+            create_pipeline(key, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT),
+            vs->pipe[0],
+            ps->pipe[key.point_sprite],
+            create_pipeline(key, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT),
+        };
+        VkPipeline pipe = (libs[0] && libs[1] && libs[2] && libs[3]) ? link_pipeline(libs, 0) : VK_NULL_HANDLE;
+        if (!pipe) return VK_NULL_HANDLE;
+        std::lock_guard<std::mutex> lk(job_mtx);
+        jobs.push_back([this, key, libs]() {
+            VkPipeline opt = link_pipeline(libs, VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT);
+            if (!opt) return;
+            std::lock_guard<std::mutex> opt_lk(job_mtx);
+            optimized_pipelines.emplace_back(key, opt);
+        });
+        job_cv.notify_one();
+        return pipe;
+    }
+
+    // Caller holds cmd_mtx
+    void swap_in_optimized_pipelines() {
+        std::lock_guard<std::mutex> lk(job_mtx);
+        for (auto& [key, opt] : optimized_pipelines) {
+            VkPipeline& slot = pipeline_cache_map[key];
+            enqueue_delete([this, old = slot]() { vkDestroyPipeline(device, old, nullptr); });
+            slot = opt;
+        }
+        optimized_pipelines.clear();
+    }
+
     // ---- Descriptor Pool Creation ----
 
     VkDescriptorPool create_desc_pool() {
@@ -1253,7 +1410,7 @@ struct D3D9Device {
         if (vkCreateBuffer(device, &ci, nullptr, &out_buf) != VK_SUCCESS) return false;
         VkMemoryRequirements req{};
         vkGetBufferMemoryRequirements(device, out_buf, &req);
-        out_alloc = allocator.alloc(req, props);
+        out_alloc = allocator.alloc(req, props, false);
         if (!out_alloc.valid()) {
             vkDestroyBuffer(device, out_buf, nullptr);
             out_buf = VK_NULL_HANDLE;
@@ -1325,7 +1482,7 @@ struct D3D9Device {
 
         VkMemoryRequirements req{};
         vkGetImageMemoryRequirements(device, rec.image, &req);
-        rec.alloc = allocator.alloc(req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        rec.alloc = allocator.alloc(req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true);
         if (!rec.alloc.valid() || vkBindImageMemory(device, rec.image, rec.alloc.memory, rec.alloc.offset) != VK_SUCCESS) {
             if (rec.alloc.valid()) allocator.free(rec.alloc);
             vkDestroyImage(device, rec.image, nullptr);
@@ -1688,13 +1845,22 @@ struct D3D9Device {
         qci.queueCount = 1;
         qci.pQueuePriorities = &qprio;
 
-        const char* dev_exts[] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
+        std::vector<const char*> dev_exts = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
+        VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gpl_f{};
+        gpl_f.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT;
+        if (supports_pipeline_library()) {
+            has_pipeline_library = true;
+            dev_exts.push_back(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
+            dev_exts.push_back(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
+            gpl_f.graphicsPipelineLibrary = VK_TRUE;
+            en_13.pNext = &gpl_f;
+        }
         VkDeviceCreateInfo dci{}; dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.pNext = &en_12;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
-        dci.enabledExtensionCount = 1;
-        dci.ppEnabledExtensionNames = dev_exts;
+        dci.enabledExtensionCount = static_cast<uint32_t>(dev_exts.size());
+        dci.ppEnabledExtensionNames = dev_exts.data();
         dci.pEnabledFeatures = &en_f;
 
         if (vkCreateDevice(phys_dev, &dci, nullptr, &device) != VK_SUCCESS) {
@@ -1748,6 +1914,7 @@ struct D3D9Device {
         plci.setLayoutCount = 1;
         plci.pSetLayouts = &desc_layout;
         vkCreatePipelineLayout(device, &plci, nullptr, &pipe_layout);
+        if (has_pipeline_library) start_compile_workers();
 
         // Per-frame resources
         for (uint32_t i = 0; i < MAX_FRAMES; ++i) {
@@ -1825,10 +1992,11 @@ struct D3D9Device {
             transition_image(cmd, fallback_cube, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         }
 
-        std::fprintf(stderr, "[scarborough] Vulkan 1.3 ready (%s, depth=%s, validation=%s)\n",
+        std::fprintf(stderr, "[scarborough] Vulkan 1.3 ready (%s, depth=%s, validation=%s, shader precompile=%s)\n",
                      gpu_name.c_str(),
                      depth_stencil_fmt == VK_FORMAT_D24_UNORM_S8_UINT ? "D24S8" : "D32S8",
-                     !inst_layers.empty() ? "ON" : "OFF");
+                     !inst_layers.empty() ? "ON" : "OFF",
+                     has_pipeline_library ? "ON" : "OFF (no graphics pipeline library)");
     }
 
     // ---- Resource Upload / Preparation (caller holds cmd_mtx, outside render pass when dirty) ----
@@ -2001,13 +2169,17 @@ struct D3D9Device {
         if (!sh || sh->compile_attempted || !vk_ready) return;
         sh->compile_attempted = true;
         if (sh->translated.spirv.empty()) return;
+        sh->vk_module = create_shader_module(sh->translated.spirv);
+        if (!sh->vk_module) std::fprintf(stderr, "[scarborough VK] vkCreateShaderModule failed (%s)\n", sh->is_pixel ? "PS" : "VS");
+    }
+
+    VkShaderModule create_shader_module(const std::vector<uint32_t>& spirv) {
         VkShaderModuleCreateInfo ci{}; ci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-        ci.codeSize = sh->translated.spirv.size() * sizeof(uint32_t);
-        ci.pCode = sh->translated.spirv.data();
-        if (vkCreateShaderModule(device, &ci, nullptr, &sh->vk_module) != VK_SUCCESS) {
-            std::fprintf(stderr, "[scarborough VK] vkCreateShaderModule failed (%s)\n", sh->is_pixel ? "PS" : "VS");
-            sh->vk_module = VK_NULL_HANDLE;
-        }
+        ci.codeSize = spirv.size() * sizeof(uint32_t);
+        ci.pCode = spirv.data();
+        VkShaderModule mod = VK_NULL_HANDLE;
+        if (vkCreateShaderModule(device, &ci, nullptr, &mod) != VK_SUCCESS) return VK_NULL_HANDLE;
+        return mod;
     }
 
     // ---- Sampler Cache ----
@@ -2121,14 +2293,24 @@ struct D3D9Device {
         auto it = pipeline_cache_map.find(key);
         if (it != pipeline_cache_map.end()) return it->second;
 
+        VkPipeline pipe = fast_link_pipeline(key, vs->lib, ps->lib);
+        if (!pipe) pipe = create_pipeline(key, vs->vk_module, ps->vk_module);
+        if (!pipe) std::fprintf(stderr, "[scarborough VK] vkCreateGraphicsPipelines failed (vs=%u ps=%u)\n", key.vs_id, key.ps_id);
+        pipeline_cache_map[key] = pipe;
+        return pipe;
+    }
+
+    // A whole pipeline, or with lib_part set just that part of one as a library (the driver ignores the other state)
+    VkPipeline create_pipeline(const PipelineKey& key, VkShaderModule vs, VkShaderModule ps,
+                               VkGraphicsPipelineLibraryFlagsEXT lib_part = 0) {
         VkPipelineShaderStageCreateInfo stages[2]{};
         stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-        stages[0].module = vs->vk_module;
+        stages[0].module = vs;
         stages[0].pName = "main";
         stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-        stages[1].module = ps->vk_module;
+        stages[1].module = ps;
         stages[1].pName = "main";
         const VkBool32 point_sprite = key.point_sprite ? VK_TRUE : VK_FALSE;
         const VkSpecializationMapEntry ps_spec_entry{ 0, 0, sizeof(VkBool32) };
@@ -2226,24 +2408,27 @@ struct D3D9Device {
 
         VkGraphicsPipelineCreateInfo gpci{}; gpci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
         gpci.pNext = &rend;
-        gpci.stageCount = 2;
-        gpci.pStages = stages;
+        VkGraphicsPipelineLibraryCreateInfoEXT gpl{}; gpl.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT;
+        if (lib_part) {
+            gpl.flags = lib_part;
+            rend.pNext = &gpl;
+            gpci.flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR | VK_PIPELINE_CREATE_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT;
+        }
+        gpci.stageCount = (vs ? 1u : 0u) + (ps ? 1u : 0u);
+        gpci.pStages = vs ? stages : stages + 1;
         gpci.pVertexInputState = &vi;
         gpci.pInputAssemblyState = &ia;
         gpci.pViewportState = &vp;
         gpci.pRasterizationState = &rs;
-        gpci.pMultisampleState = &ms;
+        // A fragment shader library must leave it out: the sample count is only known when drawing
+        gpci.pMultisampleState = (lib_part & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT) ? nullptr : &ms;
         gpci.pDepthStencilState = &ds;
         gpci.pColorBlendState = &cb;
         gpci.pDynamicState = &dyn;
         gpci.layout = pipe_layout;
 
         VkPipeline pipe = VK_NULL_HANDLE;
-        if (vkCreateGraphicsPipelines(device, pipeline_cache, 1, &gpci, nullptr, &pipe) != VK_SUCCESS) {
-            std::fprintf(stderr, "[scarborough VK] vkCreateGraphicsPipelines failed (vs=%u ps=%u)\n", key.vs_id, key.ps_id);
-            pipe = VK_NULL_HANDLE;
-        }
-        pipeline_cache_map[key] = pipe;
+        if (vkCreateGraphicsPipelines(device, pipeline_cache, 1, &gpci, nullptr, &pipe) != VK_SUCCESS) return VK_NULL_HANDLE;
         return pipe;
     }
 
@@ -2435,6 +2620,27 @@ struct D3D9Device {
 
     // ---- Draw Preparation & State Sync (caller holds cmd_mtx) ----
 
+    // Horizontal scale about the screen centre for a draw of the game's 2D sprite list, so the UI keeps its 16:9 shape on
+    // a wider picture. A single quad that covers the 1280 units (a fade, a menu background) shrinks no further than to
+    // the screen's edges.
+    float ui_sprite_scale(CpuCtx* ctx, uint32_t pcnt) {
+        const float* vp = &vs_consts.c[8 * 4]; // clip x = x / 640 - 1
+        if (!mods_is_drawing_ui_sprite() || vp_w != static_cast<int32_t>(width) || vp_h != static_cast<int32_t>(height) ||
+            std::fabs(vp[0] - 1.0f / 640.0f) > 1e-5f || std::fabs(vp[3] + 1.0f) > 1e-5f) return 1.0f;
+        const float squeeze = mods_ui_squeeze();
+        auto* vb = stream_vb_va[0] ? com_get<D3D9Buffer>(ctx, stream_vb_va[0]) : nullptr;
+        if (squeeze == 1.0f || pcnt != 2 || !vb || !vb->guest_mem_va || stream_off[0] + 3u * stream_stride[0] + 4u > vb->length) return squeeze;
+        float lo = 640.0f, hi = 640.0f;
+        for (uint32_t i = 0; i < 4; ++i) {
+            float x;
+            std::memcpy(&x, ctx->mem + vb->guest_mem_va + stream_off[0] + i * stream_stride[0], 4);
+            lo = std::min(lo, x);
+            hi = std::max(hi, x);
+        }
+        if (lo > 0.5f || hi < 1279.5f) return squeeze;
+        return std::clamp(640.0f / std::min(640.0f - lo, hi - 640.0f), squeeze, 1.0f);
+    }
+
     bool prepare_draw(CpuCtx* ctx, uint32_t pt, uint32_t pcnt, uint32_t& out_vcnt,
                       VkBuffer up_vb = VK_NULL_HANDLE, VkDeviceSize up_vb_off = 0, uint32_t up_stride = 0,
                       D3D9Buffer* ib_to_ensure = nullptr) {
@@ -2564,8 +2770,34 @@ struct D3D9Device {
         }
 
         FrameData& f = frames[frame_idx];
-        if (vs_consts_dirty || !f.ubo_vs_pushed) {
+        // Fullscreen post-process passes (Filter08 / FilterShadow) project a 0..1 quad through a 1280x720 ortho
+        // matrix (c8..11) with W = scale(1280, 720) * translate(-0.5, -0.5) (c16..19). They scale the quad size
+        // into 720p ortho units but leave the -0.5 D3D9 half-pixel offset unscaled, shifting the quad left/up
+        // by 0.5*(scale - 1) pixels above 720p (1 px at 4K) and stopping short of the last column/row. Scale
+        // that translation into native half-pixels so the quad covers [0, vp_w] x [0, vp_h] at every resolution.
+        float* vs_vp = &vs_consts.c[8 * 4];
+        float* vs_w  = &vs_consts.c[16 * 4];
+        const bool fix_quad_hp = (vp_w != 1280 || vp_h != 720) &&
+            std::fabs(vs_vp[0] - (1.0f / 640.0f)) < 1e-5f && std::fabs(vs_vp[3] + 1.0f) < 1e-5f &&
+            std::fabs(vs_vp[5] + (1.0f / 360.0f)) < 1e-5f && std::fabs(vs_vp[7] - 1.0f) < 1e-5f &&
+            std::fabs(vs_w[0] - 1280.0f) < 1e-3f && std::fabs(vs_w[3] + 0.5f) < 1e-5f &&
+            std::fabs(vs_w[5] - 720.0f)  < 1e-3f && std::fabs(vs_w[7] + 0.5f) < 1e-5f;
+        const uint64_t quad_vp = fix_quad_hp ? (static_cast<uint64_t>(vp_w) << 32 | static_cast<uint32_t>(vp_h)) : 0;
+        const float ui_scale = ui_sprite_scale(ctx, pcnt);
+        if (vs_consts_dirty || !f.ubo_vs_pushed || quad_vp != vs_quad_hp_vp || ui_scale != vs_ui_scale) {
+            vs_quad_hp_vp = quad_vp;
+            vs_ui_scale = ui_scale;
+            const float ux = vs_vp[0], uw = vs_vp[3];
+            vs_vp[0] *= ui_scale;
+            vs_vp[3] *= ui_scale;
+            const float wx = vs_w[3], wy = vs_w[7];
+            if (fix_quad_hp) {
+                vs_w[3] = -0.5f * 1280.0f / static_cast<float>(std::max(1, vp_w));
+                vs_w[7] = -0.5f * 720.0f  / static_cast<float>(std::max(1, vp_h));
+            }
             push_ubo_slot(vs_consts, f.cur_vs_ubo_buf, f.cur_vs_ubo_off);
+            if (fix_quad_hp) { vs_w[3] = wx; vs_w[7] = wy; }
+            vs_vp[0] = ux; vs_vp[3] = uw;
             vs_consts_dirty = false;
             f.ubo_vs_pushed = true;
         }
@@ -2575,9 +2807,10 @@ struct D3D9Device {
         // picture at any resolution. The shaders that draw shadows also step by 1 / c194, but through the
         // shadow map (R32F, sampler 14), where a wider step reads texels the filter was not built for and
         // leaves stray lines and gaps along shadow edges, so those draws keep the size the game gave.
+        // Single-tap alignment passes (filtershadow_0, motion blur, refraction) also keep the native size.
         float* ps_size = &ps_consts.c[194 * 4];
         const float sw = ps_size[0], sh = ps_size[1];
-        bool fix_taps = sh > 720.0f && sw == static_cast<float>(width) && sh == static_cast<float>(height);
+        bool fix_taps = ps->translated.c194_is_blur && sh > 720.0f && sw == static_cast<float>(width) && sh == static_cast<float>(height);
         if (fix_taps && (ps->translated.sampler_mask & (1u << 14)) && cur_tex_va[14]) {
             auto* t14 = com_get<D3D9Texture>(ctx, cur_tex_va[14]);
             if (t14 && t14->format == 114 /*R32F*/ && (t14->usage & 1u) && t14->orig_width != width) fix_taps = false;
@@ -2594,12 +2827,18 @@ struct D3D9Device {
             }
             fix_taps = reads_color_rt;
         }
-        if (ps_consts_dirty || !f.ubo_ps_pushed || fix_taps != ps_taps_fixed) {
+        // The bloom blur steps its taps by 7.5 and 15 / c194.x, tuned for a 1280 wide picture, but it draws every
+        // level in a 320x176 target and the game puts that size in c194. The taps then land four times too far
+        // apart and the glow breaks up into faint copies. Report 1280x720, which gives the glow the consoles have.
+        const bool fix_bloom = ps->translated.c194_is_blur && sw == 320.0f && sh == 176.0f && active_rt[0] && active_rt[0]->is_dof_rt;
+        if (ps_consts_dirty || !f.ubo_ps_pushed || fix_taps != ps_taps_fixed || fix_bloom != ps_bloom_fixed) {
             ps_taps_fixed = fix_taps;
+            ps_bloom_fixed = fix_bloom;
             if (fix_taps) { ps_size[0] = sw * 720.0f / sh; ps_size[1] = 720.0f; }
+            if (fix_bloom) { ps_size[0] = 1280.0f; ps_size[1] = 720.0f; }
             ps_consts.alpha_test[3] = fix_taps ? sh / 720.0f : 0.0f; // blur taps average over 720p-sized pixels (kBlurTapGlsl)
             push_ubo_slot(ps_consts, f.cur_ps_ubo_buf, f.cur_ps_ubo_off);
-            if (fix_taps) { ps_size[0] = sw; ps_size[1] = sh; }
+            if (fix_taps || fix_bloom) { ps_size[0] = sw; ps_size[1] = sh; }
             ps_consts_dirty = false;
             f.ubo_ps_pushed = true;
         }
@@ -2957,13 +3196,13 @@ struct D3D9Device {
         if (!ui_vk_init) {
             ui_vk_init = true;
 
-            // 1. Upload FreeType serif font atlas (R8_UNORM)
+            // 1. Upload the menu atlas
             NativeFontAtlas atlas = mods_get_font_atlas();
-            if (atlas.width == 0 || atlas.height == 0 || !atlas.alpha_pixels) return false;
+            if (atlas.width == 0 || atlas.height == 0 || !atlas.pixels) return false;
 
             VkImageCreateInfo ici{}; ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
             ici.imageType = VK_IMAGE_TYPE_2D;
-            ici.format = VK_FORMAT_R8_UNORM;
+            ici.format = VK_FORMAT_R8G8B8A8_UNORM;
             ici.extent = { atlas.width, atlas.height, 1 };
             ici.mipLevels = 1;
             ici.arrayLayers = 1;
@@ -2976,12 +3215,12 @@ struct D3D9Device {
 
             VkMemoryRequirements req{};
             vkGetImageMemoryRequirements(device, ui_font_img.image, &req);
-            ui_font_img.alloc = allocator.alloc(req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            ui_font_img.alloc = allocator.alloc(req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true);
             if (!ui_font_img.alloc.valid() ||
                 vkBindImageMemory(device, ui_font_img.image, ui_font_img.alloc.memory, ui_font_img.alloc.offset) != VK_SUCCESS) {
                 return false;
             }
-            ui_font_img.vk_fmt = VK_FORMAT_R8_UNORM;
+            ui_font_img.vk_fmt = VK_FORMAT_R8G8B8A8_UNORM;
             ui_font_img.width = atlas.width;
             ui_font_img.height = atlas.height;
             ui_font_img.mip_levels = 1;
@@ -2991,14 +3230,14 @@ struct D3D9Device {
             VkImageViewCreateInfo ivci{}; ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
             ivci.image = ui_font_img.image;
             ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-            ivci.format = VK_FORMAT_R8_UNORM;
+            ivci.format = VK_FORMAT_R8G8B8A8_UNORM;
             ivci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
             if (vkCreateImageView(device, &ivci, nullptr, &ui_font_img.sample_view) != VK_SUCCESS) return false;
 
-            size_t px_bytes = static_cast<size_t>(atlas.width) * atlas.height;
+            size_t px_bytes = static_cast<size_t>(atlas.width) * atlas.height * 4;
             auto sl = alloc_staging(px_bytes, 16);
             if (!sl.ptr) return false;
-            std::memcpy(sl.ptr, atlas.alpha_pixels, px_bytes);
+            std::memcpy(sl.ptr, atlas.pixels, px_bytes);
             transition_image(cmd, ui_font_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
             VkBufferImageCopy bic{};
             bic.bufferOffset = sl.offset;
@@ -3007,7 +3246,7 @@ struct D3D9Device {
             vkCmdCopyBufferToImage(cmd, sl.buf, ui_font_img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
             transition_image(cmd, ui_font_img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
-            // 2. Linear font sampler
+            // 2. Linear atlas sampler
             VkSamplerCreateInfo sci{}; sci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
             sci.magFilter = VK_FILTER_LINEAR;
             sci.minFilter = VK_FILTER_LINEAR;
@@ -3080,12 +3319,9 @@ layout(location = 1) in vec4 v_col;
 layout(location = 2) flat in uint v_tex;
 layout(location = 0) out vec4 out_col;
 void main() {
-    if (v_tex != 0u) {
-        float a = texture(u_font, v_uv).r;
-        out_col = vec4(v_col.rgb, v_col.a * a);
-    } else {
-        out_col = v_col;
-    }
+    // Premultiplied alpha: bit 0 = textured, bit 1 = additive
+    vec4 t = (v_tex & 1u) != 0u ? texture(u_font, v_uv) : vec4(1.0);
+    out_col = vec4(t.rgb * v_col.rgb, (v_tex & 2u) != 0u ? 0.0 : t.a) * v_col.a;
 }
 )GLSL";
             shaderc::Compiler compiler;
@@ -3135,7 +3371,7 @@ void main() {
         vattrs[0] = { 0, 0, VK_FORMAT_R32G32_SFLOAT,    static_cast<uint32_t>(offsetof(NativeUiVertex, x)) };
         vattrs[1] = { 1, 0, VK_FORMAT_R32G32_SFLOAT,    static_cast<uint32_t>(offsetof(NativeUiVertex, u)) };
         vattrs[2] = { 2, 0, VK_FORMAT_R8G8B8A8_UNORM,   static_cast<uint32_t>(offsetof(NativeUiVertex, rgba)) };
-        vattrs[3] = { 3, 0, VK_FORMAT_R32_UINT,         static_cast<uint32_t>(offsetof(NativeUiVertex, textured)) };
+        vattrs[3] = { 3, 0, VK_FORMAT_R32_UINT,         static_cast<uint32_t>(offsetof(NativeUiVertex, flags)) };
 
         VkPipelineVertexInputStateCreateInfo vi{}; vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
         vi.vertexBindingDescriptionCount = 1;
@@ -3161,7 +3397,7 @@ void main() {
 
         VkPipelineColorBlendAttachmentState cba{};
         cba.blendEnable = VK_TRUE;
-        cba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+        cba.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
         cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
         cba.colorBlendOp = VK_BLEND_OP_ADD;
         cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
@@ -3259,6 +3495,7 @@ void main() {
         mods_on_frame(ctx, width, height);
 
         std::lock_guard<std::mutex> lk(cmd_mtx);
+        swap_in_optimized_pipelines();
         // Check if window resized
         int win_w = 0, win_h = 0;
         if (g_main_sdl_window) SDL_GetWindowSizeInPixels(g_main_sdl_window, &win_w, &win_h);
@@ -4600,6 +4837,7 @@ uint32_t create_shader_common(CpuCtx* ctx, bool is_ps) {
             }
         }
         sh->translated = translate_d3d9_shader_to_spirv(toks);
+        if (dev) dev->precompile_shader(sh);
     }
     sh->self_va = com_create_object(is_ps ? g_vt_ps : g_vt_vs, sh);
     return sh->self_va;

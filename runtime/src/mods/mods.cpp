@@ -1,12 +1,10 @@
 #include "scarborough/mods.h"
 #include "scarborough/dispatch.h"
+#include "scarborough/game_assets.h"
 #include "scarborough/memory.h"
 #include "scarborough/runtime.h"
-#include "scarborough/system_fonts.h"
 
 #include <SDL3/SDL.h>
-#include <ft2build.h>
-#include FT_FREETYPE_H
 
 #include <algorithm>
 #include <array>
@@ -41,7 +39,6 @@ constexpr uint32_t VA_OPTIONS_DONE_FN     = 0x00b3dae0u;
 constexpr uint32_t VA_OPT_REFRESH_LEFT    = 0x00b3d670u; // thiscall(opt) -> updates left tabs + native desc
 constexpr uint32_t VA_OPT_SPAWN_RIGHT     = 0x00b3d810u; // thiscall(opt) -> destroys/spawns [opt+0x8c]
 constexpr uint32_t VA_OPT_DESTROY_OBJ     = 0x00b32c00u; // cdecl(void** slot) -> destroys *slot & sets 0
-constexpr uint32_t VA_OPT_DIM_LEFT        = 0x00b3d870u; // thiscall(opt, uint32_t flag) -> dims left tabs
 constexpr uint32_t VA_OPT_HIDE_SPRITE     = 0x00b32f70u; // thiscall(opt, uint32_t slot) -> hides highlight sprite
 constexpr uint32_t VA_OPT_SET_STATE       = 0x00ad11c0u; // thiscall(opt, state, sub, a, b)
 constexpr uint32_t VA_OPT_PLAY_SFX        = 0x00acf590u; // thiscall(opt, sfx_id)
@@ -140,6 +137,15 @@ constexpr uint32_t VA_DEPTH_PASS_FLAG        = 0x051adef4u; // non-zero during R
 // scrambled triangles across the sky in the prepass. Both are called only via vtable dispatch.
 constexpr uint32_t VA_STAGE_OVERRIDE_DRAW_FN = 0x00d6b3e0u;
 constexpr uint32_t VA_SKIN_OVERRIDE_DRAW_FN  = 0x00d6eb20u;
+// thiscall(sprite): draws one entry of the 2D sprite list (HUD, menus, text, fades), whose vertices are in 1280x720
+// screen units. Called only via vtable dispatch.
+constexpr uint32_t VA_UI_SPRITE_DRAW_FN      = 0x00a6caf0u;
+// thiscall(camera, float out[4], const float pos[4]): projects a world position to 1280x720 screen units. HOOKED_FUNCS.
+constexpr uint32_t VA_WORLD_TO_UI_FN         = 0x00c4d240u;
+// Return addresses of the calls that place a 2D sprite on a 3D point (0x00519050, 0x00c1e9c0, 0x00c1eb50, 0x00c1ec10) or
+// compare one with the menu cursor (0x00c41ea0). The other callers want the real screen position: effects such as lens
+// flares, which are not in the sprite list, and an on-screen test (0x00c01710).
+constexpr uint32_t VA_WORLD_TO_UI_RETS[]     = { 0x00519140u, 0x00c1e9dfu, 0x00c1eb81u, 0x00c1ecf4u, 0x00c41f2cu, 0x00c41fcfu };
 
 constexpr uint32_t VA_SAVE_BUSY           = 0x05bb1ac8u; // save manager busy flag (0 = idle)
 
@@ -227,6 +233,9 @@ GuestFunc   g_orig_screen_quad_init = nullptr;
 GuestFunc   g_orig_blur_src_draw = nullptr;
 GuestFunc   g_orig_stage_override_draw = nullptr;
 GuestFunc   g_orig_skin_override_draw = nullptr;
+GuestFunc   g_orig_ui_sprite_draw = nullptr;
+GuestFunc   g_orig_world_to_ui = nullptr;
+thread_local bool g_drawing_ui_sprite = false;
 
 constexpr float kGameSpeeds[] = { 0.25f, 0.50f, 0.75f, 1.00f, 1.10f, 1.20f, 1.25f, 1.50f, 2.00f };
 constexpr const char* kGameSpeedLabels[] = {
@@ -353,113 +362,129 @@ void show_toast(const std::string& msg) {
 }
 
 // ============================================================================
-// High-DPI Native Serif Font Atlas (FreeType2, Bayonetta Gothic Serif Style)
+// Menu atlas: the game's own lettering and scrollbar, read from the player's data folder
 // ============================================================================
 
 struct GlyphMetric {
-    float u0 = 0, v0 = 0, u1 = 0, v1 = 0;
-    float w = 0, h = 0;
-    float bx = 0, by = 0;
-    float adv = 0;
-    bool  valid = false;
+    float u0 = 0, v0 = 0, u1 = 0, v1 = 0; // the cell with kGlyphPad around it
+    float w = 0, h = 0;                   // the cell, in texels of the game's font sheet
 };
+enum FontStyle { kLabelFont, kDescFont, kFontStyles };
 
-constexpr uint32_t kAtlasW = 1024;
-constexpr uint32_t kAtlasH = 512;
-constexpr int      kFontPx = 44; // Crisp at 4K and super-sampled at 1080p
+constexpr uint32_t kAtlasW   = 1024;
+constexpr uint32_t kAtlasH   = 2048;
+constexpr uint32_t kGlyphPad = 4; // room for the label outline
+// Scrollbar art in subscr301.idd's sheet, copied to the left edge of the atlas
+constexpr uint32_t kTrackW = 122, kTrackH = 1364, kThumbSrcX = 738, kThumbSrcY = 452, kThumbW = 108, kThumbH = 250;
+constexpr uint32_t kThumbAtlasY = kTrackH + 4;
+// The dark gold cap that shows past both ends of the track, lying on its side in the sheet; goes to a free atlas corner
+constexpr uint32_t kCapSrcX = 1756, kCapSrcY = 959, kCapW = 244, kCapH = 252, kCapAtlasX = kAtlasW - kCapW, kCapAtlasY = kAtlasH - kCapH;
 
-std::vector<uint8_t> g_atlas_pixels;
-GlyphMetric          g_glyphs[128] = {};
-float                g_font_ascent = 34.0f;
-bool                 g_font_built  = false;
+std::vector<uint8_t> g_atlas_pixels; // RGBA8, premultiplied
+GlyphMetric          g_glyphs[kFontStyles][128] = {};
+bool                 g_scrollbar_art = false;
 
-void build_font_atlas() {
-    if (g_font_built) return;
-    g_font_built = true;
-    g_atlas_pixels.assign(kAtlasW * kAtlasH, 0u);
-
-    FT_Library ft = nullptr;
-    if (FT_Init_FreeType(&ft) != 0) {
-        std::fprintf(stderr, "[scarborough mods] FT_Init_FreeType failed\n");
-        return;
+// Glyph id in the message font. The game has no " $ + < = > @ or backslash in this lettering, so our texts avoid them.
+int game_glyph_id(int c) {
+    switch (c) {
+        case '!': return 332;
+        case '#': return 336;
+        case '%': return 167;
+        case '?': return 358;
+        case '"': case '$': case '+': case '<': case '=': case '>': case '@': case '\\': return -1;
     }
+    if (c < 35 || c > 126) return -1;
+    return c + (c <= 42 ? 299 : c <= 59 ? 298 : 294);
+}
 
-#ifdef _WIN32
-    const std::vector<std::string> candidates = {
-        "C:\\Windows\\Fonts\\georgiab.ttf",
-        "C:\\Windows\\Fonts\\timesbd.ttf",
-        "C:\\Windows\\Fonts\\palab.ttf",
-        "C:\\Windows\\Fonts\\cambriab.ttf",
-        "C:\\Windows\\Fonts\\georgia.ttf",
-        "C:\\Windows\\Fonts\\arialbd.ttf",
+// Grows a coverage mask by a soft-edged disk
+std::vector<float> grow_mask(const std::vector<float>& in, int w, int h, float r) {
+    std::vector<float> out = in;
+    const int reach = static_cast<int>(std::ceil(r));
+    for (int dy = -reach; dy <= reach; ++dy)
+        for (int dx = -reach; dx <= reach; ++dx) {
+            const float k = std::min(1.0f, r + 0.5f - std::hypot(static_cast<float>(dx), static_cast<float>(dy)));
+            if (k <= 0.0f) continue;
+            for (int y = std::max(0, dy); y < std::min(h, h + dy); ++y)
+                for (int x = std::max(0, dx); x < std::min(w, w + dx); ++x)
+                    out[y * w + x] = std::max(out[y * w + x], in[(y - dy) * w + x - dx] * k);
+        }
+    return out;
+}
+
+void build_menu_atlas() {
+    if (!g_atlas_pixels.empty()) return;
+    g_atlas_pixels.assign(size_t(kAtlasW) * kAtlasH * 4, 0u);
+    auto put = [](uint32_t x, uint32_t y, float r, float g, float b, float a) {
+        uint8_t* p = &g_atlas_pixels[(size_t(y) * kAtlasW + x) * 4];
+        p[0] = static_cast<uint8_t>(r * 255.0f + 0.5f); p[1] = static_cast<uint8_t>(g * 255.0f + 0.5f);
+        p[2] = static_cast<uint8_t>(b * 255.0f + 0.5f); p[3] = static_cast<uint8_t>(a * 255.0f + 0.5f);
     };
-#else
-    // The folder differs per distro, so search the font folders by file name.
-    const std::vector<std::string> candidates = scarborough::find_system_fonts({
-        "LiberationSerif-Bold.ttf", "LiberationSerif-Regular.ttf", "DejaVuSerif-Bold.ttf",
-        "NotoSerif-Bold.ttf", "FreeSerifBold.ttf", "DejaVuSerif.ttf", "NotoSerif-Regular.ttf",
-        "NotoSerif[wght].ttf", "LiberationSans-Bold.ttf", "DejaVuSans-Bold.ttf", "NotoSans-Bold.ttf",
-        "NotoSans[wght].ttf",
-    });
-#endif
 
-    FT_Face face = nullptr;
-    for (const std::string& path : candidates) {
-        if (FT_New_Face(ft, path.c_str(), 0, &face) == 0) {
-            std::fprintf(stderr, "[scarborough mods] Loaded native UI serif font: %s (%dpx)\n", path.c_str(), kFontPx);
-            break;
-        }
+    // The scrollbar. Every language has the same art, but only the US package keeps the thumb at this spot.
+    if (const auto sheet = find_dxt_image(read_cpk_file(translate_guest_path("data/data00_us.cpk"), "id/us", "subscr301.idd"))) {
+        auto copy = [&](uint32_t sx, uint32_t sy, uint32_t w, uint32_t h, uint32_t dx, uint32_t dy, float r, float g, float b, bool turned = false) {
+            for (uint32_t y = 0; y < h; ++y)
+                for (uint32_t x = 0; x < w; ++x) {
+                    const uint32_t t = turned ? sheet->texel(sx + y, sy + x) : sheet->texel(sx + x, sy + y);
+                    const float a = (t >> 24) / 255.0f;
+                    put(dx + x, dy + y, std::min(1.0f, (t & 255) / 255.0f * r) * a, std::min(1.0f, (t >> 8 & 255) / 255.0f * g) * a,
+                        std::min(1.0f, (t >> 16 & 255) / 255.0f * b) * a, a);
+                }
+        };
+        // The tints are the game's
+        copy(0, 0, kTrackW, kTrackH, 0, 0, 1.0f, 0.98f, 0.92f);
+        copy(kThumbSrcX, kThumbSrcY, kThumbW, kThumbH, 0, kThumbAtlasY, 1.0f, 0.98f, 0.92f);
+        copy(kCapSrcX, kCapSrcY, kCapW, kCapH, kCapAtlasX, kCapAtlasY, 0.608f, 1.749f, 0.56f, true);
+        g_scrollbar_art = true;
     }
-    if (!face) {
-        std::fprintf(stderr, "[scarborough mods] Warning: no UI font found; UI text will be blank. Install the Liberation or DejaVu fonts.\n");
-        FT_Done_FreeType(ft);
+
+    // The message font: 20-byte records (id, then the glyph's UVs) and a sheet with R = outline, G = outline + fill
+    constexpr size_t kGlyphTable = 0x100c;
+    const auto font = find_dxt_image(read_cpk_file(translate_guest_path("data/data13.cpk"), "mess/jp", "common.mes"));
+    if (!font || font->blocks < kGlyphTable + 500 * 20) {
+        std::fprintf(stderr, "[scarborough mods] Warning: the game's font was not found in data/data13.cpk; Scarborough menu text will be blank\n");
         return;
     }
+    uint32_t pen_x = kTrackW + 4, pen_y = 0, row_h = 0;
+    for (int style = 0; style < kFontStyles; ++style)
+        for (int c = 33; c < 127; ++c) {
+            const int id = game_glyph_id(c);
+            if (id < 0) continue;
+            float uv[4];
+            std::memcpy(uv, &font->file[kGlyphTable + id * 20 + 4], sizeof(uv));
+            if (!(uv[0] >= 0 && uv[1] >= 0 && uv[2] > uv[0] && uv[3] > uv[1] && uv[2] <= 1 && uv[3] <= 1)) continue;
+            const int sx = static_cast<int>(std::lround(uv[0] * font->width)), sy = static_cast<int>(std::lround(uv[1] * font->height));
+            const int cw = static_cast<int>(std::lround(uv[2] * font->width)) - sx, ch = static_cast<int>(std::lround(uv[3] * font->height)) - sy;
+            const int pad = kGlyphPad, w = cw + 2 * pad, h = ch + 2 * pad;
+            if (cw > 100 || ch > 100) continue;
+            if (pen_x + w + 1 > kAtlasW) { pen_x = kTrackW + 4; pen_y += row_h + 1; row_h = 0; }
+            if (pen_y + h > kCapAtlasY) return;
 
-    FT_Set_Pixel_Sizes(face, 0, kFontPx);
-    g_font_ascent = static_cast<float>(face->size->metrics.ascender >> 6);
-
-    uint32_t pen_x = 4;
-    uint32_t pen_y = 4;
-    uint32_t row_h = 0;
-
-    for (int ch = 32; ch < 127; ++ch) {
-        if (FT_Load_Char(face, static_cast<FT_ULong>(ch), FT_LOAD_RENDER) != 0) continue;
-        FT_GlyphSlot g = face->glyph;
-        uint32_t bw = g->bitmap.width;
-        uint32_t bh = g->bitmap.rows;
-
-        if (pen_x + bw + 4 >= kAtlasW) {
-            pen_x = 4;
-            pen_y += row_h + 4;
-            row_h = 0;
+            std::vector<float> fill(w * h), edge(w * h);
+            for (int y = 0; y < ch; ++y)
+                for (int x = 0; x < cw; ++x) {
+                    const uint32_t t = font->texel(sx + x, sy + y);
+                    const float r = (t & 255) / 255.0f, g = (t >> 8 & 255) / 255.0f;
+                    fill[(y + pad) * w + x + pad] = g * (1 - r);
+                    edge[(y + pad) * w + x + pad] = g * r;
+                }
+            if (style == kLabelFont) {
+                // Menu labels are ready-made pictures in the game: the same letters, a little bolder with a black outline
+                fill = grow_mask(fill, w, h, 1.0f);
+                edge = grow_mask(fill, w, h, 3.0f);
+            }
+            for (int y = 0; y < h; ++y)
+                for (int x = 0; x < w; ++x) {
+                    const float f = fill[y * w + x], e = edge[y * w + x];
+                    if (style == kLabelFont) put(pen_x + x, pen_y + y, f, f, f, e);
+                    else put(pen_x + x, pen_y + y, f * 0.969f + e * 0.267f, f * 0.949f + e * 0.149f, f * 0.851f + e * 0.012f, f + e);
+                }
+            g_glyphs[style][c] = { pen_x / float(kAtlasW), pen_y / float(kAtlasH), (pen_x + w) / float(kAtlasW), (pen_y + h) / float(kAtlasH),
+                                   static_cast<float>(cw), static_cast<float>(ch) };
+            pen_x += w + 1;
+            row_h = std::max(row_h, static_cast<uint32_t>(h));
         }
-        if (pen_y + bh + 4 >= kAtlasH) break;
-
-        for (uint32_t y = 0; y < bh; ++y) {
-            const uint8_t* src = g->bitmap.buffer + y * g->bitmap.pitch;
-            uint8_t* dst = g_atlas_pixels.data() + (pen_y + y) * kAtlasW + pen_x;
-            std::memcpy(dst, src, bw);
-        }
-
-        GlyphMetric& m = g_glyphs[ch];
-        m.u0    = static_cast<float>(pen_x) / static_cast<float>(kAtlasW);
-        m.v0    = static_cast<float>(pen_y) / static_cast<float>(kAtlasH);
-        m.u1    = static_cast<float>(pen_x + bw) / static_cast<float>(kAtlasW);
-        m.v1    = static_cast<float>(pen_y + bh) / static_cast<float>(kAtlasH);
-        m.w     = static_cast<float>(bw);
-        m.h     = static_cast<float>(bh);
-        m.bx    = static_cast<float>(g->bitmap_left);
-        m.by    = static_cast<float>(g->bitmap_top);
-        m.adv   = static_cast<float>(g->advance.x >> 6);
-        m.valid = true;
-
-        pen_x += bw + 4;
-        if (bh > row_h) row_h = bh;
-    }
-
-    FT_Done_Face(face);
-    FT_Done_FreeType(ft);
 }
 
 // ============================================================================
@@ -511,8 +536,7 @@ uint32_t call_cdecl(CpuCtx* ctx, uint32_t fn_va, std::initializer_list<uint32_t>
 //     Tab 4 (Display Settings): cy = 377
 //     Tab 5 (Graphics):         cy = 435
 //     Tab 6 (Scarborough):      cy = 494 (y = 465..524, icon cx = 167, text x = 202.5, size 35px)
-//   Right settings pane: x = 490..1188 (Graphics sub-tabs at y = 66..100, list at y = 116..438;
-//                                       Scarborough sub-tabs at y = 112..146, list at y = 158..480)
+//   Right settings pane: row strips x = 457..1211.5, y = 123 + 48i; our lists use the same rows, with the sub-tab bar above
 //   Bottom native description band: y = 556..620
 //   Bottom native Back prompt: x = 1010..1175, y = 650..685
 constexpr float kLeftCardX0     = 118.0f;
@@ -520,22 +544,24 @@ constexpr float kLeftCardX1     = 444.0f;
 constexpr float kLeftTabHitX0   = 126.0f;
 constexpr float kLeftTabHitX1   = 442.0f;
 constexpr float kLeftIconCx     = 167.0f;
-constexpr float kLeftTextX      = 202.5f;
+constexpr float kLeftTextX      = 202.0f;
 constexpr float kLeftTabY0      = 115.0f; // Native mouse table 0xe9c49c: tab i spans 115+55i .. 170+55i
 constexpr float kLeftTabPitch   = 55.0f;
 constexpr float kScarbTabCy     = 494.0f;
 constexpr float kScarbTabY0     = 465.0f;
 constexpr float kScarbTabY1     = 524.0f;
 
-constexpr float kRightX0        = 490.0f;
-constexpr float kRightX1        = 1188.0f;
-constexpr float kRightW         = kRightX1 - kRightX0; // 698.0f
-constexpr float kSubTabH        = 34.0f;
-constexpr float kHostSubTabY0    = 66.0f;  // Cleanly above Bayonetta's native Graphics list (y=125)
-constexpr float kHostListY0      = 116.0f; // Matches native Graphics list vertical alignment
-constexpr float kScarbSubTabY0  = 112.0f;
-constexpr float kScarbListY0    = 158.0f;
-constexpr float kRowH           = 46.0f;
+constexpr float kRightX0        = 457.0f;
+constexpr float kRightX1        = 1200.0f; // the scrollbar starts here
+constexpr float kRightW         = kRightX1 - kRightX0;
+constexpr float kSubTabH        = 38.0f;
+constexpr float kSubTabY0       = 74.0f;
+constexpr float kListY0         = 122.955f; // Native Graphics rows
+constexpr float kRowH           = 48.01f;
+constexpr float kRowStripH      = 38.0f;
+// Label scale per font sheet texel and the glyph cells' top below the strip's top, measured from the native rows
+constexpr float kLabelSx = 0.4376f, kLabelSy = 0.4957f, kValueSx = 0.4248f, kValueSy = 0.481f, kLabelDy = -1.0f;
+constexpr float kStripOpacity   = 0.63f;
 constexpr int   kVisibleRows    = 7;      // Matches native Bayonetta Graphics tab (7 rows)
 
 constexpr float kBackBtnX0      = 1010.0f;
@@ -549,13 +575,13 @@ struct UiViewport {
     float sx = 1.0f, sy = 1.0f;
 };
 
-// Matches Bayonetta's sub_00c56816 2D UI viewport projection onto the active framebuffer
+// Matches where the game's 2D UI ends up on the active framebuffer (sub_00c56816 and mods_ui_squeeze)
 UiViewport compute_ui_viewport(float w, float h) {
     UiViewport vp{};
     if (w <= 0.0f || h <= 0.0f) return vp;
     float target_aspect = 16.0f / 9.0f;
     if (!g_game_preserve_aspect) { // what the game is actually using, not the pending setting
-        target_aspect = w / h;
+        target_aspect = std::min(w / h, target_aspect);
     }
     float fb_aspect = w / h;
     vp.vp_w = w;
@@ -773,6 +799,20 @@ void hook_skin_override_draw(CpuCtx* __restrict ctx) {
     run_override_shader_draw(ctx, g_orig_skin_override_draw);
 }
 
+void hook_ui_sprite_draw(CpuCtx* __restrict ctx) {
+    g_drawing_ui_sprite = true;
+    g_orig_ui_sprite_draw(ctx);
+    g_drawing_ui_sprite = false;
+}
+
+void hook_world_to_ui(CpuCtx* __restrict ctx) {
+    const uint32_t ret = rd32(ctx->mem, ctx->esp);
+    const uint32_t out = rd32(ctx->mem, ctx->esp + 4u);
+    g_orig_world_to_ui(ctx);
+    if (std::find(std::begin(VA_WORLD_TO_UI_RETS), std::end(VA_WORLD_TO_UI_RETS), ret) != std::end(VA_WORLD_TO_UI_RETS))
+        wrf32(ctx->mem, out, 640.0f + (rdf32(ctx->mem, out) - 640.0f) / mods_ui_squeeze());
+}
+
 // ============================================================================
 // Scarborough Options Tab Item Definitions (3 Sub-Categories)
 // ============================================================================
@@ -792,14 +832,14 @@ static const MenuItemDef kTab0Items[] = {
         "Aspect Ratio / Ultrawide",
         "Renders at your display's native aspect ratio (16:10, 21:9, 32:9). Takes effect after a restart.",
         []() -> std::string {
-            return (g_settings.aspect_mode == AspectMode::AutoNative) ? "Auto (Native Hor+)" : "16:9 Standard";
+            return (g_settings.aspect_mode == AspectMode::AutoNative) ? "Auto (Native)" : "16:9";
         },
         [](int d) {
             (void)d;
             g_settings.aspect_mode = (g_settings.aspect_mode == AspectMode::AutoNative)
                                          ? AspectMode::Standard16_9 : AspectMode::AutoNative;
             save_settings();
-            show_toast("RESTART TO APPLY ASPECT RATIO");
+            show_toast("Restart to Apply Aspect Ratio");
         },
         false
     },
@@ -1028,23 +1068,23 @@ static const MenuItemDef kTab2Items[] = {
     {
         "Refill HP & Magic Now",
         "Immediately restores Bayonetta's health and Umbran Magic gauge to maximum.",
-        []() -> std::string { return "REFILL"; },
+        []() -> std::string { return "Refill"; },
         [](int d) {
             if (d == 0) {
                 g_refill_req = true;
-                show_toast("HP & MAGIC RESTORED");
+                show_toast("HP & Magic Restored");
             }
         },
         true
     },
     {
-        "Add +100,000 Halos",
+        "Add 100,000 Halos",
         "Grants 100,000 Halos for Rodin's Gates of Hell shop.",
-        []() -> std::string { return "+100,000"; },
+        []() -> std::string { return "Add"; },
         [](int d) {
             if (d == 0) {
                 g_add_halos_req += 100000;
-                show_toast("+100,000 HALOS GRANTED");
+                show_toast("100,000 Halos Added");
             }
         },
         true
@@ -1052,11 +1092,11 @@ static const MenuItemDef kTab2Items[] = {
     {
         "Max Halos (99,999,999)",
         "Sets Halos to the maximum cap of 99,999,999.",
-        []() -> std::string { return "SET MAX"; },
+        []() -> std::string { return "Set Max"; },
         [](int d) {
             if (d == 0) {
                 g_max_halos_req = true;
-                show_toast("HALOS SET TO 99,999,999");
+                show_toast("Halos Set to 99,999,999");
             }
         },
         true
@@ -1064,14 +1104,14 @@ static const MenuItemDef kTab2Items[] = {
     {
         "Reset All Settings to Defaults",
         "Restores all Scarborough graphics fixes and BayoHook toggles to recommended defaults.",
-        []() -> std::string { return "RESET"; },
+        []() -> std::string { return "Reset"; },
         [](int d) {
             if (d == 0) {
                 g_settings = ScarboroughSettings{};
                 g_dof_dirty.store(true, std::memory_order_relaxed);
                 g_vsync_dirty.store(true, std::memory_order_relaxed);
                 save_settings();
-                show_toast("SETTINGS RESET TO DEFAULTS");
+                show_toast("Settings Reset to Defaults");
             }
         },
         true
@@ -1139,12 +1179,12 @@ static const MenuItemDef kTab3Items[] = {
     {
         "Reset Button Mapping",
         "Puts every button back to the game's default layout.",
-        []() -> std::string { return "RESET"; },
+        []() -> std::string { return "Reset"; },
         [](int d) {
             if (d == 0) {
                 std::memcpy(g_settings.pad_map, ScarboroughSettings{}.pad_map, sizeof(g_settings.pad_map));
                 save_settings();
-                show_toast("BUTTON MAPPING RESET");
+                show_toast("Button Mapping Reset");
             }
         },
         true
@@ -1330,7 +1370,6 @@ void select_options_tab(CpuCtx* ctx, uint32_t opt_this, uint32_t new_tab) {
 void enter_custom_panel(CpuCtx* ctx, uint32_t opt_this) {
     call_thiscall(ctx, VA_OPT_PLAY_SFX, opt_this, { SFX_CONFIRM });
     call_thiscall(ctx, VA_OPT_ENTER_SUB, VA_OPT_CLOSE_MGR);
-    call_thiscall(ctx, VA_OPT_DIM_LEFT, opt_this, { 0u });
     call_thiscall(ctx, VA_OPT_HIDE_DESC, VA_OPT_DESC_MGR);
     call_thiscall(ctx, VA_OPT_PROMPT_SUB, VA_OPT_PROMPT_MGR);
     call_cdecl(ctx, VA_OPT_DESTROY_OBJ, { opt_this + 0x8cu });
@@ -1522,14 +1561,14 @@ void hook_options_state1(CpuCtx* ctx) {
             if (in.lclick) {
                 float half_w = kRightW * 0.5f;
                 // Click the native sub-tab -> switch back to the native panel
-                if (pt_in_rect(in.mx, in.my, kRightX0, kHostSubTabY0, kRightX0 + half_w, kHostSubTabY0 + kSubTabH)) {
+                if (pt_in_rect(in.mx, in.my, kRightX0, kSubTabY0, kRightX0 + half_w, kSubTabY0 + kSubTabH)) {
                     set_host_subtab(ctx, opt_this, 0, false);
                     ctx->esp += 4u;
                     return;
                 }
                 // Click our sub-tab or this tab in the left column -> enter State 2
                 float host_y0 = kLeftTabY0 + static_cast<float>(cur) * kLeftTabPitch;
-                if (pt_in_rect(in.mx, in.my, kRightX0 + half_w, kHostSubTabY0, kRightX1, kHostSubTabY0 + kSubTabH) ||
+                if (pt_in_rect(in.mx, in.my, kRightX0 + half_w, kSubTabY0, kRightX1, kSubTabY0 + kSubTabH) ||
                     pt_in_rect(in.mx, in.my, kLeftTabHitX0, host_y0, kLeftTabHitX1, host_y0 + kLeftTabPitch)) {
                     enter_custom_panel(ctx, opt_this);
                     ctx->esp += 4u;
@@ -1539,7 +1578,7 @@ void hook_options_state1(CpuCtx* ctx) {
                 const TabDef& tab = kTabs[list_tab];
                 int vis = std::min(kVisibleRows, tab.count - g_scroll[list_tab]);
                 for (int i = 0; i < vis; ++i) {
-                    float ry0 = kHostListY0 + i * kRowH;
+                    float ry0 = kListY0 + i * kRowH;
                     if (pt_in_rect(in.mx, in.my, kRightX0, ry0, kRightX1, ry0 + kRowH)) {
                         g_cursor[list_tab] = g_scroll[list_tab] + i;
                         enter_custom_panel(ctx, opt_this);
@@ -1571,7 +1610,7 @@ void hook_options_state1(CpuCtx* ctx) {
                     return;
                 }
                 float half_w = kRightW * 0.5f;
-                if (in.lclick && pt_in_rect(in.mx, in.my, kRightX0 + half_w, kHostSubTabY0, kRightX1, kHostSubTabY0 + kSubTabH)) {
+                if (in.lclick && pt_in_rect(in.mx, in.my, kRightX0 + half_w, kSubTabY0, kRightX1, kSubTabY0 + kSubTabH)) {
                     g_host_subtab = 1;
                     clamp_scroll_for_tab(get_active_custom_tab_index(cur));
                     enter_custom_panel(ctx, opt_this);
@@ -1674,7 +1713,7 @@ void hook_options_state1(CpuCtx* ctx) {
             float half_w = kRightW * 0.5f;
             for (int t = 0; t < 2; ++t) {
                 float sx0 = kRightX0 + t * half_w;
-                if (pt_in_rect(in.mx, in.my, sx0, kScarbSubTabY0, sx0 + half_w, kScarbSubTabY0 + kSubTabH)) {
+                if (pt_in_rect(in.mx, in.my, sx0, kSubTabY0, sx0 + half_w, kSubTabY0 + kSubTabH)) {
                     g_scarb_subtab = t;
                     clamp_scroll_for_tab(get_active_custom_tab_index(kScarboroughTabIndex));
                     enter_custom_panel(ctx, opt_this);
@@ -1686,7 +1725,7 @@ void hook_options_state1(CpuCtx* ctx) {
             const TabDef& tab = kTabs[tab_idx];
             int vis = std::min(kVisibleRows, tab.count - g_scroll[tab_idx]);
             for (int i = 0; i < vis; ++i) {
-                float ry0 = kScarbListY0 + i * kRowH;
+                float ry0 = kListY0 + i * kRowH;
                 if (pt_in_rect(in.mx, in.my, kRightX0, ry0, kRightX1, ry0 + kRowH)) {
                     g_cursor[tab_idx] = g_scroll[tab_idx] + i;
                     enter_custom_panel(ctx, opt_this);
@@ -1745,7 +1784,7 @@ void hook_options_state2(CpuCtx* ctx) {
             if (gfx_browsing) {
                 float half_w = kRightW * 0.5f;
                 bool click_fixes = in.lclick &&
-                                   pt_in_rect(in.mx, in.my, kRightX0 + half_w, kHostSubTabY0, kRightX1, kHostSubTabY0 + kSubTabH);
+                                   pt_in_rect(in.mx, in.my, kRightX0 + half_w, kSubTabY0, kRightX1, kSubTabY0 + kSubTabH);
                 // 0x408140 = "any row edited but not applied"; switching would destroy the panel and drop those
                 // edits, so make the user back out natively (which shows the Apply prompt) first.
                 if ((in.cat_l || in.cat_r || click_fixes) &&
@@ -1766,8 +1805,6 @@ void hook_options_state2(CpuCtx* ctx) {
     //   - cur == 5 (Graphics) with g_host_subtab == 1   -> kTabs[0] (Graphics & Fixes)
     //   - cur == 6 (Scarborough)                       -> kTabs[1..2] (Combat & Cheats / Player & Tools)
     const bool in_host      = is_host_tab(cur);
-    const float sub_y0      = in_host ? kHostSubTabY0 : kScarbSubTabY0;
-    const float list_y0     = in_host ? kHostListY0   : kScarbListY0;
     g_opt_in_custom_pane    = true;
     wr32(mem, VA_MOUSE_TABLE, 0u);
     wr32(mem, VA_MOUSE_OWNER, 0u);
@@ -1824,7 +1861,7 @@ void hook_options_state2(CpuCtx* ctx) {
     // Sub-tab switching (Q / E / Tab / LB / RB or clicking the 2-tab bar)
     const float half_w = kRightW * 0.5f;
     if (in_host) {
-        bool click_native = in.lclick && pt_in_rect(in.mx, in.my, kRightX0, sub_y0, kRightX0 + half_w, sub_y0 + kSubTabH);
+        bool click_native = in.lclick && pt_in_rect(in.mx, in.my, kRightX0, kSubTabY0, kRightX0 + half_w, kSubTabY0 + kSubTabH);
         if (in.cat_l || in.cat_r || click_native) {
             set_host_subtab(ctx, opt_this, 0, true);
             ctx->esp += 4u;
@@ -1839,7 +1876,7 @@ void hook_options_state2(CpuCtx* ctx) {
         if (in.lclick) {
             for (int t = 0; t < 2; ++t) {
                 float sx0 = kRightX0 + t * half_w;
-                if (pt_in_rect(in.mx, in.my, sx0, sub_y0, sx0 + half_w, sub_y0 + kSubTabH)) {
+                if (pt_in_rect(in.mx, in.my, sx0, kSubTabY0, sx0 + half_w, kSubTabY0 + kSubTabH)) {
                     if (g_scarb_subtab != t) {
                         g_scarb_subtab = t;
                         clamp_scroll_for_tab(get_active_custom_tab_index(cur));
@@ -1882,7 +1919,7 @@ void hook_options_state2(CpuCtx* ctx) {
     // Mouse hover & click on visible rows
     int vis = std::min(kVisibleRows, tab.count - row_scr);
     for (int i = 0; i < vis; ++i) {
-        float ry0 = list_y0 + i * kRowH;
+        float ry0 = kListY0 + i * kRowH;
         if (pt_in_rect(in.mx, in.my, kRightX0, ry0, kRightX1, ry0 + kRowH)) {
             int idx = row_scr + i;
             if (in.moved && row_cur != idx) {
@@ -2231,22 +2268,17 @@ struct UiBuilder {
     void quad_raw(float nx0, float ny0, float nx1, float ny1,
                   float u0, float v0, float u1, float v1,
                   uint32_t c_tl, uint32_t c_tr, uint32_t c_bl, uint32_t c_br,
-                  uint32_t textured) {
+                  uint32_t flags) {
         c_tl = scale_alpha(c_tl, alpha);
         c_tr = scale_alpha(c_tr, alpha);
         c_bl = scale_alpha(c_bl, alpha);
         c_br = scale_alpha(c_br, alpha);
-        NativeUiVertex tl{ nx0, ny0, u0, v0, c_tl, textured };
-        NativeUiVertex tr{ nx1, ny0, u1, v0, c_tr, textured };
-        NativeUiVertex bl{ nx0, ny1, u0, v1, c_bl, textured };
-        NativeUiVertex br{ nx1, ny1, u1, v1, c_br, textured };
+        NativeUiVertex tl{ nx0, ny0, u0, v0, c_tl, flags };
+        NativeUiVertex tr{ nx1, ny0, u1, v0, c_tr, flags };
+        NativeUiVertex bl{ nx0, ny1, u0, v1, c_bl, flags };
+        NativeUiVertex br{ nx1, ny1, u1, v1, c_br, flags };
         verts.push_back(tl); verts.push_back(tr); verts.push_back(br);
         verts.push_back(tl); verts.push_back(br); verts.push_back(bl);
-    }
-
-    void rect(float x, float y, float w, float h, uint32_t col) {
-        quad_raw(to_ndc_x(x), to_ndc_y(y), to_ndc_x(x + w), to_ndc_y(y + h),
-                 0, 0, 0, 0, col, col, col, col, 0);
     }
 
     void rect_grad_h(float x, float y, float w, float h, uint32_t col_l, uint32_t col_r) {
@@ -2259,19 +2291,32 @@ struct UiBuilder {
                  0, 0, 0, 0, col_t, col_t, col_b, col_b, 0);
     }
 
-    // Soft horizontally feathered band (transparent -> center_col -> transparent)
-    void rect_feathered_h(float x, float y, float w, float h, uint32_t center_col) {
-        uint32_t edge_col = center_col & 0x00FFFFFFu;
-        float half = w * 0.5f;
-        rect_grad_h(x,        y, half, h, edge_col, center_col);
-        rect_grad_h(x + half, y, half, h, center_col, edge_col);
+    // The dark bar behind each native row: solid in the middle, faded over the outer quarter on every side
+    void row_strip(float x, float y, float w, float h, float opacity) {
+        const float xs[4] = { x, x + w * 0.25f, x + w * 0.75f, x + w }, ys[4] = { y, y + h * 0.25f, y + h * 0.75f, y + h };
+        auto col = [&](int i, int j) {
+            const bool inner = (i == 1 || i == 2) && (j == 1 || j == 2);
+            return pack_rgba(10, 8, 0, inner ? static_cast<uint8_t>(opacity * 255.0f) : 0);
+        };
+        for (int j = 0; j < 3; ++j)
+            for (int i = 0; i < 3; ++i)
+                quad_raw(to_ndc_x(xs[i]), to_ndc_y(ys[j]), to_ndc_x(xs[i + 1]), to_ndc_y(ys[j + 1]), 0, 0, 0, 0,
+                         col(i, j), col(i + 1, j), col(i, j + 1), col(i + 1, j + 1), 0);
     }
 
-    void border(float x, float y, float w, float h, float t, uint32_t col) {
-        rect(x, y, w, t, col);
-        rect(x, y + h - t, w, t, col);
-        rect(x, y + t, t, h - 2.0f * t, col);
-        rect(x + w - t, y + t, t, h - 2.0f * t, col);
+    // The gilt plate over the current On / Off word: brightest in the corners, clear in the middle
+    void gilt_plate(float x, float y, float w, float h) {
+        const uint32_t corner = pack_rgba(118, 98, 56, 255), side = pack_rgba(100, 68, 38, 255), edge = pack_rgba(40, 30, 16, 255);
+        for (int i = 0; i < 4; ++i) {
+            const float x1 = (i & 1) ? x + w : x, y1 = (i & 2) ? y + h : y;
+            quad_raw(to_ndc_x(x1), to_ndc_y(y1), to_ndc_x(x + w / 2), to_ndc_y(y + h / 2), 0, 0, 0, 0,
+                     corner, edge, side, pack_rgba(0, 0, 0, 255), kUiAdditive);
+        }
+    }
+
+    void atlas_quad(float x, float y, float w, float h, uint32_t ax, uint32_t ay, uint32_t aw, uint32_t ah) {
+        quad_raw(to_ndc_x(x), to_ndc_y(y), to_ndc_x(x + w), to_ndc_y(y + h), ax / float(kAtlasW), ay / float(kAtlasH),
+                 (ax + aw) / float(kAtlasW), (ay + ah) / float(kAtlasH), 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, kUiTextured);
     }
 
     void diamond(float cx, float cy, float r, uint32_t col) {
@@ -2351,75 +2396,49 @@ struct UiBuilder {
         draw_scarborough_icon_raw(cx,        cy,        18.5f, 16.5f, col);
     }
 
-    float measure_text(const char* s, float px_size) const {
-        if (!s || !g_font_built) return 0.0f;
-        float sc = px_size / static_cast<float>(kFontPx);
-        float w = 0.0f;
-        for (const unsigned char* p = reinterpret_cast<const unsigned char*>(s); *p; ++p) {
-            uint8_t c = (*p < 128) ? *p : '?';
-            if (g_glyphs[c].valid) w += g_glyphs[c].adv * sc;
+    // Lays text out from the left edge x and the top y of the glyph cells; returns its width. No vertices when !draw.
+    float text(FontStyle font, const char* s, float x, float y, float sx, float sy, float gap, float space, uint32_t col,
+               uint32_t flags, bool draw = true) {
+        float pen = x;
+        for (const char* p = s; *p; ++p) {
+            const GlyphMetric& g = g_glyphs[font][*p & 127];
+            if (g.w == 0) { pen += space; continue; }
+            if (draw)
+                quad_raw(to_ndc_x(pen - kGlyphPad * sx), to_ndc_y(y - kGlyphPad * sy), to_ndc_x(pen + (g.w + kGlyphPad) * sx),
+                         to_ndc_y(y + (g.h + kGlyphPad) * sy), g.u0, g.v0, g.u1, g.v1, col, col, col, col, flags);
+            pen += g.w * sx + gap;
         }
-        return w;
+        return pen - x;
     }
 
-    void draw_text_raw(const char* s, float x, float y, float px_size, uint32_t col) {
-        if (!s || !g_font_built) return;
-        float sc = px_size / static_cast<float>(kFontPx);
-        float pen_x = x;
-        float base_y = y + g_font_ascent * sc;
-        for (const unsigned char* p = reinterpret_cast<const unsigned char*>(s); *p; ++p) {
-            uint8_t c = (*p < 128) ? *p : '?';
-            const GlyphMetric& g = g_glyphs[c];
-            if (!g.valid) continue;
-            if (g.w > 0 && g.h > 0) {
-                float gx0 = pen_x + g.bx * sc;
-                float gy0 = base_y - g.by * sc;
-                float gx1 = gx0 + g.w * sc;
-                float gy1 = gy0 + g.h * sc;
-                quad_raw(to_ndc_x(gx0), to_ndc_y(gy0), to_ndc_x(gx1), to_ndc_y(gy1),
-                         g.u0, g.v0, g.u1, g.v1, col, col, col, col, 1);
-            }
-            pen_x += g.adv * sc;
-        }
+    // Menu lettering. align: 0 = x is the left edge, 0.5 = centre, 1 = right edge
+    void label(const char* s, float x, float y, float sx, float sy, uint32_t col, float align = 0.0f, bool lit = false) {
+        const float space = 14.0f * sx;
+        x -= text(kLabelFont, s, x, y, sx, sy, 0.0f, space, 0, 0, false) * align;
+        // All outlines first, so no letter's outline covers its neighbour, then the fill added on top of the black
+        text(kLabelFont, s, x, y, sx, sy, 0.0f, space, col & 0xFF000000u, kUiTextured);
+        text(kLabelFont, s, x, y, sx, sy, 0.0f, space, col, kUiTextured | kUiAdditive);
+        if (lit) text(kLabelFont, s, x, y, sx, sy, 0.0f, space, pack_rgba(255, 205, 155, 200), kUiTextured | kUiAdditive);
     }
 
-    void text(const char* s, float x, float y, float px_size, uint32_t col) {
-        uint8_t a = static_cast<uint8_t>(col >> 24);
-        uint32_t shadow = pack_rgba(0, 0, 0, static_cast<uint8_t>(a * 0.85f));
-        draw_text_raw(s, x + 1.6f, y + 1.8f, px_size, shadow);
-        draw_text_raw(s, x, y, px_size, col);
-    }
-
-    void text_centered(const char* s, float cx, float y, float px_size, uint32_t col) {
-        float w = measure_text(s, px_size);
-        text(s, cx - w * 0.5f, y, px_size, col);
-    }
-
-    void text_right(const char* s, float rx, float y, float px_size, uint32_t col) {
-        float w = measure_text(s, px_size);
-        text(s, rx - w, y, px_size, col);
-    }
-
-    int text_wrapped(const char* s, float x, float y, float max_w, float line_h, float px_size, uint32_t col) {
-        if (!s || !*s) return 0;
+    // The help text under the panel: lines start at the same x and the block is centred, as the game does it
+    void description(const char* s) {
+        constexpr float kScale = 0.5f, kGap = 1.0f, kSpace = 11.5f, kMaxW = 1000.0f, kPitch = 34.5f;
         std::istringstream iss(s);
-        std::string word, line;
-        int lines = 0;
+        std::vector<std::string> lines;
+        std::string word;
+        auto width = [&](const std::string& l) { return text(kDescFont, l.c_str(), 0, 0, kScale, kScale, kGap, kSpace, 0, 0, false); };
         while (iss >> word) {
-            std::string cand = line.empty() ? word : (line + " " + word);
-            if (!line.empty() && measure_text(cand.c_str(), px_size) > max_w) {
-                text(line.c_str(), x, y + lines * line_h, px_size, col);
-                ++lines;
-                line = word;
-            } else {
-                line = std::move(cand);
-            }
+            if (lines.empty() || width(lines.back() + " " + word) > kMaxW) lines.push_back(word);
+            else lines.back() += " " + word;
         }
-        if (!line.empty()) {
-            text(line.c_str(), x, y + lines * line_h, px_size, col);
-            ++lines;
+        float block_w = 0.0f;
+        for (const std::string& l : lines) block_w = std::max(block_w, width(l));
+        float y = 571.25f - kPitch * 0.5f * (static_cast<float>(lines.size()) - 1.0f);
+        for (const std::string& l : lines) {
+            text(kDescFont, l.c_str(), 620.0f - block_w * 0.5f, y, kScale, kScale, kGap, kSpace, 0xFFFFFFFFu, kUiTextured);
+            y += kPitch;
         }
-        return lines;
     }
 };
 
@@ -2438,7 +2457,7 @@ void mods_init(uint8_t* guest_mem) {
             g_room_jump_phase = phase;
         }
     }
-    build_font_atlas();
+    build_menu_atlas();
 
     if (guest_mem) {
         // Hook all 5 states of Bayonetta's native Options Menu (0x60300810 / 0x00f3e88c[0..4])
@@ -2501,6 +2520,10 @@ void mods_init(uint8_t* guest_mem) {
         if (!g_orig_stage_override_draw) register_guest_hook(VA_STAGE_OVERRIDE_DRAW_FN, nullptr);
         g_orig_skin_override_draw = register_guest_hook(VA_SKIN_OVERRIDE_DRAW_FN, &hook_skin_override_draw);
         if (!g_orig_skin_override_draw) register_guest_hook(VA_SKIN_OVERRIDE_DRAW_FN, nullptr);
+        g_orig_ui_sprite_draw = register_guest_hook(VA_UI_SPRITE_DRAW_FN, &hook_ui_sprite_draw);
+        if (!g_orig_ui_sprite_draw) register_guest_hook(VA_UI_SPRITE_DRAW_FN, nullptr);
+        g_orig_world_to_ui = register_guest_hook(VA_WORLD_TO_UI_FN, &hook_world_to_ui);
+        if (!g_orig_world_to_ui) register_guest_hook(VA_WORLD_TO_UI_FN, nullptr);
     }
     std::fprintf(stderr, "[scarborough mods] Initialized (DoF=%d, Aspect=%d, FOV=%d, VSync=%d)\n",
                  static_cast<int>(g_settings.dof_mode),
@@ -2534,6 +2557,13 @@ void mods_step_frame() {
 const ScarboroughSettings& mods_get_settings() { return g_settings; }
 
 void mods_note_game_aspect(bool preserve) { g_game_preserve_aspect = preserve; }
+
+float mods_ui_squeeze() {
+    if (g_game_preserve_aspect || g_fb_w == 0 || g_fb_h == 0) return 1.0f;
+    return std::min(1.0f, (16.0f / 9.0f) * static_cast<float>(g_fb_h) / static_cast<float>(g_fb_w));
+}
+
+bool mods_is_drawing_ui_sprite() { return g_drawing_ui_sprite; }
 
 uint32_t mods_get_effective_dof_scale(uint32_t fb_h) {
     switch (g_settings.dof_mode) {
@@ -2609,7 +2639,7 @@ void mods_mark_vsync_dirty() {
 }
 
 NativeFontAtlas mods_get_font_atlas() {
-    build_font_atlas();
+    build_menu_atlas();
     return NativeFontAtlas{ kAtlasW, kAtlasH, g_atlas_pixels.data() };
 }
 
@@ -2623,22 +2653,14 @@ void mods_build_ui_vertices(uint32_t fb_w, uint32_t fb_h, std::vector<NativeUiVe
 
     UiBuilder ui(out_verts, fb_w, fb_h, g_opt_alpha);
 
-    // Bayonetta Native Umbran Champagne-Bronze / Gold / Ivory Palette
-    const uint32_t col_gold_bright   = pack_rgba(255, 232, 162, 255);
-    const uint32_t col_gold_mid      = pack_rgba(218, 178, 102, 245);
-    const uint32_t col_gold_dim      = pack_rgba(140, 108,  56, 200);
-    const uint32_t col_native_tab    = pack_rgba(216, 178, 134, 242); // Matches unselected native tabs
-    const uint32_t col_native_dim    = pack_rgba(179, 141, 103, 222); // Exact sampled State 2 dimmed tab RGB
-    const uint32_t col_ivory         = pack_rgba(236, 228, 212, 242);
-    const uint32_t col_ivory_soft    = pack_rgba(214, 206, 192, 210);
-    const uint32_t col_pewter        = pack_rgba(156, 148, 138, 210);
-    const uint32_t col_dim_txt       = pack_rgba(128, 120, 112, 155);
+    // The native menu's own tints, read from its draw calls
+    const uint32_t col_normal = pack_rgba(190, 150, 110, 245);
+    const uint32_t col_lit    = pack_rgba(255, 235, 175, 255);
 
     const bool gfx_selected   = (g_opt_cursor == kGraphicsTabIndex);
     const bool ctrl_selected  = (g_opt_cursor == kControllerTabIndex);
     const bool scarb_selected = (g_opt_cursor == kScarboroughTabIndex);
     const bool in_state2      = (g_opt_state == 2u);
-    const float pulse         = 0.86f + 0.14f * std::sin(static_cast<float>(g_frame_counter) * 0.09f);
 
     // ------------------------------------------------------------------------
     // 1. Left Category Column: Seamless Dark Panel Extension + 7th Native Tab ("Scarborough")
@@ -2660,208 +2682,84 @@ void mods_build_ui_vertices(uint32_t fb_w, uint32_t fb_h, std::vector<NativeUiVe
         ui.rect_grad_v(kLeftCardX0 + 16.0f, ey1, (kLeftCardX1 - kLeftCardX0) - 32.0f, 10.0f, card_dark, card_edge);
     }
 
-    const bool scarb_active_s2 = (scarb_selected && in_state2 && g_opt_in_custom_pane);
-    uint32_t tab_col = col_native_tab;
-    if (scarb_selected && !in_state2) {
-        // Highlighted in left column (State 1): soft golden selection glow matching native highlight
-        uint8_t glow_a = static_cast<uint8_t>(138.0f * pulse);
-        ui.rect_feathered_h(kLeftTabHitX0 + 2.0f, kScarbTabY0 + 3.0f,
-                            (kLeftTabHitX1 - kLeftTabHitX0) - 4.0f, (kScarbTabY1 - kScarbTabY0) - 6.0f,
-                            pack_rgba(162, 114, 42, glow_a));
-        ui.rect_feathered_h(kLeftTabHitX0 + 8.0f, kScarbTabY0 + 3.0f,
-                            (kLeftTabHitX1 - kLeftTabHitX0) - 16.0f, 1.4f,
-                            pack_rgba(250, 224, 146, static_cast<uint8_t>(215.0f * pulse)));
-        ui.rect_feathered_h(kLeftTabHitX0 + 8.0f, kScarbTabY1 - 4.4f,
-                            (kLeftTabHitX1 - kLeftTabHitX0) - 16.0f, 1.4f,
-                            pack_rgba(216, 174, 88, static_cast<uint8_t>(190.0f * pulse)));
-        tab_col = col_gold_bright;
-    } else if (scarb_active_s2) {
-        // Active tab indicator while editing Scarborough settings in State 2
-        ui.rect_feathered_h(kLeftTabHitX0 + 6.0f, kScarbTabY0 + 5.0f,
-                            (kLeftTabHitX1 - kLeftTabHitX0) - 12.0f, (kScarbTabY1 - kScarbTabY0) - 10.0f,
-                            pack_rgba(132, 94, 38, 82));
-        ui.rect_feathered_h(kLeftTabHitX0 + 18.0f, kScarbTabY1 - 5.0f,
-                            (kLeftTabHitX1 - kLeftTabHitX0) - 36.0f, 1.4f, col_gold_mid);
-        tab_col = col_gold_bright;
-    } else if (in_state2) {
-        // Dimmed in State 2 identically to the 6 native tabs above it
-        tab_col = col_native_dim;
-    }
-
+    const uint32_t tab_col = scarb_selected ? col_lit : col_normal;
     ui.draw_scarborough_icon(kLeftIconCx, kScarbTabCy, tab_col);
-    ui.text("Scarborough", kLeftTextX, kScarbTabCy - 17.5f, 35.0f, tab_col);
+    ui.label("Scarborough", kLeftTextX, kScarbTabCy - 26.5f, 0.5755f, 0.619f, tab_col);
 
     // ------------------------------------------------------------------------
-    // Helper lambda to draw a clean 2-tab sub-category switcher bar
+    // 2. The sub-tab bar above the list
     // ------------------------------------------------------------------------
-    auto draw_two_subtabs = [&](float y0, const char* label0, const char* label1, int active_idx, bool focused) {
-        const float half_w = kRightW * 0.5f;
+    auto draw_subtabs = [&](const char* label0, const char* label1, int active, bool focused, bool can_switch) {
         const char* labels[2] = { label0, label1 };
         for (int t = 0; t < 2; ++t) {
-            float tx = kRightX0 + t * half_w;
-            bool active = (t == active_idx);
-            if (active) {
-                uint8_t fill_top = focused ? 105 : 58;
-                uint8_t fill_bot = focused ? 138 : 74;
-                ui.rect_grad_v(tx + 3.0f, y0, half_w - 6.0f, kSubTabH,
-                               pack_rgba(128, 92, 36, fill_top), pack_rgba(74, 48, 22, fill_bot));
-                ui.rect(tx + 12.0f, y0 + kSubTabH - 2.0f, half_w - 24.0f, 2.0f,
-                        focused ? col_gold_bright : col_gold_mid);
-                if (focused) {
-                    ui.diamond(tx + 16.0f,          y0 + kSubTabH * 0.5f, 3.8f, col_gold_bright);
-                    ui.diamond(tx + half_w - 16.0f, y0 + kSubTabH * 0.5f, 3.8f, col_gold_bright);
-                }
-            } else {
-                ui.rect(tx + 3.0f, y0, half_w - 6.0f, kSubTabH, pack_rgba(18, 14, 24, focused ? 115 : 75));
-                ui.rect(tx + 12.0f, y0 + kSubTabH - 1.0f, half_w - 24.0f, 1.0f, pack_rgba(140, 108, 56, 95));
-            }
-            uint32_t txt_c = active ? (focused ? col_gold_bright : col_gold_mid)
-                                    : (focused ? col_pewter : col_dim_txt);
-            ui.text_centered(labels[t], tx + half_w * 0.5f, y0 + 7.0f, 18.0f, txt_c);
+            ui.row_strip(kRightX0 + t * kRightW * 0.5f, kSubTabY0, kRightW * 0.5f, kSubTabH, kStripOpacity);
+            ui.label(labels[t], t ? 1000.0f : 657.0f, kSubTabY0 + kLabelDy, kLabelSx, kLabelSy, t == active ? col_lit : col_normal,
+                     0.5f, focused && t == active);
         }
-        ui.rect_feathered_h(kRightX0, y0 + kSubTabH + 4.0f, kRightW, 1.2f,
-                            pack_rgba(208, 168, 86, focused ? 165 : 95));
+        if (can_switch) {
+            ui.label("Q / LB", kRightX0 + 8.0f, kSubTabY0 + 4.0f, 0.3f, 0.34f, col_normal);
+            ui.label("E / RB", kRightX1 - 8.0f, kSubTabY0 + 4.0f, 0.3f, 0.34f, col_normal, 1.0f);
+        }
     };
 
     // ------------------------------------------------------------------------
-    // Helper lambda to draw a custom settings list (rows + scrollbar + toast + desc)
+    // 3. A settings list: rows, scrollbar, toast and help text
     // ------------------------------------------------------------------------
-    auto draw_custom_list = [&](int tab_idx, float list_y0, bool focused,
-                                const char* preview_l1, const char* preview_l2,
-                                const char* focused_hint) {
+    auto draw_list = [&](int tab_idx, bool focused, const char* tab_desc) {
         const TabDef& tab = kTabs[tab_idx];
         const int cur = std::clamp(g_cursor[tab_idx], 0, tab.count - 1);
         const int scr = std::clamp(g_scroll[tab_idx], 0, std::max(0, tab.count - kVisibleRows));
         const int vis = std::min(kVisibleRows, tab.count - scr);
 
         for (int i = 0; i < vis; ++i) {
-            int idx = scr + i;
-            const MenuItemDef& item = tab.items[idx];
-            bool sel = focused && (idx == cur);
-            float ry = list_y0 + i * kRowH;
+            const MenuItemDef& item = tab.items[scr + i];
+            const bool  sel = focused && scr + i == cur;
+            const float y   = kListY0 + i * kRowH;
+            ui.row_strip(kRightX0, y, 754.5f, kRowStripH, kStripOpacity);
+            ui.label(item.label, 475.0f, y + kLabelDy, kLabelSx, kLabelSy, col_normal, 0.0f, sel);
 
-            if (sel) {
-                ui.rect_grad_h(kRightX0, ry + 1.0f, kRightW, kRowH - 3.0f,
-                               pack_rgba(168, 120, 44, static_cast<uint8_t>(142.0f * pulse)),
-                               pack_rgba( 74,  28, 42, static_cast<uint8_t>(112.0f * pulse)));
-                ui.rect(kRightX0, ry + 1.0f, kRightW, 1.4f, col_gold_bright);
-                ui.rect(kRightX0, ry + kRowH - 3.4f, kRightW, 1.4f, col_gold_mid);
-                ui.diamond(kRightX0 + 13.0f, ry + kRowH * 0.5f - 1.0f, 4.5f, col_gold_bright);
+            const std::string val = item.get_value();
+            if (val == "On" || val == "Off") {
+                ui.label("On",  926.2f,  y + kLabelDy, kValueSx, kValueSy, col_normal, 0.5f);
+                ui.label("Off", 1008.7f, y + kLabelDy, kValueSx, kValueSy, col_normal, 0.5f);
+                if (val == "On") ui.gilt_plate(901.5f, y + 4.2f, 48.0f, 28.0f);
+                else             ui.gilt_plate(982.0f, y + 4.2f, 52.0f, 28.0f);
             } else {
-                uint8_t row_bg_a = focused ? ((i % 2 == 0) ? 72 : 52) : ((i % 2 == 0) ? 46 : 32);
-                ui.rect(kRightX0, ry + 1.0f, kRightW, kRowH - 3.0f, pack_rgba(16, 12, 22, row_bg_a));
-                ui.rect(kRightX0, ry + kRowH - 2.2f, kRightW, 1.0f, pack_rgba(140, 108, 56, focused ? 52 : 34));
+                ui.label(val.c_str(), 962.35f, y + kLabelDy, kValueSx, kValueSy, col_normal, 0.5f);
             }
-
-            uint32_t lbl_col = sel ? col_gold_bright : (focused ? col_ivory : col_ivory_soft);
-            ui.text(item.label, kRightX0 + 28.0f, ry + 10.0f, 19.5f, lbl_col);
-
-            std::string val = item.get_value();
-            uint32_t val_col = focused ? col_ivory : col_ivory_soft;
-            if (item.is_action) {
-                val = "[ " + val + " ]";
-                val_col = sel ? col_gold_bright : col_gold_mid;
-            } else {
-                if (val == "On") val_col = focused ? col_gold_bright : col_gold_mid;
-                else if (val == "Off" || val == "None") val_col = sel ? col_ivory : col_pewter;
-                else val_col = sel ? col_gold_bright : (focused ? col_ivory : col_ivory_soft);
-                if (sel) val = "<   " + val + "   >";
-            }
-            ui.text_right(val.c_str(), kRightX1 - 16.0f, ry + 10.0f, 19.5f, val_col);
         }
 
-        // Slim Native Gold Scrollbar when list exceeds 7 visible rows
-        if (tab.count > kVisibleRows) {
-            float sb_x = kRightX1 + 10.0f;
-            float sb_y = list_y0 + 2.0f;
-            float sb_h = kVisibleRows * kRowH - 6.0f;
-            ui.rect(sb_x, sb_y, 5.0f, sb_h, pack_rgba(32, 26, 40, focused ? 165 : 105));
-            ui.border(sb_x, sb_y, 5.0f, sb_h, 1.0f, col_gold_dim);
-            float thumb_h = std::max(28.0f, sb_h * (static_cast<float>(kVisibleRows) / static_cast<float>(tab.count)));
-            float max_scr = static_cast<float>(tab.count - kVisibleRows);
-            float thumb_y = sb_y + (sb_h - thumb_h) * (static_cast<float>(scr) / std::max(1.0f, max_scr));
-            ui.rect(sb_x + 1.0f, thumb_y, 3.0f, thumb_h, focused ? col_gold_bright : col_gold_mid);
+        if (tab.count > kVisibleRows && g_scrollbar_art) {
+            const float at = static_cast<float>(scr) / static_cast<float>(tab.count - kVisibleRows);
+            ui.atlas_quad(1206.53f, 71.99f, 32.94f, 53.3f, kCapAtlasX, kCapAtlasY, kCapW, kCapH);
+            ui.atlas_quad(1206.53f, 505.56f, 32.94f, -53.3f, kCapAtlasX, kCapAtlasY, kCapW, kCapH);
+            ui.atlas_quad(1204.55f, 82.42f, 36.9f, 412.56f, 0, 0, kTrackW, kTrackH);
+            ui.atlas_quad(1208.42f, 84.4f + 338.845f * at, 29.16f, 67.5f, 0, kThumbAtlasY, kThumbW, kThumbH);
         }
 
-        // Optional Toast Notification Banner
         if (g_toast_frames > 0 && !g_toast_text.empty()) {
-            float t_alpha = std::min(1.0f, static_cast<float>(g_toast_frames) / 25.0f);
-            uint8_t a8 = static_cast<uint8_t>(220.0f * t_alpha);
-            float ty = list_y0 + kVisibleRows * kRowH + 8.0f;
-            ui.rect_grad_h(kRightX0 + 80.0f, ty, kRightW - 160.0f, 28.0f,
-                           pack_rgba(116, 26, 50, a8), pack_rgba(146, 102, 34, a8));
-            ui.border(kRightX0 + 80.0f, ty, kRightW - 160.0f, 28.0f, 1.0f, pack_rgba(248, 220, 142, a8));
-            ui.text_centered(g_toast_text.c_str(), kRightX0 + kRightW * 0.5f, ty + 4.0f, 16.5f,
-                             pack_rgba(255, 242, 200, static_cast<uint8_t>(255.0f * t_alpha)));
+            const float fade = std::min(1.0f, static_cast<float>(g_toast_frames) / 25.0f);
+            ui.row_strip(kRightX0, 463.0f, 754.5f, kRowStripH, kStripOpacity * fade);
+            ui.label(g_toast_text.c_str(), 834.0f, 463.0f + kLabelDy, kLabelSx, kLabelSy, scale_alpha(col_lit, fade), 0.5f);
         }
 
-        // Bottom Description Band (y=558..618)
-        const float desc_x = 168.0f;
-        const float desc_w = 1020.0f;
-        if (focused) {
-            int lines = ui.text_wrapped(tab.items[cur].desc, desc_x, 558.0f, desc_w, 22.0f, 17.5f, col_ivory);
-            float hint_y = (lines > 1) ? 604.0f : 588.0f;
-            ui.text(focused_hint, desc_x, hint_y, 15.0f, col_gold_mid);
-        } else {
-            ui.text(preview_l1, desc_x, 560.0f, 17.5f, col_ivory);
-            ui.text(preview_l2, desc_x, 588.0f, 15.5f, col_gold_mid);
-        }
+        ui.description(focused ? tab.items[cur].desc : tab_desc);
     };
 
-    // ------------------------------------------------------------------------
-    // 2a. Native Controller Tab (cursor == 0):
-    //     Hosts "Controller" (native) + "Button Mapping"
-    // ------------------------------------------------------------------------
+    const bool editing = in_state2 && g_opt_in_custom_pane;
     if (ctrl_selected) {
-        // In the native panel's State 2 the bar takes no input, so only light it up while Button Mapping has focus
-        draw_two_subtabs(kHostSubTabY0, "Controller", "Button Mapping", g_host_subtab, in_state2 && g_host_subtab == 1);
-        if (g_host_subtab == 0) {
-            // The native Controller panel keeps LB/RB in State 2, so only advertise the switch in the left column
-            if (!in_state2)
-                ui.text_right("Q / E  or  LB / RB", kRightX1 - 6.0f, kHostSubTabY0 - 20.0f, 13.5f, col_dim_txt);
-            return;
-        }
-        draw_custom_list(
-            3, kHostListY0, in_state2 && g_opt_in_custom_pane,
-            "Choose what each controller button does. The Options menu always uses the default layout.",
-            "Press Enter / A to edit, or Q / E (LB / RB) to switch back to Controller.",
-            "Q / E or LB / RB: Controller     LEFT / RIGHT: Change     ENTER / A: Next");
-        return;
-    }
-
-    // ------------------------------------------------------------------------
-    // 2b. Native Graphics Tab (cursor == 5):
-    //    Hosts "Game Graphics" (native) + "Scarborough Fixes" (Graphics & Fixes)
-    // ------------------------------------------------------------------------
-    if (gfx_selected) {
-        draw_two_subtabs(kHostSubTabY0, "Game Graphics", "Scarborough Fixes", g_host_subtab, in_state2);
-        // Subtle Q/E / LB/RB badge on the right end of the bar when on native Game Graphics
-        if (g_host_subtab == 0) {
-            ui.text_right("Q / E  or  LB / RB", kRightX1 - 6.0f, kHostSubTabY0 - 20.0f, 13.5f,
-                          in_state2 ? col_gold_mid : col_dim_txt);
-            return;
-        }
-        // Scarborough Fixes sub-tab is active inside the native Graphics tab!
-        draw_custom_list(
-            0, kHostListY0, in_state2 && g_opt_in_custom_pane,
-            "Configure ultrawide aspect ratio, camera FOV, Vulkan V-Sync, and HUD visibility.",
-            "Press Enter / A to edit, or Q / E (LB / RB) to switch back to Game Graphics.",
-            "Q / E or LB / RB: Game Graphics     LEFT / RIGHT: Change     ENTER / A: Toggle");
-        return;
-    }
-
-    // ------------------------------------------------------------------------
-    // 3. Embedded Scarborough Tab (cursor == 6):
-    //    Hosts "Combat & Cheats" and "Player & Tools"
-    // ------------------------------------------------------------------------
-    if (scarb_selected) {
-        draw_two_subtabs(kScarbSubTabY0, "Combat & Cheats", "Player & Tools", g_scarb_subtab, scarb_active_s2);
-        int tab_idx = get_active_custom_tab_index(kScarboroughTabIndex);
-        draw_custom_list(
-            tab_idx, kScarbListY0, scarb_active_s2,
-            "Configure native BayoHook combat cheats, practice tools, game speed, 3rd accessory slot, and Halos.",
-            "Press Enter / A to edit, or Q / E (LB / RB) to switch between Combat & Cheats and Player & Tools.",
-            "Q / E or LB / RB: Switch Tab     LEFT / RIGHT: Change     ENTER / A: Toggle");
+        // The native Controller panel keeps LB/RB in State 2, so the switch is only offered in the left column there
+        draw_subtabs("Controller", "Button Mapping", g_host_subtab, editing, !in_state2 || editing);
+        if (g_host_subtab == 1)
+            draw_list(3, editing, "Choose what each controller button does. The Options menu always uses the default layout.");
+    } else if (gfx_selected) {
+        draw_subtabs("Game Graphics", "Scarborough Fixes", g_host_subtab, editing, true);
+        if (g_host_subtab == 1)
+            draw_list(0, editing, "Adjust the aspect ratio, camera, V-Sync, HUD and cutscene options.");
+    } else if (scarb_selected) {
+        draw_subtabs("Combat & Cheats", "Player & Tools", g_scarb_subtab, editing, true);
+        draw_list(get_active_custom_tab_index(kScarboroughTabIndex), editing,
+                  "Adjust cheats, practice tools, game speed, accessories and Halos.");
     }
 }
 

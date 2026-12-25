@@ -1,5 +1,8 @@
 <p align="center">
-  <img src="docs/images/scarborough-logo.svg" alt="Scarborough" width="720">
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/scarborough-logo-light.svg">
+    <img src="docs/images/scarborough-logo.svg" alt="Scarborough" width="720">
+  </picture>
 </p>
 
 # Scarborough
@@ -12,13 +15,14 @@ A native 64-bit **Linux & Windows** static recompilation of **Bayonetta 1 PC** (
 
 - **Native Vulkan 1.3 Renderer (`runtime/src/gfx/`)**
   - Translates D3D9 Shader Model 2.0/3.0 bytecode directly into SPIR-V via `shaderc` with persistent disk shader & pipeline caching.
+  - Compiles every shader in the background while the game starts (`VK_EXT_graphics_pipeline_library`), so new enemies and cutscenes don't hitch the first time they appear. Drivers without that extension compile on first use.
   - Dynamic rendering (`VK_KHR_dynamic_rendering`), slab-allocated device memory, deferred frame-serial resource deletion, and zero validation errors at native 4K (`3840x2160`, locked 60 FPS).
   - Fixes the cloth/wing skinning matrix array bug (`D3DXConstantTable::SetMatrixArray`).
 - **1:1 Native 64-bit Steamworks (`runtime/src/steam/steam_api.cpp`)**
   - Bridges Bayonetta's 32-bit `steam_api.dll` ABI directly to the host's native 64-bit Steam client (`~/.steam/sdk64/steamclient.so` on Linux, `steamclient64.dll` via Steam Registry on Windows) for AppID `460790` — achievements, stats, leaderboards, cloud saves, and real Steam callbacks work natively (with automatic offline fallback via `SCARBOROUGH_OFFLINE=1`).
 - **PC Port Fixes & Native BayoHook Submenu (`runtime/src/mods/mods.cpp`)**
-  - **Zero ImGui, zero launcher settings:** all graphics fixes and BayoHook features live in-game inside a native Bayonetta gothic-gold submenu (accessible from the native **Options** menu via `Tab` / `RB`, or anywhere via `F1` / `L3+R3`, complete with Bayonetta's own native UI sound effects).
-  - **Graphics & Fixes:** Scales Bayonetta's hardcoded 720p DoF/Bloom pyramid (`320x176` -> `32x16`) up to 4x native resolution, Shadow Filter sharpness, true Hor+ Ultrawide aspect ratio (applied at launch), Camera FOV, Disable Camera Roll (keeps the horizon level in Chapter 14's missile flight, for motion sickness), Vulkan Present / V-Sync mode (`Mailbox` / `FIFO` / `Immediate`), native Hide HUD (`GRAPHIC_NO_DISP_HUD`), Skip Intro Movies (on by default: the SEGA and PlatinumGames logos and the opening movie), Disable Gradient (BayoHook's: no colour gradient over the 3D scene), and 60 FPS Cutscenes (BayoHook's). Shadow quality and SSAO use the game's own Graphics options.
+  - **Zero ImGui, zero launcher settings:** all graphics fixes and BayoHook features live in-game inside a native Bayonetta submenu, drawn with the game's own lettering and scrollbar art read from your `data` folder (accessible from the native **Options** menu via `Tab` / `RB`, or anywhere via `F1` / `L3+R3`, complete with Bayonetta's own native UI sound effects).
+  - **Graphics & Fixes:** Scales Bayonetta's hardcoded 720p DoF/Bloom pyramid (`320x176` -> `32x16`) up to 4x native resolution, Shadow Filter sharpness, true Hor+ Ultrawide aspect ratio with an unstretched HUD and menus (applied at launch), Camera FOV, Disable Camera Roll (keeps the horizon level in Chapter 14's missile flight, for motion sickness), Vulkan Present / V-Sync mode (`Mailbox` / `FIFO` / `Immediate`), native Hide HUD (`GRAPHIC_NO_DISP_HUD`), Skip Intro Movies (on by default: the SEGA and PlatinumGames logos and the opening movie), Disable Gradient (BayoHook's: no colour gradient over the 3D scene), and 60 FPS Cutscenes (BayoHook's). Shadow quality and SSAO use the game's own Graphics options.
   - **Combat & Cheats (Native BayoHook):** God Mode, Infinite Magic, Game Speed (Turbo / Slow-Mo `0.25x`–`2.00x`), 1 HP Challenge, One-Hit Kill, Enemies Don't Die, Deal No Damage (via virtual `Behavior::TakeDamage` hook), Easier Mashing (BayoHook's), and Quick Time Events (Easier by default: an early press on a cutscene button prompt still counts; Automatic: prompts and mashing are done for you; Original).
   - **Freeze Frame hotkeys:** `F9` freezes the game (gameplay and cutscenes) with no pause menu and no HUD for clean screenshots, press it again to resume. Audio stops with the picture, so cutscene voices stay in sync. While frozen, `F10` runs one frame (hold it to keep stepping).
   - **Player & Tools:** 3rd Accessory Slot, D-Pad Weapon Sets (store weapon pairs on the D-Pad and load them into your other set mid-fight), Difficulty Override, Refill HP & Magic, and Halo grants. Camera speed uses the game's own Camera option.
@@ -111,11 +115,14 @@ Environment variables:
 ## Design
 
 - **Launcher mockups:** [`docs/design/launcher-mockups.html`](docs/design/launcher-mockups.html) shows the title, first run, build and reference visual tokens.
-- **Logo:** [`docs/images/scarborough-logo.svg`](docs/images/scarborough-logo.svg) (lettering converted to outlines) and a 1520×600 PNG.
-- **Program icon:** the sigil, as [`assets/icon.svg`](assets/icon.svg). [`assets/icon-small.svg`](assets/icon-small.svg) is a simplified version for 32 px and below. Both are rendered to PNG in [`assets/icon/`](assets/icon) at 16 to 1024 px, and to [`launcher/win32/scarborough.ico`](launcher/win32/scarborough.ico) at 16, 24, 32, 48, 64, 128 and 256 px.
-- **Launcher images:** `launcher/ui/img/icon.png` (512 px) and `launcher/ui/img/logo.png`.
+- **Logo:** [`docs/images/scarborough-logo.svg`](docs/images/scarborough-logo.svg) for dark backgrounds, with a 1600 px wide PNG, plus [light](docs/images/scarborough-logo-light.svg), [white](docs/images/scarborough-logo-white.svg) and [black](docs/images/scarborough-logo-black.svg) versions. The word sits above a sprig of parsley, sage, rosemary and thyme. The letters are outlines based on Berkshire Swash (SIL Open Font License), so no font is needed.
+- **Program icon:** a butterfly wing whose eyespot is a crescent moon, as [`assets/icon.svg`](assets/icon.svg). [`assets/icon-small.svg`](assets/icon-small.svg) is a simpler version for 48 px and below. Both are rendered to PNG in [`assets/icon/`](assets/icon) at 16 to 1024 px, and to [`launcher/win32/scarborough.ico`](launcher/win32/scarborough.ico) at 16, 24, 32, 48, 64, 128 and 256 px.
+- **Ornate icon:** [`docs/images/scarborough-icon-ornate.svg`](docs/images/scarborough-icon-ornate.svg), a moon dial with runes and scrollwork. Click the icon on the launcher's title screen, or press I, to use it for the launcher's window. The choice is kept as `icon` in `launcher.ini`. The program file keeps the icon above.
+- **Drawing scripts:** [`tools/logo/logo.py`](tools/logo/logo.py), [`tools/logo/icon.py`](tools/logo/icon.py) and [`tools/logo/ornate.py`](tools/logo/ornate.py) write every logo and icon file listed here.
+- **Animated versions:** the logo for [dark](docs/images/scarborough-logo-animated.svg) and [light](docs/images/scarborough-logo-animated-light.svg) backgrounds, and the [icon](docs/images/scarborough-icon-animated.svg). They loop every 9 seconds, and stay still for people who have reduced motion turned on.
+- **Launcher images:** `launcher/ui/img/icon.png` (512 px), `launcher/ui/img/icon-128.png`, the same for `icon-ornate` (its 128 px one is a simpler drawing), `launcher/ui/img/logo.png` and `launcher/ui/img/logo-intro.png`, the parts the title uses to draw the logo once at start-up.
 
-The logo, sigil and icon are original artwork made for this project. They use no official logos, emblems or game assets, and the sigil's runes are an invented alphabet.
+The logo and icon are original artwork made for this project. They use no official logos, emblems or game assets.
 
 ## License
 
