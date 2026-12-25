@@ -453,6 +453,44 @@ void register_iat_shims() {
     std::fprintf(stderr, "[scarborough] IAT bound: %zu / %zu (%zu missing)\n", bound, count, missing);
 }
 
+#ifndef _WIN32
+// Case-insensitive component-by-component lookup; components that match nothing are kept as they are.
+static std::filesystem::path resolve_case_insensitive(const std::filesystem::path& path) {
+    namespace fs = std::filesystem;
+    fs::path cur = path.is_absolute() ? fs::path("/") : fs::path(g_config.game_dir);
+    bool first = true;
+    for (const auto& part : path) {
+        if (first && part == "/") {
+            first = false;
+            continue;
+        }
+        first = false;
+        fs::path next = cur / part;
+        if (fs::exists(next)) {
+            cur = next;
+            continue;
+        }
+        // Scan directory for case-insensitive match
+        std::string target_l = to_lower_str(part.string().c_str());
+        bool matched = false;
+        std::error_code ec;
+        if (fs::is_directory(cur, ec)) {
+            for (const auto& entry : fs::directory_iterator(cur, ec)) {
+                if (to_lower_str(entry.path().filename().string().c_str()) == target_l) {
+                    cur = entry.path();
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if (!matched) {
+            cur = next;
+        }
+    }
+    return cur;
+}
+#endif
+
 std::string translate_guest_path(const std::string& win_path) {
     namespace fs = std::filesystem;
     std::string p = win_path;
@@ -487,7 +525,7 @@ std::string translate_guest_path(const std::string& win_path) {
     }
 
     // If relative path, resolve relative to game_dir (and fallback to game_dir/data)
-    fs::path candidate;
+    fs::path candidate, data_cand;
     if (!p.empty() && p[0] == '/') {
         candidate = p;
     } else {
@@ -495,7 +533,7 @@ std::string translate_guest_path(const std::string& win_path) {
         if (p.rfind("./", 0) == 0) p = p.substr(2);
         candidate = fs::path(g_config.game_dir) / p;
         if (!fs::exists(candidate)) {
-            fs::path data_cand = fs::path(g_config.game_dir) / "data" / p;
+            data_cand = fs::path(g_config.game_dir) / "data" / p;
             if (fs::exists(data_cand)) {
                 return data_cand.string();
             }
@@ -506,38 +544,13 @@ std::string translate_guest_path(const std::string& win_path) {
         return candidate.string();
     }
 
-    // Case-insensitive component-by-component lookup
-    fs::path cur = candidate.is_absolute() ? fs::path("/") : fs::path(g_config.game_dir);
-    bool first = true;
-    for (const auto& part : candidate) {
-        if (first && part == "/") {
-            first = false;
-            continue;
-        }
-        first = false;
-        fs::path next = cur / part;
-        if (fs::exists(next)) {
-            cur = next;
-            continue;
-        }
-        // Scan directory for case-insensitive match
-        std::string target_l = to_lower_str(part.string().c_str());
-        bool matched = false;
-        std::error_code ec;
-        if (fs::is_directory(cur, ec)) {
-            for (const auto& entry : fs::directory_iterator(cur, ec)) {
-                if (to_lower_str(entry.path().filename().string().c_str()) == target_l) {
-                    cur = entry.path();
-                    matched = true;
-                    break;
-                }
-            }
-        }
-        if (!matched) {
-            cur = next;
-        }
+    const fs::path found = resolve_case_insensitive(candidate);
+    if (!data_cand.empty() && !fs::exists(found)) {
+        // The game asks for "movie\\ev21.sfd" and the Steam files have data/movie/EV21.sfd
+        const fs::path in_data = resolve_case_insensitive(data_cand);
+        if (fs::exists(in_data)) return in_data.string();
     }
-    return cur.string();
+    return found.string();
 #endif
 }
 
