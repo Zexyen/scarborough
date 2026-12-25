@@ -335,6 +335,21 @@ static void layout_stage_access(VkImageLayout layout, VkPipelineStageFlags2& sta
     }
 }
 
+// 16-bit Colour Depth: render targets the game made as 8-bit BGRA hold 16-bit RGBA, the CPU side stays 8-bit
+static void rgba16_to_bgra8(const uint8_t* src, uint8_t* dst, size_t n) {
+    const uint16_t* p = reinterpret_cast<const uint16_t*>(src);
+    for (size_t i = 0; i < n; ++i)
+        for (int c = 0; c < 4; ++c)
+            dst[i * 4 + (c < 3 ? 2 - c : 3)] = static_cast<uint8_t>((p[i * 4 + c] + 128u) / 257u);
+}
+
+static void bgra8_to_rgba16(const uint8_t* src, uint8_t* dst, size_t n) {
+    uint16_t* p = reinterpret_cast<uint16_t*>(dst);
+    for (size_t i = 0; i < n; ++i)
+        for (int c = 0; c < 4; ++c)
+            p[i * 4 + c] = static_cast<uint16_t>(src[i * 4 + (c < 3 ? 2 - c : 3)] * 257u);
+}
+
 // ---------------- Sub-Allocating Vulkan Memory Slab Allocator ----------------
 
 struct SlabAlloc {
@@ -816,6 +831,8 @@ struct D3D9Device {
     // Swapchain
     VkSwapchainKHR           swapchain = VK_NULL_HANDLE;
     VkFormat                 swapchain_fmt = VK_FORMAT_B8G8R8A8_UNORM;
+    std::vector<VkImageView> swapchain_views;
+    bool                     color16 = false; // Colour Depth setting, read once at start
     VkExtent2D               swapchain_extent{ 1280, 720 };
     std::vector<VkImage>     swapchain_images;
     std::vector<VkSemaphore> swapchain_render_finished;
@@ -859,6 +876,7 @@ struct D3D9Device {
     VkDescriptorSetLayout       ui_desc_layout = VK_NULL_HANDLE;
     VkDescriptorPool            ui_desc_pool = VK_NULL_HANDLE;
     VkDescriptorSet             ui_desc_set = VK_NULL_HANDLE;
+    VkDescriptorSet             ui_picture_sets[MAX_FRAMES]{}; // the finished picture, for draw_dithered_picture
     VkPipelineLayout            ui_pipe_layout = VK_NULL_HANDLE;
     VkShaderModule              ui_vs_mod = VK_NULL_HANDLE;
     VkShaderModule              ui_fs_mod = VK_NULL_HANDLE;
@@ -1381,6 +1399,7 @@ struct D3D9Device {
             std::fprintf(stderr, "[scarborough VK] vkCreateSwapchainKHR failed!\n");
             return false;
         }
+        for (auto view : swapchain_views) vkDestroyImageView(device, view, nullptr);
         if (old_sc) vkDestroySwapchainKHR(device, old_sc, nullptr);
         swapchain = new_sc;
         swapchain_fmt = chosen.format;
@@ -1390,6 +1409,16 @@ struct D3D9Device {
         vkGetSwapchainImagesKHR(device, swapchain, &sc_cnt, nullptr);
         swapchain_images.resize(sc_cnt);
         vkGetSwapchainImagesKHR(device, swapchain, &sc_cnt, swapchain_images.data());
+
+        swapchain_views.assign(sc_cnt, VK_NULL_HANDLE);
+        for (uint32_t i = 0; i < sc_cnt; ++i) {
+            VkImageViewCreateInfo vi{}; vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            vi.image = swapchain_images[i];
+            vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            vi.format = swapchain_fmt;
+            vi.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+            vkCreateImageView(device, &vi, nullptr, &swapchain_views[i]);
+        }
 
         for (auto sem : swapchain_render_finished) vkDestroySemaphore(device, sem, nullptr);
         swapchain_render_finished.resize(sc_cnt);
@@ -1433,6 +1462,7 @@ struct D3D9Device {
         VkFormatInfo fi = d3dfmt_to_vk(d3d_fmt, depth_stencil_fmt);
         bool is_depth = want_ds || fi.is_depth;
         VkFormat vk_fmt = is_depth ? depth_stencil_fmt : fi.vk_fmt;
+        if (color16 && want_rt && !is_depth && (d3d_fmt == 21 || d3d_fmt == 22)) vk_fmt = VK_FORMAT_R16G16B16A16_UNORM;
 
         uint32_t max_mips = 1;
         uint32_t dim = std::max(w, h);
@@ -1586,6 +1616,7 @@ struct D3D9Device {
         VkAccessFlags2 sa = 0, da = 0;
         layout_stage_access(old_l, ss, sa);
         layout_stage_access(new_l, ds, da);
+        if (old_l == VK_IMAGE_LAYOUT_UNDEFINED) ss = ds; // a just acquired swapchain image: wait for its semaphore
         VkImageMemoryBarrier2 b{}; b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
         b.srcStageMask = ss; b.srcAccessMask = sa;
         b.dstStageMask = ds; b.dstAccessMask = da;
@@ -1886,6 +1917,15 @@ struct D3D9Device {
             }
         }
 
+        if (mods_get_settings().color_16bit) {
+            VkFormatFeatureFlags need = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+                                        VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
+            VkFormatProperties fp{};
+            vkGetPhysicalDeviceFormatProperties(phys_dev, VK_FORMAT_R16G16B16A16_UNORM, &fp);
+            color16 = (fp.optimalTilingFeatures & need) == need;
+            std::fprintf(stderr, "[scarborough VK] Colour depth: %s\n", color16 ? "16-bit" : "8-bit (this GPU cannot do 16-bit)");
+        }
+
         uint32_t ubo_align = static_cast<uint32_t>(std::max<VkDeviceSize>(phys_props.limits.minUniformBufferOffsetAlignment, 256));
         ubo_slot_stride = static_cast<uint32_t>(align_up(sizeof(ShaderConstBlock), ubo_align));
 
@@ -2071,12 +2111,17 @@ struct D3D9Device {
                     if (!m.dirty || m.bytes.empty()) continue;
                     uint32_t lw = std::max(1u, t->img.width >> lvl);
                     uint32_t lh = std::max(1u, t->img.height >> lvl);
-                    VkDeviceSize dst_bytes = (fi.expand != UploadExpand::None)
+                    bool to16 = t->img.vk_fmt == VK_FORMAT_R16G16B16A16_UNORM && fi.vk_fmt != t->img.vk_fmt;
+                    size_t texels = std::min<size_t>(static_cast<size_t>(lw) * lh, m.bytes.size() / 4u);
+                    VkDeviceSize dst_bytes = to16 ? static_cast<VkDeviceSize>(lw) * lh * 8u
+                                             : (fi.expand != UploadExpand::None)
                                              ? static_cast<VkDeviceSize>(lw) * lh * 4u
                                              : static_cast<VkDeviceSize>(m.bytes.size());
                     auto sl = alloc_staging(dst_bytes, 16);
                     if (sl.ptr) {
-                        if (fi.expand != UploadExpand::None) {
+                        if (to16) {
+                            bgra8_to_rgba16(m.bytes.data(), sl.ptr, texels);
+                        } else if (fi.expand != UploadExpand::None) {
                             expand_upload_pixels(fi.expand, m.bytes.data(), sl.ptr, lw, lh);
                         } else {
                             std::memcpy(sl.ptr, m.bytes.data(), m.bytes.size());
@@ -3100,7 +3145,8 @@ struct D3D9Device {
     void dump_backbuffer_ppm(VkImageRec* bb_rec) {
         if (!bb_rec || !bb_rec->image) return;
         uint32_t w = bb_rec->width, h = bb_rec->height;
-        VkDeviceSize sz = static_cast<VkDeviceSize>(w) * h * 4u;
+        bool deep = bb_rec->vk_fmt == VK_FORMAT_R16G16B16A16_UNORM;
+        VkDeviceSize sz = static_cast<VkDeviceSize>(w) * h * (deep ? 8u : 4u);
         VkBuffer read_buf = VK_NULL_HANDLE;
         SlabAlloc read_alloc{};
         if (!create_buffer(sz, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -3138,7 +3184,12 @@ struct D3D9Device {
 
         if (read_alloc.mapped) {
             std::vector<uint8_t> rgb(static_cast<size_t>(w) * h * 3u);
-            const uint8_t* bgra = read_alloc.mapped;
+            std::vector<uint8_t> conv;
+            if (deep) {
+                conv.resize(static_cast<size_t>(w) * h * 4u);
+                rgba16_to_bgra8(read_alloc.mapped, conv.data(), static_cast<size_t>(w) * h);
+            }
+            const uint8_t* bgra = deep ? conv.data() : read_alloc.mapped;
             for (size_t p = 0; p < static_cast<size_t>(w) * h; ++p) {
                 rgb[p * 3 + 0] = bgra[p * 4 + 2]; // R
                 rgb[p * 3 + 1] = bgra[p * 4 + 1]; // G
@@ -3267,9 +3318,9 @@ struct D3D9Device {
             dlci.pBindings = &b0;
             vkCreateDescriptorSetLayout(device, &dlci, nullptr, &ui_desc_layout);
 
-            VkDescriptorPoolSize ps{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1 };
+            VkDescriptorPoolSize ps{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1 + MAX_FRAMES };
             VkDescriptorPoolCreateInfo dpci{}; dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-            dpci.maxSets = 1;
+            dpci.maxSets = 1 + MAX_FRAMES;
             dpci.poolSizeCount = 1;
             dpci.pPoolSizes = &ps;
             vkCreateDescriptorPool(device, &dpci, nullptr, &ui_desc_pool);
@@ -3279,6 +3330,7 @@ struct D3D9Device {
             dsai.descriptorSetCount = 1;
             dsai.pSetLayouts = &ui_desc_layout;
             vkAllocateDescriptorSets(device, &dsai, &ui_desc_set);
+            for (auto& set : ui_picture_sets) vkAllocateDescriptorSets(device, &dsai, &set);
 
             VkDescriptorImageInfo dii{ ui_font_sampler, ui_font_img.sample_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
             VkWriteDescriptorSet wds{}; wds.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -3319,7 +3371,13 @@ layout(location = 1) in vec4 v_col;
 layout(location = 2) flat in uint v_tex;
 layout(location = 0) out vec4 out_col;
 void main() {
-    // Premultiplied alpha: bit 0 = textured, bit 1 = additive
+    // Premultiplied alpha: bit 0 = textured, bit 1 = additive, bit 2 = the finished 16-bit picture, dithered to 8 bits
+    if ((v_tex & 4u) != 0u) {
+        // Noise of half an 8-bit step either way, so exact 8-bit colours come out unchanged
+        float n = fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715))));
+        out_col = vec4(texture(u_font, v_uv).rgb + (n - 0.5) / 255.0, 1.0);
+        return;
+    }
     vec4 t = (v_tex & 1u) != 0u ? texture(u_font, v_uv) : vec4(1.0);
     out_col = vec4(t.rgb * v_col.rgb, (v_tex & 2u) != 0u ? 0.0 : t.a) * v_col.a;
 }
@@ -3438,42 +3496,84 @@ void main() {
         return true;
     }
 
-    void render_native_ui_overlay(VkCommandBuffer cmd, VkImageRec& target) {
-        if (ui_verts_scratch.empty() || !target.image || !target.can_color_attach) return;
-        if (!ensure_native_ui_vk(cmd, target.vk_fmt)) return;
-
+    // Draws ui_verts_scratch: the first picture_verts with picture_set, the rest with the menu atlas.
+    // The target must be in COLOR_ATTACHMENT_OPTIMAL and ensure_native_ui_vk done for its format.
+    bool draw_ui_verts(VkCommandBuffer cmd, VkImageView view, uint32_t w, uint32_t h,
+                       VkDescriptorSet picture_set = VK_NULL_HANDLE, uint32_t picture_verts = 0) {
         size_t bytes = ui_verts_scratch.size() * sizeof(NativeUiVertex);
         auto sl = alloc_staging(bytes, 16);
-        if (!sl.ptr) return;
+        if (!sl.ptr) return false;
         std::memcpy(sl.ptr, ui_verts_scratch.data(), bytes);
 
-        transition_image(cmd, target, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         VkRenderingAttachmentInfo att{}; att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-        att.imageView = get_attach_view(target, 0, 0);
+        att.imageView = view;
         att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
         att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
         att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
 
         VkRenderingInfo ri{}; ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
-        ri.renderArea = { { 0, 0 }, { target.width, target.height } };
+        ri.renderArea = { { 0, 0 }, { w, h } };
         ri.layerCount = 1;
         ri.colorAttachmentCount = 1;
         ri.pColorAttachments = &att;
 
         vkCmdBeginRendering(cmd, &ri);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ui_pipeline);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ui_pipe_layout, 0, 1, &ui_desc_set, 0, nullptr);
         vkCmdBindVertexBuffers(cmd, 0, 1, &sl.buf, &sl.offset);
 
-        VkViewport vp{ 0.0f, 0.0f, static_cast<float>(target.width), static_cast<float>(target.height), 0.0f, 1.0f };
-        VkRect2D sc{ { 0, 0 }, { target.width, target.height } };
+        VkViewport vp{ 0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h), 0.0f, 1.0f };
+        VkRect2D sc{ { 0, 0 }, { w, h } };
         vkCmdSetViewport(cmd, 0, 1, &vp);
         vkCmdSetScissor(cmd, 0, 1, &sc);
-        vkCmdDraw(cmd, static_cast<uint32_t>(ui_verts_scratch.size()), 1, 0, 0);
+        const uint32_t total = static_cast<uint32_t>(ui_verts_scratch.size());
+        if (picture_verts) {
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ui_pipe_layout, 0, 1, &picture_set, 0, nullptr);
+            vkCmdDraw(cmd, picture_verts, 1, 0, 0);
+        }
+        if (total > picture_verts) {
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ui_pipe_layout, 0, 1, &ui_desc_set, 0, nullptr);
+            vkCmdDraw(cmd, total - picture_verts, 1, picture_verts, 0);
+        }
         vkCmdEndRendering(cmd);
 
         bound_pipeline = VK_NULL_HANDLE;
         bound_desc_set = VK_NULL_HANDLE;
+        return true;
+    }
+
+    void render_native_ui_overlay(VkCommandBuffer cmd, VkImageRec& target) {
+        if (ui_verts_scratch.empty() || !target.image || !target.can_color_attach) return;
+        if (!ensure_native_ui_vk(cmd, target.vk_fmt)) return;
+        transition_image(cmd, target, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        draw_ui_verts(cmd, get_attach_view(target, 0, 0), target.width, target.height);
+    }
+
+    // 16-bit Colour Depth: puts the picture and the menu over it on the swapchain image, dithered down to its 8 bits.
+    // False when nothing was drawn, so the caller can blit instead.
+    bool draw_dithered_picture(VkCommandBuffer cmd, VkImageRec& picture, uint32_t img_idx) {
+        if (!swapchain_views[img_idx] || !ensure_native_ui_vk(cmd, swapchain_fmt)) return false;
+        VkDescriptorSet set = ui_picture_sets[frame_idx]; // free: ensure_recording waited for this slot
+        VkDescriptorImageInfo dii{ ui_font_sampler, picture.sample_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+        VkWriteDescriptorSet wds{}; wds.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        wds.dstSet = set;
+        wds.descriptorCount = 1;
+        wds.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        wds.pImageInfo = &dii;
+        vkUpdateDescriptorSets(device, 1, &wds, 0, nullptr);
+
+        // One triangle over the whole screen
+        const NativeUiVertex full[3] = { { -1, -1, 0, 0, 0xffffffffu, kUiDither },
+                                         {  3, -1, 2, 0, 0xffffffffu, kUiDither },
+                                         { -1,  3, 0, 2, 0xffffffffu, kUiDither } };
+        ui_verts_scratch.insert(ui_verts_scratch.begin(), std::begin(full), std::end(full));
+        transition_image(cmd, picture, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        transition_raw_image(cmd, swapchain_images[img_idx], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        if (!draw_ui_verts(cmd, swapchain_views[img_idx], swapchain_extent.width, swapchain_extent.height, set, 3)) {
+            ui_verts_scratch.erase(ui_verts_scratch.begin(), ui_verts_scratch.begin() + 3);
+            return false;
+        }
+        transition_raw_image(cmd, swapchain_images[img_idx], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+        return true;
     }
 
     void present_frame(CpuCtx* ctx) {
@@ -3544,23 +3644,23 @@ void main() {
         if (bb_rec && bb_rec->image && bb_rec->cur_layout != VK_IMAGE_LAYOUT_UNDEFINED) {
             // Composite embedded Scarborough Options tab onto the backbuffer
             mods_build_ui_vertices(bb_rec->width, bb_rec->height, ui_verts_scratch);
-            if (!ui_verts_scratch.empty()) {
+            if (!color16 || !draw_dithered_picture(cmd, *bb_rec, img_idx)) {
                 render_native_ui_overlay(cmd, *bb_rec);
+
+                transition_image(cmd, *bb_rec, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                transition_raw_image(cmd, sc_img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+
+                VkImageBlit blit{};
+                blit.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+                blit.srcOffsets[0] = { 0, 0, 0 };
+                blit.srcOffsets[1] = { static_cast<int32_t>(bb_rec->width), static_cast<int32_t>(bb_rec->height), 1 };
+                blit.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+                blit.dstOffsets[0] = { 0, 0, 0 };
+                blit.dstOffsets[1] = { static_cast<int32_t>(swapchain_extent.width), static_cast<int32_t>(swapchain_extent.height), 1 };
+                vkCmdBlitImage(cmd, bb_rec->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               sc_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+                transition_raw_image(cmd, sc_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
             }
-
-            transition_image(cmd, *bb_rec, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-            transition_raw_image(cmd, sc_img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-
-            VkImageBlit blit{};
-            blit.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
-            blit.srcOffsets[0] = { 0, 0, 0 };
-            blit.srcOffsets[1] = { static_cast<int32_t>(bb_rec->width), static_cast<int32_t>(bb_rec->height), 1 };
-            blit.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
-            blit.dstOffsets[0] = { 0, 0, 0 };
-            blit.dstOffsets[1] = { static_cast<int32_t>(swapchain_extent.width), static_cast<int32_t>(swapchain_extent.height), 1 };
-            vkCmdBlitImage(cmd, bb_rec->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                           sc_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
-            transition_raw_image(cmd, sc_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
         } else {
             transition_raw_image(cmd, sc_img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
             VkClearColorValue black{};
@@ -3574,7 +3674,7 @@ void main() {
         f.recording = false;
 
         VkSemaphore render_done = swapchain_render_finished[img_idx];
-        VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
         VkSubmitInfo si{}; si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         si.waitSemaphoreCount = 1;
         si.pWaitSemaphores = &f.image_available;
@@ -4393,6 +4493,7 @@ void dev_GetRenderTargetData(CpuCtx* ctx) {
         VkImageRec* rec = dev->get_surface_image(src);
         uint32_t w = rec ? std::max(1u, rec->width >> src->level) : 0;
         uint32_t h = rec ? std::max(1u, rec->height >> src->level) : 0;
+        const uint32_t bpp = rec && rec->vk_fmt == VK_FORMAT_R16G16B16A16_UNORM ? 8u : 4u;
         ensure_surface_sysmem(ctx, dst);
         if (rec && rec->image && !rec->is_depth && rec->samples == VK_SAMPLE_COUNT_1_BIT &&
             w == dst->width && h == dst->height && dst->sysmem_va) {
@@ -4403,9 +4504,12 @@ void dev_GetRenderTargetData(CpuCtx* ctx) {
             });
             if (it != rbs.end() && it->alloc.mapped) {
                 uint32_t pitch = dst->pitch ? dst->pitch : w * 4u;
-                for (uint32_t y = 0; y < h; ++y)
-                    std::memcpy(ctx->mem + dst->sysmem_va + y * pitch,
-                                it->alloc.mapped + static_cast<size_t>(y) * w * 4u, w * 4u);
+                for (uint32_t y = 0; y < h; ++y) {
+                    uint8_t* row = ctx->mem + dst->sysmem_va + y * pitch;
+                    const uint8_t* from = it->alloc.mapped + static_cast<size_t>(y) * w * bpp;
+                    if (bpp == 8u) rgba16_to_bgra8(from, row, w);
+                    else std::memcpy(row, from, w * 4u);
+                }
             } else if (it == rbs.end()) {
                 if (rbs.size() >= 8) { // sources that are gone (a new room, a new resolution)
                     dev->enqueue_destroy_buffer(rbs.front().buf, rbs.front().alloc);
@@ -4413,7 +4517,7 @@ void dev_GetRenderTargetData(CpuCtx* ctx) {
                 }
                 FrameData::Readback rb{ rec->image, src->level, w, h };
                 it = rbs.end();
-                if (dev->create_buffer(static_cast<VkDeviceSize>(w) * h * 4u, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                if (dev->create_buffer(static_cast<VkDeviceSize>(w) * h * bpp, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                                        rb.buf, rb.alloc)) {
                     rbs.push_back(rb);
