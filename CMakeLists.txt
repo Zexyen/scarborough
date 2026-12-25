@@ -135,6 +135,7 @@ set(SCARBOROUGH_RUNTIME_SOURCES
     runtime/src/gfx/shader_sm3.cpp
     runtime/src/gfx/d3dx9.cpp
     runtime/src/gfx/d3d9.cpp
+    runtime/src/mods/game_assets.cpp
     runtime/src/mods/mods.cpp
 )
 
@@ -148,7 +149,6 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/generated/sources.cmake" OR SCARBOROUGH_C
         ${SCARBOROUGH_SDL3_TARGET}
         ${SCARBOROUGH_VULKAN_TARGET}
         ${SCARBOROUGH_SHADERC_TARGET}
-        ${SCARBOROUGH_FREETYPE_TARGET}
         ${SCARBOROUGH_PLATFORM_LIBS}
         Threads::Threads
     )
