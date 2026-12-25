@@ -97,6 +97,10 @@ bool mods_is_frame_held();
 // Settings access & queries for d3d9.cpp / input.cpp
 const ScarboroughSettings& mods_get_settings();
 void mods_note_game_aspect(bool preserve); // PreserveAspect value the game just read (registry shim)
+// The game lays its 2D UI out for 1280x720 and stretches that over the whole screen. This is the horizontal scale about
+// the screen centre that gives it its 16:9 shape back: 1 on a 16:9 or narrower picture, 0.75 at 2560x1080.
+float mods_ui_squeeze();
+bool  mods_is_drawing_ui_sprite(); // the current draw comes from the game's 2D sprite list
 uint32_t mods_get_effective_dof_scale(uint32_t fb_h);
 uint32_t mods_get_effective_shadow_blur_scale();
 bool     mods_is_dof_disabled();

@@ -913,6 +913,7 @@ struct D3D9Device {
     ShaderConstBlock ps_consts{};
     bool vs_consts_dirty = true;
     bool ps_consts_dirty = true;
+    float    vs_ui_scale = 1.0f; // horizontal scale of the last pushed 2D sprite projection (ui_sprite_scale)
     uint64_t vs_quad_hp_vp = 0; // viewport the last pushed fullscreen quad half-pixel offset was scaled for, 0 if not scaled
     bool ps_taps_fixed = false; // whether the pixel shader constants last pushed carry the 720p-equivalent c194
 
@@ -2618,6 +2619,27 @@ struct D3D9Device {
 
     // ---- Draw Preparation & State Sync (caller holds cmd_mtx) ----
 
+    // Horizontal scale about the screen centre for a draw of the game's 2D sprite list, so the UI keeps its 16:9 shape on
+    // a wider picture. A single quad that covers the 1280 units (a fade, a menu background) shrinks no further than to
+    // the screen's edges.
+    float ui_sprite_scale(CpuCtx* ctx, uint32_t pcnt) {
+        const float* vp = &vs_consts.c[8 * 4]; // clip x = x / 640 - 1
+        if (!mods_is_drawing_ui_sprite() || vp_w != static_cast<int32_t>(width) || vp_h != static_cast<int32_t>(height) ||
+            std::fabs(vp[0] - 1.0f / 640.0f) > 1e-5f || std::fabs(vp[3] + 1.0f) > 1e-5f) return 1.0f;
+        const float squeeze = mods_ui_squeeze();
+        auto* vb = stream_vb_va[0] ? com_get<D3D9Buffer>(ctx, stream_vb_va[0]) : nullptr;
+        if (squeeze == 1.0f || pcnt != 2 || !vb || !vb->guest_mem_va || stream_off[0] + 3u * stream_stride[0] + 4u > vb->length) return squeeze;
+        float lo = 640.0f, hi = 640.0f;
+        for (uint32_t i = 0; i < 4; ++i) {
+            float x;
+            std::memcpy(&x, ctx->mem + vb->guest_mem_va + stream_off[0] + i * stream_stride[0], 4);
+            lo = std::min(lo, x);
+            hi = std::max(hi, x);
+        }
+        if (lo > 0.5f || hi < 1279.5f) return squeeze;
+        return std::clamp(640.0f / std::min(640.0f - lo, hi - 640.0f), squeeze, 1.0f);
+    }
+
     bool prepare_draw(CpuCtx* ctx, uint32_t pt, uint32_t pcnt, uint32_t& out_vcnt,
                       VkBuffer up_vb = VK_NULL_HANDLE, VkDeviceSize up_vb_off = 0, uint32_t up_stride = 0,
                       D3D9Buffer* ib_to_ensure = nullptr) {
@@ -2760,8 +2782,13 @@ struct D3D9Device {
             std::fabs(vs_w[0] - 1280.0f) < 1e-3f && std::fabs(vs_w[3] + 0.5f) < 1e-5f &&
             std::fabs(vs_w[5] - 720.0f)  < 1e-3f && std::fabs(vs_w[7] + 0.5f) < 1e-5f;
         const uint64_t quad_vp = fix_quad_hp ? (static_cast<uint64_t>(vp_w) << 32 | static_cast<uint32_t>(vp_h)) : 0;
-        if (vs_consts_dirty || !f.ubo_vs_pushed || quad_vp != vs_quad_hp_vp) {
+        const float ui_scale = ui_sprite_scale(ctx, pcnt);
+        if (vs_consts_dirty || !f.ubo_vs_pushed || quad_vp != vs_quad_hp_vp || ui_scale != vs_ui_scale) {
             vs_quad_hp_vp = quad_vp;
+            vs_ui_scale = ui_scale;
+            const float ux = vs_vp[0], uw = vs_vp[3];
+            vs_vp[0] *= ui_scale;
+            vs_vp[3] *= ui_scale;
             const float wx = vs_w[3], wy = vs_w[7];
             if (fix_quad_hp) {
                 vs_w[3] = -0.5f * 1280.0f / static_cast<float>(std::max(1, vp_w));
@@ -2769,6 +2796,7 @@ struct D3D9Device {
             }
             push_ubo_slot(vs_consts, f.cur_vs_ubo_buf, f.cur_vs_ubo_off);
             if (fix_quad_hp) { vs_w[3] = wx; vs_w[7] = wy; }
+            vs_vp[0] = ux; vs_vp[3] = uw;
             vs_consts_dirty = false;
             f.ubo_vs_pushed = true;
         }

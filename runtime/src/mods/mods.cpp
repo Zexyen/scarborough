@@ -140,6 +140,15 @@ constexpr uint32_t VA_DEPTH_PASS_FLAG        = 0x051adef4u; // non-zero during R
 // scrambled triangles across the sky in the prepass. Both are called only via vtable dispatch.
 constexpr uint32_t VA_STAGE_OVERRIDE_DRAW_FN = 0x00d6b3e0u;
 constexpr uint32_t VA_SKIN_OVERRIDE_DRAW_FN  = 0x00d6eb20u;
+// thiscall(sprite): draws one entry of the 2D sprite list (HUD, menus, text, fades), whose vertices are in 1280x720
+// screen units. Called only via vtable dispatch.
+constexpr uint32_t VA_UI_SPRITE_DRAW_FN      = 0x00a6caf0u;
+// thiscall(camera, float out[4], const float pos[4]): projects a world position to 1280x720 screen units. HOOKED_FUNCS.
+constexpr uint32_t VA_WORLD_TO_UI_FN         = 0x00c4d240u;
+// Return addresses of the calls that place a 2D sprite on a 3D point (0x00519050, 0x00c1e9c0, 0x00c1eb50, 0x00c1ec10) or
+// compare one with the menu cursor (0x00c41ea0). The other callers want the real screen position: effects such as lens
+// flares, which are not in the sprite list, and an on-screen test (0x00c01710).
+constexpr uint32_t VA_WORLD_TO_UI_RETS[]     = { 0x00519140u, 0x00c1e9dfu, 0x00c1eb81u, 0x00c1ecf4u, 0x00c41f2cu, 0x00c41fcfu };
 
 constexpr uint32_t VA_SAVE_BUSY           = 0x05bb1ac8u; // save manager busy flag (0 = idle)
 
@@ -227,6 +236,9 @@ GuestFunc   g_orig_screen_quad_init = nullptr;
 GuestFunc   g_orig_blur_src_draw = nullptr;
 GuestFunc   g_orig_stage_override_draw = nullptr;
 GuestFunc   g_orig_skin_override_draw = nullptr;
+GuestFunc   g_orig_ui_sprite_draw = nullptr;
+GuestFunc   g_orig_world_to_ui = nullptr;
+thread_local bool g_drawing_ui_sprite = false;
 
 constexpr float kGameSpeeds[] = { 0.25f, 0.50f, 0.75f, 1.00f, 1.10f, 1.20f, 1.25f, 1.50f, 2.00f };
 constexpr const char* kGameSpeedLabels[] = {
@@ -549,13 +561,13 @@ struct UiViewport {
     float sx = 1.0f, sy = 1.0f;
 };
 
-// Matches Bayonetta's sub_00c56816 2D UI viewport projection onto the active framebuffer
+// Matches where the game's 2D UI ends up on the active framebuffer (sub_00c56816 and mods_ui_squeeze)
 UiViewport compute_ui_viewport(float w, float h) {
     UiViewport vp{};
     if (w <= 0.0f || h <= 0.0f) return vp;
     float target_aspect = 16.0f / 9.0f;
     if (!g_game_preserve_aspect) { // what the game is actually using, not the pending setting
-        target_aspect = w / h;
+        target_aspect = std::min(w / h, target_aspect);
     }
     float fb_aspect = w / h;
     vp.vp_w = w;
@@ -771,6 +783,20 @@ void hook_stage_override_draw(CpuCtx* __restrict ctx) {
 
 void hook_skin_override_draw(CpuCtx* __restrict ctx) {
     run_override_shader_draw(ctx, g_orig_skin_override_draw);
+}
+
+void hook_ui_sprite_draw(CpuCtx* __restrict ctx) {
+    g_drawing_ui_sprite = true;
+    g_orig_ui_sprite_draw(ctx);
+    g_drawing_ui_sprite = false;
+}
+
+void hook_world_to_ui(CpuCtx* __restrict ctx) {
+    const uint32_t ret = rd32(ctx->mem, ctx->esp);
+    const uint32_t out = rd32(ctx->mem, ctx->esp + 4u);
+    g_orig_world_to_ui(ctx);
+    if (std::find(std::begin(VA_WORLD_TO_UI_RETS), std::end(VA_WORLD_TO_UI_RETS), ret) != std::end(VA_WORLD_TO_UI_RETS))
+        wrf32(ctx->mem, out, 640.0f + (rdf32(ctx->mem, out) - 640.0f) / mods_ui_squeeze());
 }
 
 // ============================================================================
@@ -2501,6 +2527,10 @@ void mods_init(uint8_t* guest_mem) {
         if (!g_orig_stage_override_draw) register_guest_hook(VA_STAGE_OVERRIDE_DRAW_FN, nullptr);
         g_orig_skin_override_draw = register_guest_hook(VA_SKIN_OVERRIDE_DRAW_FN, &hook_skin_override_draw);
         if (!g_orig_skin_override_draw) register_guest_hook(VA_SKIN_OVERRIDE_DRAW_FN, nullptr);
+        g_orig_ui_sprite_draw = register_guest_hook(VA_UI_SPRITE_DRAW_FN, &hook_ui_sprite_draw);
+        if (!g_orig_ui_sprite_draw) register_guest_hook(VA_UI_SPRITE_DRAW_FN, nullptr);
+        g_orig_world_to_ui = register_guest_hook(VA_WORLD_TO_UI_FN, &hook_world_to_ui);
+        if (!g_orig_world_to_ui) register_guest_hook(VA_WORLD_TO_UI_FN, nullptr);
     }
     std::fprintf(stderr, "[scarborough mods] Initialized (DoF=%d, Aspect=%d, FOV=%d, VSync=%d)\n",
                  static_cast<int>(g_settings.dof_mode),
@@ -2534,6 +2564,13 @@ void mods_step_frame() {
 const ScarboroughSettings& mods_get_settings() { return g_settings; }
 
 void mods_note_game_aspect(bool preserve) { g_game_preserve_aspect = preserve; }
+
+float mods_ui_squeeze() {
+    if (g_game_preserve_aspect || g_fb_w == 0 || g_fb_h == 0) return 1.0f;
+    return std::min(1.0f, (16.0f / 9.0f) * static_cast<float>(g_fb_h) / static_cast<float>(g_fb_w));
+}
+
+bool mods_is_drawing_ui_sprite() { return g_drawing_ui_sprite; }
 
 uint32_t mods_get_effective_dof_scale(uint32_t fb_h) {
     switch (g_settings.dof_mode) {
