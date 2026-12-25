@@ -49,7 +49,7 @@ struct ScarboroughSettings {
     bool           hide_hud        = false;
     bool           skip_intro_movies = true; // Hide the SEGA / PlatinumGames logos and the opening movie from the game
     bool           disable_gradient = false; // BayoHook's "Disable Gradient": no colour gradient over the 3D scene
-    int            bloom_pct       = 100;   // Strength of the game's bloom, 0..100 %; the game's HDR option switches the bloom itself
+    int            bloom_pct       = 100;   // Strength of the game's bloom, 0..100 %; replaces the game's HDR option, which is kept on
     bool           cutscenes_60fps = false; // BayoHook's "60 FPS Cutscenes": the game never drops to 30 fps
 
     // --- Tab 2: Combat & Cheats (Native BayoHook) ---

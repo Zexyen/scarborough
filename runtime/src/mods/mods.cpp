@@ -95,6 +95,14 @@ constexpr uint32_t VA_GRADIENT_BLEND_FN   = 0x0043ad90u;
 // thiscall(scene filter): draws the bloom and adds it to the picture, times the colour at ecx+0x40 (alpha = strength).
 // Only called through its vtable.
 constexpr uint32_t VA_BLOOM_DRAW_FN       = 0x0043d030u;
+// The game's own HDR option, which switches nothing but the bloom (its only reader is the bloom draw). The runtime
+// keeps it on and leaves its row out of Game Graphics; Bloom Strength does the job under a clearer name.
+constexpr uint32_t VA_HDR_FLAG            = 0x051adf14u;
+constexpr uint32_t VA_GFX_BUILD_ROWS_FN   = 0x00407bd0u; // thiscall(list, count): makes the rows. HOOKED_FUNCS
+constexpr uint32_t VA_GFX_ROW_INIT_FN     = 0x00407760u; // thiscall(row, option): the callers pass the row's index. HOOKED_FUNCS
+constexpr uint32_t VA_GFX_EDIT_STATE_FN   = 0x004060b0u; // thiscall(panel): changing a row's value; called from a state table
+constexpr uint32_t GFX_OPTION_HDR         = 9u;
+constexpr uint32_t GFX_OPTION_VSYNC       = 10u;         // the last one
 // Applies a pending frame rate request (0x51adefc) by setting or clearing the 30 fps bit of the system flags. BayoHook's
 // "60 FPS Cutscenes" patches both of its branches (0x0045b4a7, 0x0045b4ba) so it always clears the bit. HOOKED_FUNCS.
 constexpr uint32_t VA_FPS_APPLY_FN        = 0x0045b4a0u;
@@ -228,6 +236,9 @@ bool        g_hud_flag_forced  = false;
 GuestFunc   g_orig_take_damage = nullptr;
 GuestFunc   g_orig_gradient_blend = nullptr;
 GuestFunc   g_orig_bloom_draw     = nullptr;
+GuestFunc   g_orig_gfx_build_rows = nullptr;
+GuestFunc   g_orig_gfx_row_init   = nullptr;
+GuestFunc   g_orig_gfx_edit_state = nullptr;
 GuestFunc   g_orig_fps_apply   = nullptr;
 GuestFunc   g_orig_gauge_draw  = nullptr;
 GuestFunc   g_orig_timing_update = nullptr;
@@ -642,11 +653,34 @@ void hook_gradient_blend(CpuCtx* __restrict ctx) {
 }
 
 void hook_bloom_draw(CpuCtx* __restrict ctx) {
+    wr32(ctx->mem, VA_HDR_FLAG, 1u); // also for saves that have HDR off
     const uint32_t strength_va = ctx->ecx + 0x4cu;
     const float strength = rdf32(ctx->mem, strength_va);
     wrf32(ctx->mem, strength_va, strength * static_cast<float>(g_settings.bloom_pct) / 100.0f);
     g_orig_bloom_draw(ctx);
     wrf32(ctx->mem, strength_va, strength);
+}
+
+// One row less, and Vsync in the place of HDR
+void hook_gfx_build_rows(CpuCtx* __restrict ctx) {
+    wr32(ctx->mem, ctx->esp + 4u, GFX_OPTION_VSYNC);
+    g_orig_gfx_build_rows(ctx);
+}
+
+void hook_gfx_row_init(CpuCtx* __restrict ctx) {
+    if (rd32(ctx->mem, ctx->esp + 4u) == GFX_OPTION_HDR) wr32(ctx->mem, ctx->esp + 4u, GFX_OPTION_VSYNC);
+    g_orig_gfx_row_init(ctx);
+}
+
+// Finds the clicked arrows from (option - first visible row), which is one too many for Vsync now
+void hook_gfx_edit_state(CpuCtx* __restrict ctx) {
+    uint8_t* mem = ctx->mem;
+    const uint32_t first_visible_va = rd32(mem, ctx->ecx + 0x80u) + 0xb0u;
+    const uint32_t first_visible = rd32(mem, first_visible_va);
+    const bool vsync = rd32(mem, rd32(mem, ctx->ecx + 0x84u) + 0x118u) == GFX_OPTION_VSYNC;
+    if (vsync) wr32(mem, first_visible_va, first_visible + 1u);
+    g_orig_gfx_edit_state(ctx);
+    if (vsync) wr32(mem, first_visible_va, first_visible);
 }
 
 void hook_fps_apply(CpuCtx* __restrict ctx) {
@@ -925,7 +959,7 @@ static const MenuItemDef kTab0Items[] = {
     },
     {
         "Bloom Strength",
-        "How strong the glow around bright surfaces is. The bloom only shows with HDR on in Game Graphics.",
+        "How strong the bloom is, the glow around bright surfaces. 0% turns it off.",
         []() -> std::string { return std::to_string(g_settings.bloom_pct) + "%"; },
         [](int d) {
             g_settings.bloom_pct = (g_settings.bloom_pct / 10 + (d == 0 ? 1 : d) + 11) % 11 * 10; // 0..100, wraps
@@ -2526,6 +2560,12 @@ void mods_init(uint8_t* guest_mem) {
         }
         g_orig_bloom_draw = register_guest_hook(VA_BLOOM_DRAW_FN, &hook_bloom_draw);
         if (!g_orig_bloom_draw) register_guest_hook(VA_BLOOM_DRAW_FN, nullptr);
+        g_orig_gfx_build_rows = register_guest_hook(VA_GFX_BUILD_ROWS_FN, &hook_gfx_build_rows);
+        if (!g_orig_gfx_build_rows) register_guest_hook(VA_GFX_BUILD_ROWS_FN, nullptr);
+        g_orig_gfx_row_init = register_guest_hook(VA_GFX_ROW_INIT_FN, &hook_gfx_row_init);
+        if (!g_orig_gfx_row_init) register_guest_hook(VA_GFX_ROW_INIT_FN, nullptr);
+        g_orig_gfx_edit_state = register_guest_hook(VA_GFX_EDIT_STATE_FN, &hook_gfx_edit_state);
+        if (!g_orig_gfx_edit_state) register_guest_hook(VA_GFX_EDIT_STATE_FN, nullptr);
         g_orig_fps_apply = register_guest_hook(VA_FPS_APPLY_FN, &hook_fps_apply);
         if (!g_orig_fps_apply) register_guest_hook(VA_FPS_APPLY_FN, nullptr);
         g_orig_cam_gameplay = register_guest_hook(VA_CAM_GAMEPLAY_FN, &hook_cam_gameplay);

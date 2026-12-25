@@ -1560,6 +1560,8 @@ const HOOKED_FUNCS: &[u32] = &[
     0x0051a6e0, // tells the default options whether to invert the camera; the runtime answers "do not invert"
     0x004a89c0, // timing prompt update; the "Quick Time Events" setting lets an early press count
     0x00c4d240, // projects a 3D point onto the 1280x720 UI; the runtime undoes the UI's ultrawide squeeze for sprites that follow one
+    0x00407bd0, // makes the rows of the Graphics options; the runtime leaves the HDR row out
+    0x00407760, // sets up one of those rows; Vsync takes the place of HDR
     0x004a8bc0, // mash gauge update; "Quick Time Events: Automatic" presses the gauge's button for the player
 ];
 
