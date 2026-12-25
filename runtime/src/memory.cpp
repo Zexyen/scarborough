@@ -3,6 +3,8 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <iterator>
+#include <map>
 #include <mutex>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -66,6 +68,7 @@ uint32_t g_static_committed = STATIC_ARENA_START;
 uint32_t g_heap_cursor = HEAP_ARENA_START;
 uint32_t g_heap_committed = HEAP_ARENA_START;
 uint32_t g_free_lists[NUM_BUCKETS] = {};
+std::map<uint32_t, uint32_t> g_free_large; // freed blocks with no bucket: start VA (its header) -> bytes, neighbours merged
 
 uint32_t g_thread_stack_cursor = THREAD_ARENA_START;
 uint32_t g_next_tid = 1;
@@ -251,6 +254,19 @@ uint32_t GuestMemory::heap_alloc(uint32_t size, uint32_t align, bool zero) {
     uint64_t raw_va64 = (static_cast<uint64_t>(g_heap_cursor) + sizeof(HeapBlockHeader) + align - 1ull) & ~static_cast<uint64_t>(align - 1u);
     uint64_t alloc_sz64 = (static_cast<uint64_t>(size) + 15ull) & ~15ull;
     uint64_t end_va64 = raw_va64 + alloc_sz64;
+    if (align <= 16) {
+        const uint64_t total = sizeof(HeapBlockHeader) + alloc_sz64;
+        for (auto it = g_free_large.begin(); it != g_free_large.end(); ++it) {
+            if (it->second < total) continue;
+            const uint32_t hdr_va = it->first, rest = it->second - static_cast<uint32_t>(total);
+            g_free_large.erase(it);
+            if (rest) g_free_large.emplace(hdr_va + static_cast<uint32_t>(total), rest);
+            // zeroed even when not asked: Windows gets blocks this large fresh from the system
+            std::memset(base + hdr_va, 0, static_cast<size_t>(total));
+            *reinterpret_cast<HeapBlockHeader*>(base + hdr_va) = { static_cast<uint32_t>(alloc_sz64), HEAP_MAGIC_USED, 0, 0xFFFFFFFFu };
+            return hdr_va + static_cast<uint32_t>(sizeof(HeapBlockHeader));
+        }
+    }
     if (end_va64 > HEAP_ARENA_END) {
         std::fprintf(stderr, "[scarborough] Guest heap OOM requesting %u bytes (cursor=0x%08x)!\n", size, g_heap_cursor);
         return 0;
@@ -285,6 +301,18 @@ void GuestMemory::heap_free(uint32_t ptr) {
     if (hdr->bucket < NUM_BUCKETS) {
         hdr->next_free = g_free_lists[hdr->bucket];
         g_free_lists[hdr->bucket] = hdr_va;
+        return;
+    }
+    auto it = g_free_large.emplace(hdr_va, static_cast<uint32_t>(sizeof(HeapBlockHeader)) + hdr->size).first;
+    if (auto next = std::next(it); next != g_free_large.end() && it->first + it->second == next->first) {
+        it->second += next->second;
+        g_free_large.erase(next);
+    }
+    if (it != g_free_large.begin()) {
+        if (auto prev = std::prev(it); prev->first + prev->second == it->first) {
+            prev->second += it->second;
+            g_free_large.erase(it);
+        }
     }
 }
 
