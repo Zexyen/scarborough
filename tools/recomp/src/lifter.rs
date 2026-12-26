@@ -1565,6 +1565,7 @@ const HOOKED_FUNCS: &[u32] = &[
     0x00514160, // sound update; two jobs of the same frame call it, the runtime lets one through at a time
     0x004a8bc0, // mash gauge update; "Quick Time Events: Automatic" presses the gauge's button for the player
     0x009cd070, // fill of a torture attack's gauge; "Quick Time Events: Automatic" presses or moves the stick for the player
+    0x0054e0c0, // asks if a cutscene track is prepared ahead of its frame; the runtime says yes for the streamed ones
 ];
 
 pub fn lift_all(pe: &PeImage, analysis: &AnalysisResult, out_dir: &Path, num_shards: usize) -> Result<(), String> {
