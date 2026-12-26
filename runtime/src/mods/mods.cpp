@@ -132,6 +132,11 @@ constexpr uint32_t VA_PLAYER_GAUGE_FN    = 0x009cd070u;
 // cdecl(): the sound update. Two jobs that run side by side in every frame call it (0x49dc42 after the game update,
 // 0x49dfb5 at the start of the audio job), and it has no lock. HOOKED_FUNCS.
 constexpr uint32_t VA_SOUND_UPDATE_FN    = 0x00514160u;
+// thiscall(bank, id) -> 1 if a cutscene should prepare this track: start it paused while the cutscene loads and only
+// release it on its frame. It is bit 6 of the track's entry, which the game's files set for 4 of their cutscene tracks.
+// Only the cutscene code asks. The file data is at [bank+0x18]: name at +0x8, count at +0x18, u16 id map at [+0x1c],
+// 0x50 byte entries at [+0x20], whose first dword is the flags (bit 4 = streamed). HOOKED_FUNCS.
+constexpr uint32_t VA_TRACK_PREPARE_FN   = 0x0054e0c0u;
 // cdecl() -> 0 on PC (it asked the console profile for the player's Y axis choice): the default options invert the
 // camera's up/down when it returns 0. Only the code that builds default options calls it. HOOKED_FUNCS.
 constexpr uint32_t VA_DEFAULT_NO_INVERT_FN = 0x0051a6e0u;
@@ -253,6 +258,7 @@ GuestFunc   g_orig_timing_update = nullptr;
 GuestFunc   g_orig_mash_update = nullptr;
 GuestFunc   g_orig_player_gauge = nullptr;
 GuestFunc   g_orig_sound_update = nullptr;
+GuestFunc   g_orig_track_prepare = nullptr;
 GuestFunc   g_orig_cam_gameplay = nullptr;
 GuestFunc   g_orig_screen_quad_init = nullptr;
 GuestFunc   g_orig_blur_src_draw = nullptr;
@@ -807,6 +813,17 @@ void hook_sound_update(CpuCtx* __restrict ctx) {
     static std::mutex mtx;
     std::lock_guard<std::mutex> lock(mtx);
     g_orig_sound_update(ctx);
+}
+
+// Prepare every streamed cutscene track (issue #118). One that is not prepared needs about 0.1 s before its first sample,
+// and the frame pacer (0x0049e0d0) then holds a single frame that long so the picture waits for the sound.
+void hook_track_prepare(CpuCtx* __restrict ctx) {
+    uint8_t* mem = ctx->mem;
+    const uint32_t bank = rd32(mem, ctx->ecx + 0x18u), id = rd32(mem, ctx->esp + 4u);
+    g_orig_track_prepare(ctx);
+    if (ctx->eax != 0u || std::memcmp(mem + bank + 0x8u, "ev", 2) != 0 || id >= rd32(mem, bank + 0x18u)) return;
+    const uint32_t entry = rd16(mem, bank + rd32(mem, bank + 0x1cu) + id * 2u);
+    if (entry != 0xffffu) ctx->eax = (rd32(mem, bank + rd32(mem, bank + 0x20u) + entry * 0x50u) >> 4) & 1u;
 }
 
 // New saves and "Default" in the Options menu start with the camera not inverted
@@ -2621,6 +2638,8 @@ void mods_init(uint8_t* guest_mem) {
         if (!g_orig_player_gauge) register_guest_hook(VA_PLAYER_GAUGE_FN, nullptr);
         g_orig_sound_update = register_guest_hook(VA_SOUND_UPDATE_FN, &hook_sound_update);
         if (!g_orig_sound_update) register_guest_hook(VA_SOUND_UPDATE_FN, nullptr);
+        g_orig_track_prepare = register_guest_hook(VA_TRACK_PREPARE_FN, &hook_track_prepare);
+        if (!g_orig_track_prepare) register_guest_hook(VA_TRACK_PREPARE_FN, nullptr);
         // This one replaces the whole function, so an exe where it is not lifted keeps its own
         if (!register_guest_hook(VA_DEFAULT_NO_INVERT_FN, &hook_default_no_invert)) register_guest_hook(VA_DEFAULT_NO_INVERT_FN, nullptr);
         g_orig_screen_quad_init = register_guest_hook(VA_SCREEN_QUAD_INIT_FN, &hook_screen_quad_init);
