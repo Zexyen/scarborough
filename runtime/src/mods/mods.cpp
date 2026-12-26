@@ -125,6 +125,10 @@ constexpr uint32_t VA_PROMPT_MGR         = 0x05a57f40u;
 constexpr uint32_t VA_TIMING_UPDATE_FN   = 0x004a89c0u; // thiscall(mgr)
 constexpr uint32_t VA_MASH_UPDATE_FN     = 0x004a8bc0u; // thiscall(mgr), runs before the timed prompts' update
 constexpr uint32_t VA_PAD_STATE          = 0x05acc0e8u;
+// thiscall(player, button mask) -> float 0..1: the fill of a torture attack's gauge. It grows on a new press in the
+// player's own copy of the pad (+0x94b48) and falls without one; in mode 1 (+0x93a1c) it wants the stick moved
+// (0xf0000) in place of the button. The prompt manager only draws these gauges. HOOKED_FUNCS.
+constexpr uint32_t VA_PLAYER_GAUGE_FN    = 0x009cd070u;
 // cdecl(): the sound update. Two jobs that run side by side in every frame call it (0x49dc42 after the game update,
 // 0x49dfb5 at the start of the audio job), and it has no lock. HOOKED_FUNCS.
 constexpr uint32_t VA_SOUND_UPDATE_FN    = 0x00514160u;
@@ -247,6 +251,7 @@ GuestFunc   g_orig_fps_apply   = nullptr;
 GuestFunc   g_orig_gauge_draw  = nullptr;
 GuestFunc   g_orig_timing_update = nullptr;
 GuestFunc   g_orig_mash_update = nullptr;
+GuestFunc   g_orig_player_gauge = nullptr;
 GuestFunc   g_orig_sound_update = nullptr;
 GuestFunc   g_orig_cam_gameplay = nullptr;
 GuestFunc   g_orig_screen_quad_init = nullptr;
@@ -786,6 +791,16 @@ void hook_mash_update(CpuCtx* __restrict ctx) {
     prompt_update(ctx, g_orig_mash_update, pressed);
 }
 
+// "Quick Time Events: Automatic": a torture attack's gauge gets its button, or its stick move, every frame
+void hook_player_gauge(CpuCtx* __restrict ctx) {
+    uint8_t* mem = ctx->mem;
+    const uint32_t player = ctx->ecx, in = player + 0x94b48u, real = rd32(mem, in);
+    if (g_settings.qte_mode == 2)
+        wr32(mem, in, real | (rd32(mem, player + 0x93a1cu) == 1u ? 0xf0000u : rd32(mem, ctx->esp + 4u)));
+    g_orig_player_gauge(ctx);
+    wr32(mem, in, real);
+}
+
 // One sound update at a time (issue #71). While the game pauses or quits the game update is short, so both jobs can get
 // here together; each then deletes the same finished sound and the second one reads the cleared block (0x00c58208).
 void hook_sound_update(CpuCtx* __restrict ctx) {
@@ -1087,7 +1102,7 @@ static const MenuItemDef kTab1Items[] = {
     },
     {
         "Quick Time Events",
-        "Easier: pressing a cutscene button prompt early still counts. Automatic: prompts and mashing are done for you.",
+        "Easier: pressing a cutscene button prompt early still counts. Automatic: prompts, mashing and stick spinning are done for you.",
         []() -> std::string {
             static constexpr const char* kModes[] = { "Original", "Easier", "Automatic" };
             return kModes[std::clamp(g_settings.qte_mode, 0, 2)];
@@ -2602,6 +2617,8 @@ void mods_init(uint8_t* guest_mem) {
         if (!g_orig_timing_update) register_guest_hook(VA_TIMING_UPDATE_FN, nullptr);
         g_orig_mash_update = register_guest_hook(VA_MASH_UPDATE_FN, &hook_mash_update);
         if (!g_orig_mash_update) register_guest_hook(VA_MASH_UPDATE_FN, nullptr);
+        g_orig_player_gauge = register_guest_hook(VA_PLAYER_GAUGE_FN, &hook_player_gauge);
+        if (!g_orig_player_gauge) register_guest_hook(VA_PLAYER_GAUGE_FN, nullptr);
         g_orig_sound_update = register_guest_hook(VA_SOUND_UPDATE_FN, &hook_sound_update);
         if (!g_orig_sound_update) register_guest_hook(VA_SOUND_UPDATE_FN, nullptr);
         // This one replaces the whole function, so an exe where it is not lifted keeps its own
