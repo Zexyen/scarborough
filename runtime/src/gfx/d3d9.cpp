@@ -402,6 +402,9 @@ struct VkSlabAllocator {
         if (mtype == UINT32_MAX && (props & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
             mtype = find_mem_type(req.memoryTypeBits, 0);
         }
+        if (mtype == UINT32_MAX && (props & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) {
+            mtype = find_mem_type(req.memoryTypeBits, props & ~VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        }
         if (mtype == UINT32_MAX) return {};
 
         bool host_vis = (props & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
@@ -4517,8 +4520,10 @@ void dev_GetRenderTargetData(CpuCtx* ctx) {
                 }
                 FrameData::Readback rb{ rec->image, src->level, w, h };
                 it = rbs.end();
+                // Cached memory: reading the 256x256 map from write-combined memory took about 25 ms a frame (issue #126)
                 if (dev->create_buffer(static_cast<VkDeviceSize>(w) * h * bpp, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                           VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
                                        rb.buf, rb.alloc)) {
                     rbs.push_back(rb);
                     it = rbs.end() - 1;
