@@ -318,6 +318,17 @@ static const char* kBlurTapGlsl = R"(vec4 sc_tap(sampler2D s, vec2 uv) {
 }
 )";
 
+// The tone map pass looks each colour channel up in a 256 entry curve with point sampling, which throws a 16-bit
+// picture (Colour Depth) back to 256 steps, and then brightens the result, so the steps spread into visible bands.
+// Interpolate between the entries instead. An exact 8-bit colour still lands on its own entry.
+static const char* kToneCurveGlsl = R"(vec4 sc_curve(sampler2D s, vec2 uv) {
+  int last = textureSize(s, 0).x - 1;
+  float x = clamp(uv.x, 0.0, 1.0) * float(last);
+  int i = int(x);
+  return mix(texelFetch(s, ivec2(i, 0), 0), texelFetch(s, ivec2(min(i + 1, last), 0), 0), x - float(i));
+}
+)";
+
 // All nine DoF pixel shaders (filter08_0..4, filtershadow_1..4) add +0.5 / c194 to their point-sampled
 // depth reads (u_tex_1), even though u_tex_0 and u_tex_1 share the same pixel grid. Combined with the
 // quad's +0.5/W UV offset and 720p-equivalent c194, that shifts the DoF mask 1 px left/up at 720p and
@@ -917,6 +928,11 @@ TranslatedShader translate_d3d9_shader_to_spirv(const uint32_t* tokens) {
             fix_dof_center_tap(ps_body);
             replace_all(ps_body, "texture(u_tex_1, ", "sc_dof_depth(u_tex_1, ");
             glsl << kDofDepthGlsl;
+        }
+        // Only the tone map reads sampler 1 three times at a colour and weighs the results into a luminance
+        if (count_sub(ps_body, "texture(u_tex_1, r[") == 3 && out.sampler_mask == 0x3u && defs.str().find("0.586610973") != std::string::npos) {
+            replace_all(ps_body, "texture(u_tex_1, ", "sc_curve(u_tex_1, ");
+            glsl << kToneCurveGlsl;
         }
         glsl << "vec4 c_rel(int i) {\n  i = clamp(i, 0, 255);\n" << rel_defs.str() << "  return ps_c[i];\n}\n";
         glsl << "void main() {\n";
