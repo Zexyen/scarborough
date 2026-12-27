@@ -1036,9 +1036,31 @@ void sapps_BIsCybercafe(CpuCtx* ctx) {
 void sapps_BIsVACBanned(CpuCtx* ctx) {
     ret_stdcall(ctx, 0, (g_steam.online && g_steam.apps) ? (vcall<bool>(g_steam.apps, 3) ? 1u : 0u) : 0u);
 }
+// Without a Steam connection: the language picked in the game's Steam properties, as Steam saved it beside the game (#128).
+std::string offline_game_language() {
+    std::ifstream f(std::filesystem::path(get_config().game_dir) / "../../appmanifest_460790.acf");
+    std::string line, lang;
+    bool user_config = false;
+    while (lang.empty() && std::getline(f, line)) {
+        if (line.find("\"UserConfig\"") != std::string::npos) user_config = true;
+        else if (user_config && line.find('}') != std::string::npos) break;
+        else if (user_config && line.find("\"language\"") != std::string::npos) {
+            const size_t end = line.rfind('"');
+            const size_t begin = line.rfind('"', end - 1) + 1;
+            lang = line.substr(begin, end - begin);
+        }
+    }
+    if (lang.empty() || lang == "language") lang = "english";
+    std::fprintf(stderr, "[scarborough steam] Offline game language: %s\n", lang.c_str());
+    return lang;
+}
 void sapps_GetCurrentGameLanguage(CpuCtx* ctx) {
-    const char* l = (g_steam.online && g_steam.apps) ? vcall<const char*>(g_steam.apps, 4) : "english";
-    ret_stdcall(ctx, 0, intern_guest_cstr(l));
+    if (g_steam.online && g_steam.apps) {
+        ret_stdcall(ctx, 0, intern_guest_cstr(vcall<const char*>(g_steam.apps, 4)));
+        return;
+    }
+    static const std::string offline = offline_game_language();
+    ret_stdcall(ctx, 0, intern_guest_cstr(offline.c_str()));
 }
 void sapps_GetAvailableGameLanguages(CpuCtx* ctx) {
     const char* l = (g_steam.online && g_steam.apps) ? vcall<const char*>(g_steam.apps, 5) : "english";
