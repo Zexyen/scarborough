@@ -198,6 +198,10 @@ jobs:
           grep -q 'sub_00401000' <<< "$out"
           "$t/build/scarborough" --headless --game-dir "$RUNNER_TEMP/no-game" > /dev/null 2>&1 || true
           cat "$t/scarborough.log"
+          # the launcher updates the folder it runs from with this release's own archive
+          tgz="dist/${{ steps.version.outputs.name }}.tar.gz"
+          "$t/build/scarborough-launcher" --install-archive "$tgz" "$(cut -d' ' -f1 "$tgz.sha256")"
+          test -x "$t/build/scarborough-launcher" && test -x "$t/build/update/old/build/scarborough-launcher"
           grep -q 'Failed to load' "$t/scarborough.log"
 
       # the same folder as one file: run as one file it copies itself into a Scarborough folder beside it and starts from
@@ -497,6 +501,11 @@ jobs:
           cat "$p/scarborough.log"
           grep -q 'Loaded .*game.dll' "$p/scarborough.log"
           grep -q 'Failed to load' "$p/scarborough.log"
+          # the launcher updates the folder it runs from with this release's own archive
+          sha="$(cut -d' ' -f1 "dist/$name.zip.sha256")"
+          "$p/scarborough-launcher.exe" --install-archive "$(cygpath -w "$PWD/dist/$name.zip")" "$sha" | cat
+          test -f "$p/scarborough-launcher.exe" && test -f "$p/build/update/old/scarborough-launcher.exe"
+          test -f "$p/SDL3.dll" && test -f "$p/build/update/old/SDL3.dll"
 
       - name: Release
         if: github.ref_type == 'tag'

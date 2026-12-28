@@ -33,6 +33,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -971,6 +972,10 @@ struct BuildState {
     std::deque<std::string> log_lines;
     std::ofstream log_file; // every line of the build, not only the last 14 the screen shows
     std::atomic<bool> cancel_req{ false };
+    bool updating = false;       // the screen shows an update of Scarborough, not a build of the game
+    bool restart = false;        // the update is in: start the new launcher
+    fs::path download;           // the file being downloaded, as the bar follows its size
+    long long download_size = 0;
 
     void push_log(const std::string& line) {
         std::lock_guard<std::mutex> lk(mtx);
@@ -1092,6 +1097,7 @@ void run_patch_pipeline(const fs::path& root, const std::string& game_dir, Build
         st.log_file.clear();
         st.log_file.open(log_path, std::ios::trunc);
         if (st.log_file.is_open()) st.log_file << "Scarborough " SCARBOROUGH_VERSION " build log" << std::endl;
+        st.updating = false;
         st.running = true;
         st.finished = false;
         st.succeeded = false;
@@ -1238,6 +1244,230 @@ void run_patch_pipeline(const fs::path& root, const std::string& game_dir, Build
     }
 }
 
+// ============================================================================
+// Self-Update from the latest GitHub release (same approach as Affogato's launcher/src/update.cpp)
+// ============================================================================
+
+#define SCARBOROUGH_REPO "Zexyen/scarborough"
+#ifdef _WIN32
+const char* const kUpdateAsset = "-windows-x86_64.zip";
+#elif defined(__aarch64__)
+const char* const kUpdateAsset = "-linux-aarch64.tar.gz";
+#else
+const char* const kUpdateAsset = "-linux-x86_64.tar.gz";
+#endif
+
+struct Release {
+    std::string version; // as SCARBOROUGH_VERSION, without the v
+    std::string sha256;
+    long long size = 0;
+    std::string asset() const { return "Scarborough-v" + version + kUpdateAsset; }
+};
+
+struct UpdateCheck {
+    std::atomic<bool> found{ false }; // release is only read once this is set
+    Release release;
+};
+
+// "1.2.3" as numbers to compare, false for a dev build
+bool parse_version(const std::string& v, std::array<int, 3>& out) {
+    char end;
+    return std::sscanf(v.c_str(), "%d.%d.%d%c", &out[0], &out[1], &out[2], &end) == 3;
+}
+
+// The release in GitHub's answer if it's newer than `mine` and has this system's archive with a checksum. Its text ends
+// up in shell commands, so only numbers and hex digits are taken from it.
+bool newer_release(const std::string& json, const std::string& mine, Release& out) {
+    std::array<int, 3> have{}, latest{};
+    const std::string tag_key = "\"tag_name\"";
+    size_t at = json.find(tag_key);
+    if (!parse_version(mine, have) || at == std::string::npos) return false;
+    at = json.find('"', at + tag_key.size());
+    if (at == std::string::npos ||
+        std::sscanf(json.c_str() + at, "\"v%d.%d.%d\"", &latest[0], &latest[1], &latest[2]) != 3 || latest <= have) {
+        return false;
+    }
+    out.version = std::to_string(latest[0]) + "." + std::to_string(latest[1]) + "." + std::to_string(latest[2]);
+
+    // GitHub lists an asset's name, size and digest ahead of its download URL
+    size_t a = json.find("\"" + out.asset() + "\"");
+    if (a == std::string::npos) return false;
+    const std::string asset = json.substr(a, json.find("\"browser_download_url\"", a) - a);
+    const std::string size_key = "\"size\":", sha_key = "\"sha256:";
+    if (size_t s = asset.find(size_key); s != std::string::npos) out.size = std::atoll(asset.c_str() + s + size_key.size());
+    size_t d = asset.find(sha_key);
+    if (d == std::string::npos) return false;
+    out.sha256 = asset.substr(d + sha_key.size(), 64);
+    return out.sha256.size() == 64 && out.sha256.find_first_not_of("0123456789abcdef") == std::string::npos;
+}
+
+std::string shell_path(const fs::path& p) {
+#ifdef _WIN32
+    return "\"" + p.string() + "\"";
+#else
+    return "'" + p.string() + "'";
+#endif
+}
+
+// Windows 10 and 11 ship curl and a tar that reads zips. By full path, as Git's tar can come first and doesn't.
+#ifdef _WIN32
+const std::string kCurl = "%SystemRoot%\\System32\\curl.exe";
+const std::string kTar = "%SystemRoot%\\System32\\tar.exe";
+#else
+const std::string kCurl = "curl";
+const std::string kTar = "tar";
+#endif
+
+// In the background, and quiet when it fails: no network just means no offer.
+std::shared_ptr<UpdateCheck> check_for_update(const fs::path& root) {
+    auto check = std::make_shared<UpdateCheck>();
+    if (!has_bundled_tools(root)) return check; // a source checkout
+    std::error_code ec;
+    fs::remove_all(root / "build" / "update", ec); // the files the last update replaced
+    std::array<int, 3> mine{};
+    if (!parse_version(SCARBOROUGH_VERSION, mine) || load_config("check_updates") == "off") return check;
+    // RecompLauncher installs new releases itself, and two updaters on one folder would fight
+    if (const char* rl = std::getenv("RECOMPLAUNCHER"); rl && std::strcmp(rl, "1") == 0) return check;
+    std::thread([check] {
+        BuildState quiet;
+        std::string json;
+        if (run_shell_command_streamed(kCurl + " -sSfL --proto =https --max-time 20 https://api.github.com/repos/" SCARBOROUGH_REPO
+                                       "/releases/latest", quiet, [&](const std::string& line) { json += line; }) &&
+            newer_release(json, SCARBOROUGH_VERSION, check->release)) {
+            check->found.store(true);
+        }
+    }).detach();
+    return check;
+}
+
+// Moves the unpacked release's files over the installed ones, which go to `old`: a running program can be moved, on
+// Windows too, but not overwritten. When a file won't move, everything goes back so the old release still works.
+// shortcut: files the new release no longer has stay in the folder, remove them here if one ever matters
+std::string install_files(const fs::path& from, const fs::path& to, const fs::path& old) {
+    std::error_code ec;
+    std::vector<fs::path> files; // listed first, as the moves change the folders being walked
+    for (fs::recursive_directory_iterator it(from, ec), end; !ec && it != end; it.increment(ec)) {
+        if (it->is_symlink() || !it->is_directory()) files.push_back(it->path().lexically_relative(from));
+    }
+    if (ec) return "Cannot read the new files: " + ec.message();
+    if (files.empty()) return "The download is empty";
+
+    std::vector<std::pair<fs::path, fs::path>> moved;
+    auto move = [&](const fs::path& a, const fs::path& b) {
+        fs::create_directories(b.parent_path(), ec);
+        if (!ec) fs::rename(a, b, ec);
+        if (!ec) moved.emplace_back(a, b);
+        return !ec;
+    };
+    for (const fs::path& rel : files) {
+        std::error_code missing;
+        const bool replaces = fs::exists(fs::symlink_status(to / rel, missing));
+        if ((replaces && !move(to / rel, old / rel)) || !move(from / rel, to / rel)) {
+            const std::string why = "Cannot replace " + rel.generic_string() + ": " + ec.message();
+            for (auto m = moved.rbegin(); m != moved.rend(); ++m) fs::rename(m->second, m->first, ec);
+            return why;
+        }
+    }
+    return {};
+}
+
+void begin_update(BuildState& st) {
+    std::lock_guard<std::mutex> lk(st.mtx);
+    st.updating = true;
+    st.running = true;
+    st.finished = st.succeeded = false;
+    st.stage = 0;
+    st.progress = 0.0f;
+    st.stage_label = "DOWNLOADING";
+    for (auto& sub : st.stage_subs) sub.clear();
+    st.log_lines.clear();
+    st.download_size = 0;
+}
+
+// Checks, unpacks and installs a downloaded release archive over this folder.
+bool install_archive(const fs::path& root, const fs::path& archive, const std::string& sha256, BuildState& st) {
+    auto set_stage = [&](int idx, float prog, const char* lbl) {
+        std::lock_guard<std::mutex> lk(st.mtx);
+        st.stage = idx; st.progress = prog; st.stage_label = lbl; st.download_size = 0;
+    };
+    auto fail = [&](const std::string& msg) {
+        st.push_log("[error] " + msg);
+        st.push_log("[error] Nothing was changed, you can try again");
+        std::lock_guard<std::mutex> lk(st.mtx);
+        st.running = false; st.finished = true; st.stage_label = "FAILED";
+        return false;
+    };
+
+    set_stage(1, 0.85f, "CHECKING");
+    bool matches = false;
+#ifdef _WIN32
+    const std::string cmd_sum = "certutil -hashfile " + shell_path(archive) + " SHA256";
+#else
+    const std::string cmd_sum = "sha256sum " + shell_path(archive);
+#endif
+    if (!run_shell_command_streamed(cmd_sum, st, [&](const std::string& line) {
+        matches = matches || line.find(sha256) != std::string::npos;
+    })) return fail("Cannot check the download");
+    if (!matches) return fail("The download is damaged (its checksum is wrong)");
+
+    set_stage(2, 0.9f, "UNPACKING");
+    const fs::path fresh = root / "build" / "update" / "new", old = root / "build" / "update" / "old";
+    std::error_code ec;
+    fs::remove_all(fresh, ec);
+    fs::remove_all(old, ec);
+    fs::create_directories(fresh, ec);
+    // without the archive's top folder, as Windows paths get too long easily
+    if (!run_shell_command_streamed(kTar + " -xf " + shell_path(archive) + " -C " + shell_path(fresh) + " --strip-components=1", st, nullptr))
+        return fail("Cannot unpack the download");
+
+    set_stage(3, 0.97f, "INSTALLING");
+    if (const std::string err = install_files(fresh, root, old); !err.empty()) return fail(err);
+    std::lock_guard<std::mutex> lk(st.mtx);
+    st.stage = 4; st.progress = 1.0f; st.stage_label = "RESTARTING";
+    st.running = false;
+    st.restart = true;
+    return true;
+}
+
+void run_update(const fs::path& root, const Release& rel, BuildState& st) {
+    const fs::path archive = root / "build" / "update" / rel.asset();
+    std::error_code ec;
+    fs::remove_all(archive.parent_path(), ec);
+    fs::create_directories(archive.parent_path(), ec);
+    st.push_log("[update] Downloading Scarborough " + rel.version + "...");
+    {
+        std::lock_guard<std::mutex> lk(st.mtx);
+        st.download = archive;
+        st.download_size = rel.size;
+    }
+    if (!run_shell_command_streamed(kCurl + " -sSfL --proto =https --connect-timeout 20 --speed-limit 1000 --speed-time 60 -o " +
+                                    shell_path(archive) + " https://github.com/" SCARBOROUGH_REPO "/releases/download/v" +
+                                    rel.version + "/" + rel.asset(), st, nullptr)) {
+        st.push_log("[error] The download failed, you can try again");
+        std::lock_guard<std::mutex> lk(st.mtx);
+        st.running = false; st.finished = true; st.stage_label = "FAILED";
+        return;
+    }
+    if (install_archive(root, archive, rel.sha256, st)) fs::remove(archive, ec);
+}
+
+// Starts the launcher the update installed, which then builds the game again (game_lib_outdated).
+void restart_launcher(const fs::path& root) {
+#ifdef _WIN32
+    std::string cmd = "\"" + (root / "scarborough-launcher.exe").string() + "\"";
+    STARTUPINFOA si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+#else
+    const std::string bin = (root / "build" / "scarborough-launcher").string();
+    execl(bin.c_str(), bin.c_str(), nullptr);
+#endif
+}
+
 void launch_game_detached(const fs::path& game_bin, const std::string& game_dir) {
 #ifdef _WIN32
     std::string cmd = "\"" + game_bin.string() + "\" --game-dir \"" + game_dir + "\"";
@@ -1337,6 +1567,17 @@ int main(int argc, char** argv) {
     }
 
     fs::path root = find_project_root(argc > 0 ? argv[0] : ".");
+
+    // --install-archive <file> <sha256>: installs a release archive over this folder with no window. The release
+    // workflow updates its own folder with it, so the updater is tried on Linux and Windows before every release.
+    if (argc == 4 && std::strcmp(argv[1], "--install-archive") == 0) {
+        BuildState st;
+        begin_update(st);
+        const bool ok = has_bundled_tools(root) && install_archive(root, argv[2], argv[3], st);
+        for (const auto& line : st.log_lines) std::printf("%s\n", line.c_str());
+        return ok ? 0 : 1;
+    }
+
     fs::path game_bin = find_game_binary(root);
 
     if (!SDL_Init(SDL_INIT_VIDEO)) {
@@ -1466,7 +1707,7 @@ int main(int argc, char** argv) {
     bool game_is_built = game_is_playable(root, game_bin);
 
     Screen screen = (game_is_built && val.exe_ok && val.data_ok) ? Screen::Title : Screen::Setup;
-    int title_idx = 0; // 0=PLAY, 1=PATCH / REBUILD, 2=QUIT
+    int title_idx = 0;
     BuildState build_st{};
     std::thread build_thread;
     FolderPickResult folder_pick{};
@@ -1506,15 +1747,24 @@ int main(int argc, char** argv) {
     // after an update (a newer release over this folder) the game is built again for it straight away
     if (shot_screen.empty() && game_lib_outdated(root) && val.can_build()) start_build();
 
-    const char* title_labels[3] = { "PLAY", "PATCH / REBUILD", "QUIT" };
-    const char* title_descs[3]  = {
-        "Start Bayonetta natively on Vulkan 1.3 with Steamworks. All settings live in-game.",
+    std::shared_ptr<UpdateCheck> update_check;
+    if (shot_screen.empty()) update_check = check_for_update(root);
+
+    enum class TitleAct { Play, Update, Patch, Quit };
+    struct TitleItem { TitleAct act; std::string label, desc; };
+    std::vector<TitleItem> title_items = {
+        { TitleAct::Play, "PLAY", "Start Bayonetta natively on Vulkan 1.3 with Steamworks. All settings live in-game." },
 #ifdef _WIN32
-        "Locate your Steam Bayonetta copy and lift or rebuild the native Windows binary.",
+        { TitleAct::Patch, "PATCH / REBUILD", "Locate your Steam Bayonetta copy and lift or rebuild the native Windows binary." },
 #else
-        "Locate your Steam Bayonetta copy and lift or rebuild the native Linux binary.",
+        { TitleAct::Patch, "PATCH / REBUILD", "Locate your Steam Bayonetta copy and lift or rebuild the native Linux binary." },
 #endif
-        "Close the launcher."
+        { TitleAct::Quit, "QUIT", "Close the launcher." },
+    };
+    bool update_offered = false;
+    auto title_row = [&](int i) { // four rows sit closer, so the last one stays clear of the description
+        const float step = title_items.size() > 3 ? 68.0f : 76.0f;
+        return Rect{ 340.0f, 344.0f + i * step, 600.0f, 62.0f };
     };
 
     // Layout rects
@@ -1543,7 +1793,43 @@ int main(int argc, char** argv) {
     int frame_no = 0;
     int stick_dir = 0;
 
+    auto title_activate = [&]() {
+        switch (title_items[title_idx].act) {
+            case TitleAct::Play:
+                if (!game_is_built) break;
+                launch_game_detached(game_bin, game_dir);
+                running = false;
+                break;
+            case TitleAct::Update:
+                if (build_thread.joinable()) build_thread.join();
+                begin_update(build_st);
+                screen = Screen::Build;
+                build_thread = std::thread(run_update, root, update_check->release, std::ref(build_st));
+                break;
+            case TitleAct::Patch:
+                val = validate_setup(game_dir, root);
+                screen = Screen::Setup;
+                break;
+            case TitleAct::Quit:
+                running = false;
+                break;
+        }
+    };
+
+    bool restart = false;
     while (running) {
+        if (!update_offered && update_check && update_check->found.load()) {
+            update_offered = true;
+            title_items.insert(title_items.begin() + 1, { TitleAct::Update, "UPDATE",
+                "Download Scarborough " + update_check->release.version + " and build the game again with it." });
+            if (title_idx > 0) ++title_idx; // the selected entry moved down
+        }
+        {
+            std::lock_guard<std::mutex> lk(build_st.mtx);
+            restart = build_st.restart;
+        }
+        if (restart) break;
+
         // Consume native folder picker result
         {
             std::lock_guard<std::mutex> lk(folder_pick.mtx);
@@ -1565,28 +1851,19 @@ int main(int argc, char** argv) {
             } else if (ev.type == SDL_EVENT_MOUSE_MOTION) {
                 SDL_RenderCoordinatesFromWindow(ren, ev.motion.x, ev.motion.y, &mx, &my);
                 if (screen == Screen::Title) {
-                    for (int i = 0; i < 3; ++i) {
-                        Rect r{ 340.0f, 344.0f + i * 76.0f, 600.0f, 62.0f };
-                        if (hit(r, mx, my)) title_idx = i;
+                    for (int i = 0; i < static_cast<int>(title_items.size()); ++i) {
+                        if (hit(title_row(i), mx, my)) title_idx = i;
                     }
                 }
             } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN && ev.button.button == SDL_BUTTON_LEFT) {
                 SDL_RenderCoordinatesFromWindow(ren, ev.button.x, ev.button.y, &mx, &my);
                 if (screen == Screen::Title) {
                     if (hit(r_icon, mx, my)) switch_icon();
-                    for (int i = 0; i < 3; ++i) {
-                        Rect r{ 340.0f, 344.0f + i * 76.0f, 600.0f, 62.0f };
-                        if (hit(r, mx, my)) {
+                    for (int i = 0; i < static_cast<int>(title_items.size()); ++i) {
+                        if (hit(title_row(i), mx, my)) {
                             title_idx = i;
-                            if (i == 0 && game_is_built) {
-                                launch_game_detached(game_bin, game_dir);
-                                running = false;
-                            } else if (i == 1) {
-                                val = validate_setup(game_dir, root);
-                                screen = Screen::Setup;
-                            } else if (i == 2) {
-                                running = false;
-                            }
+                            title_activate();
+                            break;
                         }
                     }
                 } else if (screen == Screen::Setup) {
@@ -1617,19 +1894,12 @@ int main(int argc, char** argv) {
                 }
             } else if (sc != SDL_SCANCODE_UNKNOWN) {
                 if (screen == Screen::Title) {
-                    if (sc == SDL_SCANCODE_DOWN || sc == SDL_SCANCODE_S) title_idx = (title_idx + 1) % 3;
-                    else if (sc == SDL_SCANCODE_UP || sc == SDL_SCANCODE_W) title_idx = (title_idx + 2) % 3;
+                    const int n = static_cast<int>(title_items.size());
+                    if (sc == SDL_SCANCODE_DOWN || sc == SDL_SCANCODE_S) title_idx = (title_idx + 1) % n;
+                    else if (sc == SDL_SCANCODE_UP || sc == SDL_SCANCODE_W) title_idx = (title_idx + n - 1) % n;
                     else if (sc == SDL_SCANCODE_I && !ev.key.repeat) switch_icon();
                     else if (sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_SPACE) {
-                        if (title_idx == 0 && game_is_built) {
-                            launch_game_detached(game_bin, game_dir);
-                            running = false;
-                        } else if (title_idx == 1) {
-                            val = validate_setup(game_dir, root);
-                            screen = Screen::Setup;
-                        } else if (title_idx == 2) {
-                            running = false;
-                        }
+                        title_activate();
                     } else if (sc == SDL_SCANCODE_ESCAPE) {
                         running = false;
                     }
@@ -1706,13 +1976,13 @@ int main(int argc, char** argv) {
             }
 
             // Fiery centered menu list
-            for (int i = 0; i < 3; ++i) {
-                std::string label = title_labels[i];
+            for (int i = 0; i < static_cast<int>(title_items.size()); ++i) {
+                const std::string& label = title_items[i].label;
                 float fsz = 50.0f;
                 float trk = 3.2f;
                 float tw = f_serif_bold.measure(label, fsz, trk);
                 float tx = (WIN_W - tw) * 0.5f;
-                float ty = 348.0f + i * 76.0f;
+                float ty = title_row(i).y + 4.0f;
 
                 if (i == title_idx) {
                     // Warm ember halo behind focused item
@@ -1726,7 +1996,7 @@ int main(int argc, char** argv) {
             }
 
             // Bottom description line (parchment serif)
-            std::string desc = title_descs[title_idx];
+            const std::string& desc = title_items[title_idx].desc;
             float dw = f_serif.measure(desc, 26.0f, 0.5f);
             f_serif.draw(ren, desc, (WIN_W - dw) * 0.5f, 628.0f, 26.0f, col_bright, 0.5f);
 
@@ -1859,9 +2129,19 @@ int main(int argc, char** argv) {
             std::string slbl;
             std::string subs[4];
             std::vector<std::string> logs;
-            bool fin = false, ok = false;
+            bool fin = false, ok = false, updating = false;
             {
                 std::lock_guard<std::mutex> lk(build_st.mtx);
+                updating = build_st.updating;
+                if (build_st.download_size > 0) {
+                    std::error_code ec;
+                    const auto got = fs::file_size(build_st.download, ec);
+                    if (!ec) {
+                        build_st.progress = std::min(0.8f, 0.8f * static_cast<float>(got) / static_cast<float>(build_st.download_size));
+                        build_st.stage_subs[0] = std::to_string(got / 1000000) + " of " +
+                                                 std::to_string(build_st.download_size / 1000000) + " MB";
+                    }
+                }
                 cur_stage = build_st.stage;
                 prog = build_st.progress;
                 slbl = build_st.stage_label;
@@ -1888,12 +2168,19 @@ int main(int argc, char** argv) {
 
             // Right: 4 Roman-numeral build stages
             const char* roman[4] = { "I", "II", "III", "IV" };
-            const char* names[4] = {
+            const char* build_names[4] = {
                 "Verify Steam copy",
                 "Build static recompiler",
                 "Lift Bayonetta.exe",
                 "Compile native binary"
             };
+            const char* update_names[4] = {
+                "Download the update",
+                "Check the download",
+                "Unpack the new files",
+                "Install and restart"
+            };
+            const char* const* names = updating ? update_names : build_names;
             for (int i = 0; i < 4; ++i) {
                 float sy = 132.0f + i * 62.0f;
                 bool is_done = (i < cur_stage);
@@ -1942,7 +2229,7 @@ int main(int argc, char** argv) {
                                 rgba_f(23, 7, 8, 255));
                 draw_border(ren, r_to_title.x, r_to_title.y, r_to_title.w, r_to_title.h, 1.2f,
                             ht ? col_parchment : rgba_f(138, 111, 74, 160));
-                const char* tlbl = ok ? "Title Screen" : "Back to Setup";
+                const char* tlbl = ok || updating ? "Title Screen" : "Back to Setup";
                 float tw = f_serif.measure(tlbl, 21.0f);
                 f_serif.draw(ren, tlbl, r_to_title.x + (r_to_title.w - tw) * 0.5f, r_to_title.y + 11.0f, 21.0f, col_parchment);
             }
@@ -1992,6 +2279,12 @@ int main(int argc, char** argv) {
     }
 
     build_st.cancel_req.store(true);
+    {
+        // don't keep the player waiting for a download they closed the window on. The lock keeps the update from
+        // reaching the install step, which has to finish once it has started.
+        std::lock_guard<std::mutex> lk(build_st.mtx);
+        if (build_st.updating && build_st.running && build_st.stage < 3) std::_Exit(0);
+    }
     if (build_thread.joinable()) build_thread.join();
 
     if (logo_tex) SDL_DestroyTexture(logo_tex);
@@ -2006,5 +2299,6 @@ int main(int argc, char** argv) {
     SDL_DestroyRenderer(ren);
     SDL_DestroyWindow(win);
     SDL_Quit();
+    if (restart) restart_launcher(root);
     return 0;
 }
