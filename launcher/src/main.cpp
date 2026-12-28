@@ -1297,6 +1297,31 @@ inline bool hit(const Rect& r, float mx, float my) {
 
 enum class Screen { Title, Setup, Build };
 
+// The key a controller event stands for, so the screens only have to handle keys. Unknown means none.
+SDL_Scancode pad_key(const SDL_Event& ev, int& stick_dir) {
+    if (ev.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
+        switch (ev.gbutton.button) {
+            case SDL_GAMEPAD_BUTTON_DPAD_UP:   return SDL_SCANCODE_UP;
+            case SDL_GAMEPAD_BUTTON_DPAD_DOWN: return SDL_SCANCODE_DOWN;
+            case SDL_GAMEPAD_BUTTON_SOUTH:
+            case SDL_GAMEPAD_BUTTON_START:     return SDL_SCANCODE_RETURN;
+            case SDL_GAMEPAD_BUTTON_EAST:      return SDL_SCANCODE_ESCAPE;
+            default:                           return SDL_SCANCODE_UNKNOWN;
+        }
+    }
+    if (ev.type == SDL_EVENT_GAMEPAD_AXIS_MOTION && ev.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTY) {
+        // one step per push: it has to come back near the centre first, otherwise a shaky stick steps twice
+        const int v = ev.gaxis.value;
+        if (std::abs(v) < 8000) stick_dir = 0;
+        const int dir = v > 20000 ? 1 : v < -20000 ? -1 : 0;
+        if (dir && dir != stick_dir) {
+            stick_dir = dir;
+            return dir > 0 ? SDL_SCANCODE_DOWN : SDL_SCANCODE_UP;
+        }
+    }
+    return SDL_SCANCODE_UNKNOWN;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1317,6 +1342,10 @@ int main(int argc, char** argv) {
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         std::fprintf(stderr, "[scarborough-launcher] SDL_Init failed: %s\n", SDL_GetError());
         return 1;
+    }
+    // the launcher still works with a mouse and keyboard, so this one isn't fatal
+    if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
+        std::fprintf(stderr, "[scarborough-launcher] No controller support: %s\n", SDL_GetError());
     }
 
     SDL_WindowFlags wflags = SDL_WINDOW_HIGH_PIXEL_DENSITY;
@@ -1512,6 +1541,7 @@ int main(int argc, char** argv) {
     bool running = true;
     float mx = -1, my = -1;
     int frame_no = 0;
+    int stick_dir = 0;
 
     while (running) {
         // Consume native folder picker result
@@ -1525,9 +1555,13 @@ int main(int argc, char** argv) {
         }
 
         SDL_Event ev;
-        while (SDL_PollEvent(&ev)) {
+        // stops at the event that quits, otherwise A and Start pressed together would start the game twice
+        while (running && SDL_PollEvent(&ev)) {
+            const SDL_Scancode sc = ev.type == SDL_EVENT_KEY_DOWN ? ev.key.scancode : pad_key(ev, stick_dir);
             if (ev.type == SDL_EVENT_QUIT) {
                 running = false;
+            } else if (ev.type == SDL_EVENT_GAMEPAD_ADDED) {
+                SDL_OpenGamepad(ev.gdevice.which); // SDL only sends input from opened controllers
             } else if (ev.type == SDL_EVENT_MOUSE_MOTION) {
                 SDL_RenderCoordinatesFromWindow(ren, ev.motion.x, ev.motion.y, &mx, &my);
                 if (screen == Screen::Title) {
@@ -1581,8 +1615,7 @@ int main(int argc, char** argv) {
                         screen = game_is_built ? Screen::Title : Screen::Setup;
                     }
                 }
-            } else if (ev.type == SDL_EVENT_KEY_DOWN) {
-                SDL_Scancode sc = ev.key.scancode;
+            } else if (sc != SDL_SCANCODE_UNKNOWN) {
                 if (screen == Screen::Title) {
                     if (sc == SDL_SCANCODE_DOWN || sc == SDL_SCANCODE_S) title_idx = (title_idx + 1) % 3;
                     else if (sc == SDL_SCANCODE_UP || sc == SDL_SCANCODE_W) title_idx = (title_idx + 2) % 3;
