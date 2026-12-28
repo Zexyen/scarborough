@@ -329,6 +329,17 @@ static const char* kToneCurveGlsl = R"(vec4 sc_curve(sampler2D s, vec2 uv) {
 }
 )";
 
+// MSAA only smooths the edges of triangles, and leaves and grass are pictures cut out of large triangles by their
+// alpha, so their edges stay hard and flicker as the camera moves. Turn the distance to the cut, in pixels, into
+// the share of samples the pixel keeps, so Anti-Aliasing covers these edges too.
+static const char* kCutoutGlsl = R"(void sc_cutout(float a) {
+  float n = ps_cutout_aa.x;
+  float keep = floor(clamp(a / max(fwidth(a), 1e-5) + 0.5, 0.0, 1.0) * n + 0.5);
+  if (n > 0.0 ? keep < 1.0 : a < 0.0) discard;
+  if (n > 0.0) gl_SampleMask[0] &= (1 << int(keep)) - 1;
+}
+)";
+
 // All nine DoF pixel shaders (filter08_0..4, filtershadow_1..4) add +0.5 / c194 to their point-sampled
 // depth reads (u_tex_1), even though u_tex_0 and u_tex_1 share the same pixel grid. Combined with the
 // quad's +0.5/W UV offset and 720p-equivalent c194, that shifts the DoF mask 1 px left/up at 720p and
@@ -398,6 +409,7 @@ TranslatedShader translate_d3d9_shader_to_spirv(const uint32_t* tokens) {
     std::set<uint32_t> used_samplers;
     int pos_out_idx = -1;
     bool writes_depth = false;
+    bool alpha_cutout = false;
     uint32_t color_out_mask = 0;
 
     size_t i = 1;
@@ -716,7 +728,16 @@ TranslatedShader translate_d3d9_shader_to_spirv(const uint32_t* tokens) {
             case 65: // TEXKILL (src0 is a dst-formatted reg token; always tests unswizzled .xyz < 0)
             {
                 std::string kreg = reg_name(is_ps, reg_type_from_param(srcs[0]), reg_num_from_param(srcs[0]), src_rel[0], src_rel_tok[0]);
-                body << "  if (any(lessThan(" << kreg << ".xyz, vec3(0.0)))) discard;\n";
+                // Leaves, grass and fences test "texture alpha - 0.5" here
+                const std::string sofar = body.str();
+                const size_t def = sofar.rfind("  " + kreg + " = ");
+                const size_t alpha = def == std::string::npos ? def : sofar.find(".wwww + c[", def);
+                if (alpha != std::string::npos && alpha < sofar.find('\n', def)) {
+                    alpha_cutout = true;
+                    body << "  sc_cutout(" << kreg << ".x);\n";
+                } else {
+                    body << "  if (any(lessThan(" << kreg << ".xyz, vec3(0.0)))) discard;\n";
+                }
                 break;
             }
             case 66: // TEXLD / TEXLDP / TEXLDB
@@ -831,6 +852,7 @@ TranslatedShader translate_d3d9_shader_to_spirv(const uint32_t* tokens) {
         glsl << "  ivec4 ps_ci[16];\n";
         glsl << "  int ps_cb[16];\n";
         glsl << "  vec4 ps_alpha_test;\n"; // x=enabled, y=ref, z=func(1..8), w=blur tap scale (kBlurTapGlsl)
+        glsl << "  vec4 ps_cutout_aa;\n";  // x=samples to spread cut-out edges over, 0 = hard edge (kCutoutGlsl)
         glsl << "};\n";
     }
 
@@ -903,6 +925,7 @@ TranslatedShader translate_d3d9_shader_to_spirv(const uint32_t* tokens) {
         }
         std::string ps_body = body.str();
         if (soften_shadow_receiver(ps_body)) glsl << kShadowSoftGlsl;
+        if (alpha_cutout) glsl << kCutoutGlsl;
         // A blur pass reads c194 and takes several taps of sampler 0 around the pixel. The tap on the pixel
         // itself stays as it is: other full screen passes (SSAO) copy the picture through it.
         replace_all(ps_body, "SC_TAP(u_tex_0, v_in[0].xy)", "texture(u_tex_0, v_in[0].xy)");
@@ -962,6 +985,7 @@ TranslatedShader translate_d3d9_shader_to_spirv(const uint32_t* tokens) {
         }
         glsl << "  vec4 oC[4];" << unrolled(4, "oC[#] = vec4(0.0);") << "\n";
         glsl << "  vec4 oDepth = vec4(gl_FragCoord.z);\n";
+        if (alpha_cutout) glsl << "  gl_SampleMask[0] = -1;\n";
         glsl << defs.str();
         glsl << ps_body;
         glsl << "  if (ps_alpha_test.x > 0.5) {\n";

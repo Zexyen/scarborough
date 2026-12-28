@@ -646,7 +646,7 @@ struct alignas(16) ShaderConstBlock {
     int32_t  ci[16 * 4];
     int32_t  cb[16 * 4]; // std140 int array stride = 16 bytes
     float    alpha_test[4]; // PS: alpha test params; VS: half-pixel offset (+1/vp_w, -1/vp_h), point size scale, 0
-    float    clip_plane[4]; // VS: user clip plane 0 in clip space, all zero when D3DRS_CLIPPLANEENABLE bit 0 is off
+    float    clip_plane[4]; // VS: user clip plane 0 in clip space, all zero when D3DRS_CLIPPLANEENABLE bit 0 is off; PS: cut-out edge samples, 0, 0, 0
 };
 
 // ---------------- Cache Keys ----------------
@@ -2814,6 +2814,13 @@ struct D3D9Device {
             ps_consts.alpha_test[0] = at_en;
             ps_consts.alpha_test[1] = at_ref;
             ps_consts.alpha_test[2] = at_fn;
+            ps_consts_dirty = true;
+        }
+        // Only solid things that write depth: glows and smoke already fade out through their alpha
+        const VkImageRec* rt0 = active_rt[0] ? get_surface_image(active_rt[0]) : nullptr;
+        const float cutout = (rt0 && rt0->samples > 1 && render_states[14]) ? static_cast<float>(rt0->samples) : 0.0f;
+        if (ps_consts.clip_plane[0] != cutout) {
+            ps_consts.clip_plane[0] = cutout;
             ps_consts_dirty = true;
         }
 
