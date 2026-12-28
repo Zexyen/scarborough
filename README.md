@@ -28,6 +28,7 @@ A native 64-bit **Linux & Windows** static recompilation of **Bayonetta 1 PC** (
   - **Player & Tools:** 3rd Accessory Slot, D-Pad Weapon Sets (store weapon pairs on the D-Pad and load them into your other set mid-fight), Difficulty Override, Refill HP & Magic, and Halo grants. Camera speed uses the game's own Camera option.
 - **Patch-Only Native Launcher (`launcher/src/main.cpp`)**
   - Auto-detects your Steam Bayonetta installation (via `libraryfolders.vdf` on Linux and Steam Registry + `libraryfolders.vdf` on Windows), validates `Bayonetta.exe` (PE32) and `data/*.cpk`, lifts and compiles the native binary with live Umbran seal progress, and launches `scarborough`.
+  - Works with a mouse, a keyboard or a controller: D-pad or left stick to move, A or Start to confirm, B to go back. Picking the game folder yourself with Browse still needs a mouse.
 
 ## Quick Start (Windows x64)
 
