@@ -135,6 +135,13 @@ constexpr uint32_t VA_PAD_STATE          = 0x05acc0e8u;
 // player's own copy of the pad (+0x94b48) and falls without one; in mode 1 (+0x93a1c) it wants the stick moved
 // (0xf0000) in place of the button. The prompt manager only draws these gauges. HOOKED_FUNCS.
 constexpr uint32_t VA_PLAYER_GAUGE_FN    = 0x009cd070u;
+// thiscall(player): the updates of two dodge moves, called only through the move table (0x5b25848): 0x11, the ordinary dodge,
+// and 0x12, the slower one that ends a row of dodges. A dodged attack starts Witch Time here, but when the character is Jeanne
+// only if its type [player+0x90f04] is 0x178 (checks at 0x008ef3b2 and 0x008effe5). The first one also gives
+// her 8 frames to dodge in on every difficulty, where Bayonetta gets 17, 12 or 8. BayoHook's "Standardized Witch Time" only skips the check at 0x008ef3b2.
+constexpr uint32_t VA_DODGE_UPDATE_FN    = 0x008ee7f0u;
+constexpr uint32_t VA_DODGE_UPDATE_2_FN  = 0x008efb90u;
+constexpr uint32_t VA_CHARACTER          = 0x05aa7484u; // 0 = Bayonetta, 1 = Jeanne, 2 = Little King Zero
 // cdecl(): the sound update. Two jobs that run side by side in every frame call it (0x49dc42 after the game update,
 // 0x49dfb5 at the start of the audio job), and it has no lock. HOOKED_FUNCS.
 constexpr uint32_t VA_SOUND_UPDATE_FN    = 0x00514160u;
@@ -264,6 +271,8 @@ GuestFunc   g_orig_gauge_draw  = nullptr;
 GuestFunc   g_orig_timing_update = nullptr;
 GuestFunc   g_orig_mash_update = nullptr;
 GuestFunc   g_orig_player_gauge = nullptr;
+GuestFunc   g_orig_dodge_update = nullptr;
+GuestFunc   g_orig_dodge_update_2 = nullptr;
 GuestFunc   g_orig_sound_update = nullptr;
 GuestFunc   g_orig_track_prepare = nullptr;
 GuestFunc   g_orig_cam_gameplay = nullptr;
@@ -333,6 +342,7 @@ void save_settings() {
     f << "color_16bit="     << (g_settings.color_16bit ? 1 : 0) << "\n";
     f << "cutscenes_60fps=" << (g_settings.cutscenes_60fps ? 1 : 0) << "\n";
     f << "easier_mashing=" << (g_settings.easier_mashing ? 1 : 0) << "\n";
+    f << "jeanne_witch_time=" << (g_settings.jeanne_witch_time ? 1 : 0) << "\n";
     f << "qte_mode="        << g_settings.qte_mode << "\n";
     f << "god_mode="        << (g_settings.god_mode ? 1 : 0) << "\n";
     f << "inf_magic="       << (g_settings.inf_magic ? 1 : 0) << "\n";
@@ -371,6 +381,7 @@ void load_settings() {
         else if (k == "color_16bit") g_settings.color_16bit = (v != 0);
         else if (k == "cutscenes_60fps") g_settings.cutscenes_60fps = (v != 0);
         else if (k == "easier_mashing") g_settings.easier_mashing = (v != 0);
+        else if (k == "jeanne_witch_time") g_settings.jeanne_witch_time = (v != 0);
         else if (k == "qte_mode")   g_settings.qte_mode = std::clamp(v, 0, 2);
         else if (k == "no_camera_roll") g_settings.no_camera_roll = (v != 0);
         else if (k == "god_mode")   g_settings.god_mode = (v != 0);
@@ -827,6 +838,17 @@ void hook_player_gauge(CpuCtx* __restrict ctx) {
     wr32(mem, in, real);
 }
 
+// "Jeanne Witch Time Like Bayonetta": the dodge updates only read the character for Jeanne's stricter Witch Time, so
+// they get to see Bayonetta while they run
+static void dodge_update(CpuCtx* __restrict ctx, GuestFunc orig) {
+    const bool swap = g_settings.jeanne_witch_time && rd32(ctx->mem, VA_CHARACTER) == 1u;
+    if (swap) wr32(ctx->mem, VA_CHARACTER, 0u);
+    orig(ctx);
+    if (swap) wr32(ctx->mem, VA_CHARACTER, 1u);
+}
+void hook_dodge_update(CpuCtx* __restrict ctx) { dodge_update(ctx, g_orig_dodge_update); }
+void hook_dodge_update_2(CpuCtx* __restrict ctx) { dodge_update(ctx, g_orig_dodge_update_2); }
+
 // One sound update at a time (issue #71). While the game pauses or quits the game update is short, so both jobs can get
 // here together; each then deletes the same finished sound and the second one reads the cleared block (0x00c58208).
 void hook_sound_update(CpuCtx* __restrict ctx) {
@@ -1145,6 +1167,13 @@ static const MenuItemDef kTab1Items[] = {
         "Button mash prompts need far fewer presses, like BayoHook's Easier Mashing.",
         []() -> std::string { return yes_no(g_settings.easier_mashing); },
         [](int) { g_settings.easier_mashing = !g_settings.easier_mashing; save_settings(); },
+        false
+    },
+    {
+        "Jeanne Witch Time Like Bayonetta",
+        "Jeanne gets Witch Time from a normal dodge, with the same timing as Bayonetta, instead of needing Moth Within.",
+        []() -> std::string { return yes_no(g_settings.jeanne_witch_time); },
+        [](int) { g_settings.jeanne_witch_time = !g_settings.jeanne_witch_time; save_settings(); },
         false
     },
     {
@@ -2669,6 +2698,10 @@ void mods_init(uint8_t* guest_mem) {
         if (!g_orig_mash_update) register_guest_hook(VA_MASH_UPDATE_FN, nullptr);
         g_orig_player_gauge = register_guest_hook(VA_PLAYER_GAUGE_FN, &hook_player_gauge);
         if (!g_orig_player_gauge) register_guest_hook(VA_PLAYER_GAUGE_FN, nullptr);
+        g_orig_dodge_update = register_guest_hook(VA_DODGE_UPDATE_FN, &hook_dodge_update);
+        if (!g_orig_dodge_update) register_guest_hook(VA_DODGE_UPDATE_FN, nullptr);
+        g_orig_dodge_update_2 = register_guest_hook(VA_DODGE_UPDATE_2_FN, &hook_dodge_update_2);
+        if (!g_orig_dodge_update_2) register_guest_hook(VA_DODGE_UPDATE_2_FN, nullptr);
         g_orig_sound_update = register_guest_hook(VA_SOUND_UPDATE_FN, &hook_sound_update);
         if (!g_orig_sound_update) register_guest_hook(VA_SOUND_UPDATE_FN, nullptr);
         g_orig_track_prepare = register_guest_hook(VA_TRACK_PREPARE_FN, &hook_track_prepare);
