@@ -145,6 +145,13 @@ constexpr uint32_t VA_CHARACTER          = 0x05aa7484u; // 0 = Bayonetta, 1 = Je
 // cdecl(): the sound update. Two jobs that run side by side in every frame call it (0x49dc42 after the game update,
 // 0x49dfb5 at the start of the audio job), and it has no lock. HOOKED_FUNCS.
 constexpr uint32_t VA_SOUND_UPDATE_FN    = 0x00514160u;
+// cdecl(): the frame limiters for 60 and 30 fps. They sleep until the deadline and then add one frame to it. Both the
+// deadline and the frame's length are float milliseconds, and the deadline counts from the start of the game. HOOKED_FUNCS.
+constexpr uint32_t VA_LIMIT_60_FN        = 0x00c54b40u;
+constexpr uint32_t VA_LIMIT_30_FN        = 0x00c54340u;
+constexpr uint32_t VA_FRAME_DEADLINE     = 0x05bb9528u;
+constexpr uint32_t VA_FRAME_MS_60        = 0x00da99b8u; // 16.683
+constexpr uint32_t VA_FRAME_MS_30        = 0x00da99b4u; // 33.367
 // thiscall(bank, id) -> 1 if a cutscene should prepare this track: start it paused while the cutscene loads and only
 // release it on its frame. It is bit 6 of the track's entry, which the game's files set for 4 of their cutscene tracks.
 // Only the cutscene code asks. The file data is at [bank+0x18]: name at +0x8, count at +0x18, u16 id map at [+0x1c],
@@ -274,6 +281,8 @@ GuestFunc   g_orig_player_gauge = nullptr;
 GuestFunc   g_orig_dodge_update = nullptr;
 GuestFunc   g_orig_dodge_update_2 = nullptr;
 GuestFunc   g_orig_sound_update = nullptr;
+GuestFunc   g_orig_limit_60    = nullptr;
+GuestFunc   g_orig_limit_30    = nullptr;
 GuestFunc   g_orig_track_prepare = nullptr;
 GuestFunc   g_orig_cam_gameplay = nullptr;
 GuestFunc   g_orig_screen_quad_init = nullptr;
@@ -856,6 +865,25 @@ void hook_sound_update(CpuCtx* __restrict ctx) {
     std::lock_guard<std::mutex> lock(mtx);
     g_orig_sound_update(ctx);
 }
+
+// Keep the frame rate exact however long the game has been open (issue #147). A float this big only holds steps of 0.125 ms
+// after 17 minutes and 0.25 ms after 35, so 60 fps became 60.15 and then 59.7. Cutscenes drifted off their sound, and every
+// 25 to 30 seconds the frame pacer (0x0049e0d0) made up 100 ms at once. So carry what the rounding lost to the next frame.
+void limit_frame(CpuCtx* ctx, GuestFunc orig, uint32_t frame_ms_va) {
+    static float  last = 0.0f;
+    static double lost = 0.0;
+    const float before = rdf32(ctx->mem, VA_FRAME_DEADLINE), frame_ms = rdf32(ctx->mem, frame_ms_va);
+    orig(ctx);
+    if (before != last) lost = 0.0; // the pacer moved it
+    last = rdf32(ctx->mem, VA_FRAME_DEADLINE);
+    if (last != before + frame_ms) { lost = 0.0; return; } // running late, so the limiter started over from now
+    const double exact = static_cast<double>(before) + frame_ms + lost;
+    last = static_cast<float>(exact);
+    lost = exact - last;
+    wrf32(ctx->mem, VA_FRAME_DEADLINE, last);
+}
+void hook_limit_60(CpuCtx* __restrict ctx) { limit_frame(ctx, g_orig_limit_60, VA_FRAME_MS_60); }
+void hook_limit_30(CpuCtx* __restrict ctx) { limit_frame(ctx, g_orig_limit_30, VA_FRAME_MS_30); }
 
 // Prepare every streamed cutscene track (issue #118). One that is not prepared needs about 0.1 s before its first sample,
 // and the frame pacer (0x0049e0d0) then holds a single frame that long so the picture waits for the sound.
@@ -2704,6 +2732,10 @@ void mods_init(uint8_t* guest_mem) {
         if (!g_orig_dodge_update_2) register_guest_hook(VA_DODGE_UPDATE_2_FN, nullptr);
         g_orig_sound_update = register_guest_hook(VA_SOUND_UPDATE_FN, &hook_sound_update);
         if (!g_orig_sound_update) register_guest_hook(VA_SOUND_UPDATE_FN, nullptr);
+        g_orig_limit_60 = register_guest_hook(VA_LIMIT_60_FN, &hook_limit_60);
+        if (!g_orig_limit_60) register_guest_hook(VA_LIMIT_60_FN, nullptr);
+        g_orig_limit_30 = register_guest_hook(VA_LIMIT_30_FN, &hook_limit_30);
+        if (!g_orig_limit_30) register_guest_hook(VA_LIMIT_30_FN, nullptr);
         g_orig_track_prepare = register_guest_hook(VA_TRACK_PREPARE_FN, &hook_track_prepare);
         if (!g_orig_track_prepare) register_guest_hook(VA_TRACK_PREPARE_FN, nullptr);
         // This one replaces the whole function, so an exe where it is not lifted keeps its own
