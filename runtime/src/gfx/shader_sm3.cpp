@@ -956,6 +956,7 @@ TranslatedShader translate_d3d9_shader_to_spirv(const uint32_t* tokens) {
         if (count_sub(ps_body, "texture(u_tex_1, r[") == 3 && out.sampler_mask == 0x3u && defs.str().find("0.586610973") != std::string::npos) {
             replace_all(ps_body, "texture(u_tex_1, ", "sc_curve(u_tex_1, ");
             glsl << kToneCurveGlsl;
+            out.is_tone_map = true;
         }
         glsl << "vec4 c_rel(int i) {\n  i = clamp(i, 0, 255);\n" << rel_defs.str() << "  return ps_c[i];\n}\n";
         glsl << "void main() {\n";

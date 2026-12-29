@@ -938,6 +938,7 @@ struct D3D9Device {
     uint64_t vs_quad_hp_vp = 0; // viewport the last pushed fullscreen quad half-pixel offset was scaled for, 0 if not scaled
     bool ps_taps_fixed = false; // whether the pixel shader constants last pushed carry the 720p-equivalent c194
     bool ps_bloom_fixed = false; // whether they carry the 1280x720 c194 of the bloom blur
+    bool ps_tint_fixed = false; // whether they carry the weakened tint of the Colour Filter setting
 
     uint32_t render_states[256] = {};
     uint32_t sampler_states[16][16] = {};
@@ -2886,13 +2887,25 @@ struct D3D9Device {
         // level in a 320x176 target and the game puts that size in c194. The taps then land four times too far
         // apart and the glow breaks up into faint copies. Report 1280x720, which gives the glow the consoles have.
         const bool fix_bloom = ps->translated.c194_is_blur && sw == 320.0f && sh == 176.0f && active_rt[0] && active_rt[0]->is_dof_rt;
-        if (ps_consts_dirty || !f.ubo_ps_pushed || fix_taps != ps_taps_fixed || fix_bloom != ps_bloom_fixed) {
+        // The game tints the finished scene by multiplying it with c184. Colour Filter pulls that towards the grey
+        // of the same brightness, so the picture doesn't get darker or lighter as the tint goes.
+        const int tint_pct = mods_get_settings().colour_filter_pct;
+        const bool fix_tint = ps->translated.is_tone_map && tint_pct < 100;
+        if (ps_consts_dirty || !f.ubo_ps_pushed || fix_taps != ps_taps_fixed || fix_bloom != ps_bloom_fixed || fix_tint != ps_tint_fixed) {
             ps_taps_fixed = fix_taps;
             ps_bloom_fixed = fix_bloom;
+            ps_tint_fixed = fix_tint;
             if (fix_taps) { ps_size[0] = sw * 720.0f / sh; ps_size[1] = 720.0f; }
             if (fix_bloom) { ps_size[0] = 1280.0f; ps_size[1] = 720.0f; }
             ps_consts.alpha_test[3] = fix_taps ? sh / 720.0f : 0.0f; // blur taps average over 720p-sized pixels (kBlurTapGlsl)
+            float* tint = &ps_consts.c[184 * 4];
+            const float tint_game[3] = { tint[0], tint[1], tint[2] };
+            if (fix_tint) {
+                const float grey = 0.299f * tint[0] + 0.587f * tint[1] + 0.114f * tint[2];
+                for (int i = 0; i < 3; ++i) tint[i] = grey + (tint[i] - grey) * static_cast<float>(tint_pct) / 100.0f;
+            }
             push_ubo_slot(ps_consts, f.cur_ps_ubo_buf, f.cur_ps_ubo_off);
+            std::copy_n(tint_game, 3, tint);
             if (fix_taps || fix_bloom) { ps_size[0] = sw; ps_size[1] = sh; }
             ps_consts_dirty = false;
             f.ubo_ps_pushed = true;
