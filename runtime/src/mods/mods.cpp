@@ -89,6 +89,12 @@ constexpr uint32_t VA_WEAPON_SET_FN       = 0x00433140u; // cdecl(set, slot 0 = 
 constexpr uint32_t VA_WEAPON_RELOAD_FN    = 0x00433430u; // cdecl(1): reload weapon models, as the equip menu does (0xafc509)
 constexpr uint32_t VA_WEAPON_LOADER_STATE = 0x05bb8b64u; // 0 = idle
 constexpr uint32_t VA_TAKE_DAMAGE_FN      = 0x00457240u; // Behavior::TakeDamage(int32 dmg, int32 nonlethal, int32 unk)
+// thiscall(player, int32 dmg, int32 nonlethal): what actually hurts the player, called directly instead of through the
+// vtable. It takes the damage off PL_HP_LEFT right away, and the health bar (PL_HP) then drains down to that. In Alfheim
+// it takes one of the hits you have left, whatever the damage is. HOOKED_FUNCS.
+constexpr uint32_t VA_PLAYER_DAMAGE_FN    = 0x009d4260u;
+constexpr uint32_t PL_HP                  = 0x6b4u;
+constexpr uint32_t PL_HP_LEFT             = 0x93508u;
 // thiscall: blends two keyframes of scene colour parameters into ecx. BayoHook's "Disable Gradient" zeroes the float at
 // ecx+0x70 (its patch at 0x0043b06f, the only store to it; nothing after it in the function reads it back). The lifter
 // calls it through dispatch (HOOKED_FUNCS in tools/recomp/src/lifter.rs), so this hook sees every call.
@@ -247,6 +253,7 @@ int64_t     g_room_jump_room   = -1;    // SCARBOROUGH_ROOM_JUMP=<room hex>[:<ph
 uint32_t    g_room_jump_phase  = 0;
 bool        g_hud_flag_forced  = false;
 GuestFunc   g_orig_take_damage = nullptr;
+GuestFunc   g_orig_player_damage = nullptr;
 GuestFunc   g_orig_gradient_blend = nullptr;
 GuestFunc   g_orig_bloom_draw     = nullptr;
 GuestFunc   g_orig_gfx_build_rows = nullptr;
@@ -664,6 +671,17 @@ void hook_take_damage(CpuCtx* __restrict ctx) {
     } else {
         ctx->esp += 16u;
     }
+}
+
+void hook_player_damage(CpuCtx* __restrict ctx) {
+    if (!g_settings.god_mode) { g_orig_player_damage(ctx); return; }
+    ctx->esp += 12u; // ret 8. Zero damage would still cost a hit in Alfheim, so skip the whole thing
+}
+
+// Both values, otherwise the bar drains back to the old health and that counts as damage taken in the verse results
+void set_player_hp(uint8_t* mem, uint32_t pl, int32_t hp) {
+    wr32(mem, pl + PL_HP, static_cast<uint32_t>(hp));
+    wr32(mem, pl + PL_HP_LEFT, static_cast<uint32_t>(hp));
 }
 
 void hook_gradient_blend(CpuCtx* __restrict ctx) {
@@ -2287,14 +2305,15 @@ void apply_engine_mods(CpuCtx* ctx) {
         wrf32(mem, VA_MAGIC_GAUGE, max_magic);
     }
 
-    // 8. Player Object Cheats (cPl0000* at 0xef5a60: +0x6b4 = cur_hp, +0x6bc = max_hp)
+    // 8. Player Object Cheats (cPl0000* at 0xef5a60: +0x6bc = max_hp)
     uint32_t pl = rd32(mem, VA_PLAYER_PTR);
     if (is_valid_guest_ptr(pl)) {
         if (pl != g_prev_player_ptr) {
             g_prev_player_ptr = pl;
             g_tracked_max_hp = static_cast<int32_t>(rd32(mem, pl + 0x6bcu));
         }
-        int32_t cur_hp = static_cast<int32_t>(rd32(mem, pl + 0x6b4u));
+        int32_t cur_hp = static_cast<int32_t>(rd32(mem, pl + PL_HP));
+        int32_t hp_left = static_cast<int32_t>(rd32(mem, pl + PL_HP_LEFT));
         int32_t native_max_hp = static_cast<int32_t>(rd32(mem, pl + 0x6bcu));
         if (native_max_hp >= 100 && native_max_hp < 100000) {
             g_tracked_max_hp = native_max_hp;
@@ -2304,13 +2323,13 @@ void apply_engine_mods(CpuCtx* ctx) {
         int32_t full_hp = (g_tracked_max_hp >= 100) ? g_tracked_max_hp : 1000;
 
         if (g_refill_req && cur_hp > 0) {
-            wr32(mem, pl + 0x6b4u, static_cast<uint32_t>(full_hp));
+            set_player_hp(mem, pl, full_hp);
         }
-        // God Mode damage is zeroed in hook_take_damage; this covers HP changes that bypass it.
+        // hook_player_damage stops God Mode damage; this covers HP changes that bypass it.
         if (g_settings.god_mode && cur_hp > 0) {
-            if (cur_hp < full_hp) wr32(mem, pl + 0x6b4u, static_cast<uint32_t>(full_hp));
-        } else if (g_settings.one_hp_mode && cur_hp > 1) {
-            wr32(mem, pl + 0x6b4u, 1u);
+            if (cur_hp < full_hp || hp_left < full_hp) set_player_hp(mem, pl, full_hp);
+        } else if (g_settings.one_hp_mode && cur_hp > 0 && (cur_hp > 1 || hp_left > 1)) {
+            set_player_hp(mem, pl, 1);
         }
     } else {
         g_prev_player_ptr = 0;
@@ -2624,6 +2643,8 @@ void mods_init(uint8_t* guest_mem) {
         if (g_orig_take_damage) {
             std::fprintf(stderr, "[scarborough mods] Hooked Behavior::TakeDamage (0x%08x)\n", VA_TAKE_DAMAGE_FN);
         }
+        g_orig_player_damage = register_guest_hook(VA_PLAYER_DAMAGE_FN, &hook_player_damage);
+        if (!g_orig_player_damage) register_guest_hook(VA_PLAYER_DAMAGE_FN, nullptr);
         g_orig_gradient_blend = register_guest_hook(VA_GRADIENT_BLEND_FN, &hook_gradient_blend);
         if (!g_orig_gradient_blend) {
             register_guest_hook(VA_GRADIENT_BLEND_FN, nullptr); // not lifted: leave the slot as it was
