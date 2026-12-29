@@ -1981,12 +1981,15 @@ struct D3D9Device {
             VkSemaphoreCreateInfo sci{}; sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
             vkCreateSemaphore(device, &sci, nullptr, &f.image_available);
 
-            FrameData::UboChunk ubo_chunk{};
-            if (create_buffer(UBO_CHUNK_BYTES,
-                              VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-                              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                              ubo_chunk.buf, ubo_chunk.alloc)) {
-                f.ubo_chunks.push_back(ubo_chunk);
+            // Heavy frames need a second one, and making it in the middle of a cutscene could freeze it for 160 ms (#147)
+            for (int c = 0; c < 2; ++c) {
+                FrameData::UboChunk ubo_chunk{};
+                if (create_buffer(UBO_CHUNK_BYTES,
+                                  VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                  ubo_chunk.buf, ubo_chunk.alloc)) {
+                    f.ubo_chunks.push_back(ubo_chunk);
+                }
             }
             create_buffer(UPLOAD_RING_BYTES,
                           VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
