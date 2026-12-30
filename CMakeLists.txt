@@ -229,6 +229,17 @@ else()
         "  Run scarborough-launcher to locate Bayonetta and build the native game binary.")
 endif()
 
+# otherwise Windows opens a console window beside the launcher and the game, and closing it kills them (#156)
+foreach(target scarborough-launcher scarborough scarborough-runtime-check)
+    if(TARGET ${target})
+        set_target_properties(${target} PROPERTIES WIN32_EXECUTABLE ON)
+        if(MSVC)
+            # MSVC wants a WinMain for these unless it's told to start at main
+            target_link_options(${target} PRIVATE /ENTRY:mainCRTStartup)
+        endif()
+    endif()
+endforeach()
+
 # the runtime names its version at the top of scarborough.log (runtime/src/main.cpp)
 foreach(target scarborough scarborough-runtime-check)
     if(TARGET ${target})
