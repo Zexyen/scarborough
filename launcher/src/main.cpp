@@ -717,11 +717,12 @@ std::string detect_steam_bayonetta_dir() {
 
 bool cmd_exists(const char* name) {
 #ifdef _WIN32
-    std::string cmd = std::string("where ") + name + " >nul 2>&1";
+    // not std::system: the launcher has no console, so each call would flash one up
+    return SearchPathA(nullptr, name, ".exe", 0, nullptr, nullptr) != 0;
 #else
     std::string cmd = std::string("command -v ") + name + " >/dev/null 2>&1";
-#endif
     return std::system(cmd.c_str()) == 0;
+#endif
 }
 
 // A release folder ships the lifter and a clang (deps/llvm), so the player installs no build tools: its prebuilt
