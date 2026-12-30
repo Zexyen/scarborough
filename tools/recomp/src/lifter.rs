@@ -1566,6 +1566,8 @@ const HOOKED_FUNCS: &[u32] = &[
     0x004a8bc0, // mash gauge update; "Quick Time Events: Automatic" presses the gauge's button for the player
     0x009cd070, // fill of a torture attack's gauge; "Quick Time Events: Automatic" presses or moves the stick for the player
     0x009d4260, // takes damage off the player; "God Mode" skips it
+    0x00c54b40, // 60 fps frame limiter; the runtime carries the time its float deadline rounds off
+    0x00c54340, // 30 fps frame limiter; same
     0x0054e0c0, // asks if a cutscene track is prepared ahead of its frame; the runtime says yes for the streamed ones
 ];
 
