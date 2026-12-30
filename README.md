@@ -117,6 +117,27 @@ Environment variables:
 - `SCARBOROUGH_VK_VALIDATION=1` — Enable Khronos Vulkan validation layers.
 - `SCARBOROUGH_OFFLINE=1` — Force offline Steam fallback mode.
 
+## Where Your Saves Are
+
+Scarborough uses one of two places, depending on whether it connects to Steam when the game starts:
+
+| | Windows | Linux |
+|---|---|---|
+| **With Steam** (Steam Cloud) | `<Steam folder>\userdata\<your id>\460790\remote` | `~/.local/share/Steam/userdata/<your id>/460790/remote` |
+| **Without Steam** | `%LOCALAPPDATA%\scarborough\steam_saves` | `~/.local/share/scarborough/steam_saves` |
+
+The two are never synced, so if your progress seems to be missing, check that Steam is running and start the game again. There is no option to pick one or merge them.
+
+In both places `data00` is slot 1, `data01` is slot 2 and so on, and `data99` is the last checkpoint.
+
+To use your Steam saves without Steam:
+
+1. Close the game.
+2. Back up the `steam_saves` folder.
+3. Copy the `data` files you want from the Steam folder into `steam_saves`. A file with the same name replaces that slot, so to keep both, rename the Steam one to a free slot first (`data00` to `data01`, for example).
+
+Don't copy `system_data`. It's tied to your Steam account, and the game says "Save data could not be accessed." when it doesn't match. Copying saves the other way, into the Steam Cloud folder, hasn't been tested.
+
 ## Design
 
 - **Launcher mockups:** [`docs/design/launcher-mockups.html`](docs/design/launcher-mockups.html) shows the title, first run, build and reference visual tokens.
