@@ -35,7 +35,7 @@ A native 64-bit **Linux & Windows** static recompilation of **Bayonetta 1 PC** (
 ### From a release (no build tools needed)
 Download the `windows-x86_64.zip` from [Releases](https://github.com/Zexyen/scarborough/releases), unzip it and run `scarborough-launcher.exe`. The zip ships the lifter, the prebuilt runtime and its own clang, so the launcher lifts your `Bayonetta.exe` and compiles it into `build\game.dll` without Visual Studio, Rust, CMake, vcpkg or the Vulkan SDK installed. You still need a GPU driver with Vulkan 1.3, which current NVIDIA, AMD and Intel drivers include.
 
-To update, pick `UPDATE` on the launcher's title screen, which shows up when there is a newer release. It downloads the release from GitHub, checks it, installs it over this folder and builds the game again. The launcher looks for a new release each time it starts, and `check_updates=off` in `%APPDATA%\scarborough\launcher.ini` turns that off.
+To update, pick `UPDATE` on the launcher's title screen, which shows up when there is a newer release. It downloads the release from GitHub, checks it, installs it over this folder and builds the game again. The launcher looks for a new release each time it starts. If you start `build\scarborough.exe` directly with no options, it looks too, and opens the launcher instead of the game when there is an update. `check_updates=off` in `%APPDATA%\scarborough\launcher.ini` turns both off.
 
 To update by hand, unzip the new release and start its launcher, which builds the game again from your Steam copy. If you copy the new folder's contents over your old folder instead, the launcher there sees that an earlier version built the game and rebuilds it.
 
@@ -75,7 +75,7 @@ cmake --build build --config Release --parallel
 ### From a release (no build tools needed)
 Download the `.AppImage` or the `.tar.gz` for your CPU (`x86_64`, or `aarch64` for ARM64) from [Releases](https://github.com/Zexyen/scarborough/releases) and start it (`./scarborough-launcher` in the unpacked folder). The release ships the lifter, the prebuilt runtime and its own clang, so the launcher lifts your `Bayonetta.exe` and compiles it into `build/game.so` without Rust, CMake or a compiler installed. You still need a Vulkan 1.3 driver, FreeType and libpng, which desktop distributions already have.
 
-To update, pick `UPDATE` on the launcher's title screen, which shows up when there is a newer release. It downloads the release from GitHub, checks it, installs it over this folder and builds the game again. The launcher looks for a new release each time it starts, and `check_updates=off` in `~/.config/scarborough/launcher.ini` turns that off.
+To update, pick `UPDATE` on the launcher's title screen, which shows up when there is a newer release. It downloads the release from GitHub, checks it, installs it over this folder and builds the game again. The launcher looks for a new release each time it starts. If you start `build/scarborough` directly with no options, it looks too, and opens the launcher instead of the game when there is an update. `check_updates=off` in `~/.config/scarborough/launcher.ini` turns both off.
 
 To update by hand, start the new `.AppImage`: it updates the `Scarborough` folder the old one made, and the launcher sees that an earlier version built the game and rebuilds it. With the `.tar.gz`, unpack the new release and start its launcher, which builds the game again from your Steam copy (or copy its contents over your old folder and the launcher there rebuilds it).
 

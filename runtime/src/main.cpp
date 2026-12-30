@@ -15,6 +15,7 @@
 #else
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -95,8 +96,52 @@ static void log_to_file() {
     if (!keep_out) std::setvbuf(stdout, nullptr, _IONBF, 0);
 }
 
+// Started without the launcher, a player never sees that there's an update (#150). So the launcher is asked first, and it
+// opens in place of the game when there is one. False means play: no launcher here, no update, or the check failed.
+static bool opened_launcher_for_update() {
+    namespace fs = std::filesystem;
+#ifdef _WIN32
+    wchar_t exe[MAX_PATH * 4];
+    const DWORD n = GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(sizeof(exe) / sizeof(exe[0])));
+    if (n == 0 || n >= sizeof(exe) / sizeof(exe[0])) return false;
+    // a release has it one folder up from build/scarborough.exe
+    const fs::path launcher = fs::path(std::wstring(exe, n)).parent_path().parent_path() / "scarborough-launcher.exe";
+    auto start = [&](const wchar_t* args, PROCESS_INFORMATION& pi) {
+        std::wstring cmd = L"\"" + launcher.wstring() + L"\"" + args;
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        if (!CreateProcessW(launcher.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) return false;
+        CloseHandle(pi.hThread);
+        return true;
+    };
+    PROCESS_INFORMATION pi{};
+    if (!start(L" --check-update", pi)) return false;
+    DWORD code = 0;
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess);
+    if (code != 10 || !start(L"", pi)) return false;
+    CloseHandle(pi.hProcess);
+    return true;
+#else
+    std::error_code ec;
+    const std::string launcher = (fs::read_symlink("/proc/self/exe", ec).parent_path() / "scarborough-launcher").string();
+    const pid_t pid = fork();
+    if (pid == 0) {
+        execl(launcher.c_str(), launcher.c_str(), "--check-update", nullptr);
+        _exit(127);
+    }
+    int status = 0;
+    if (pid < 0 || waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 10) return false;
+    execl(launcher.c_str(), launcher.c_str(), nullptr);
+    return false;
+#endif
+}
+
 int main(int argc, char** argv) {
     using namespace scarborough;
+    // Only a start with no options, like a shortcut. The launcher always passes --game-dir, so it never comes back here.
+    if (argc == 1 && opened_launcher_for_update()) return 0;
     log_to_file();
 
     auto& cfg = get_config_mut();
