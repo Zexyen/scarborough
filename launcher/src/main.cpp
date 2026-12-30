@@ -1318,24 +1318,33 @@ const std::string kCurl = "curl";
 const std::string kTar = "tar";
 #endif
 
-// In the background, and quiet when it fails: no network just means no offer.
+// False for a source checkout, a dev build, and players who turned the updater off.
+bool wants_updates(const fs::path& root) {
+    std::array<int, 3> mine{};
+    if (!has_bundled_tools(root) || !parse_version(SCARBOROUGH_VERSION, mine) || load_config("check_updates") == "off") return false;
+    // RecompLauncher installs new releases itself, and two updaters on one folder would fight
+    const char* rl = std::getenv("RECOMPLAUNCHER");
+    return !rl || std::strcmp(rl, "1") != 0;
+}
+
+// Asks GitHub for the latest release. Quiet when it fails: no network just means no offer.
+bool find_update(int max_seconds, Release& out) {
+    BuildState quiet;
+    std::string json;
+    return run_shell_command_streamed(kCurl + " -sSfL --proto =https --max-time " + std::to_string(max_seconds) +
+                                      " https://api.github.com/repos/" SCARBOROUGH_REPO "/releases/latest", quiet,
+                                      [&](const std::string& line) { json += line; }) &&
+           newer_release(json, SCARBOROUGH_VERSION, out);
+}
+
 std::shared_ptr<UpdateCheck> check_for_update(const fs::path& root) {
     auto check = std::make_shared<UpdateCheck>();
     if (!has_bundled_tools(root)) return check; // a source checkout
     std::error_code ec;
     fs::remove_all(root / "build" / "update", ec); // the files the last update replaced
-    std::array<int, 3> mine{};
-    if (!parse_version(SCARBOROUGH_VERSION, mine) || load_config("check_updates") == "off") return check;
-    // RecompLauncher installs new releases itself, and two updaters on one folder would fight
-    if (const char* rl = std::getenv("RECOMPLAUNCHER"); rl && std::strcmp(rl, "1") == 0) return check;
+    if (!wants_updates(root)) return check;
     std::thread([check] {
-        BuildState quiet;
-        std::string json;
-        if (run_shell_command_streamed(kCurl + " -sSfL --proto =https --max-time 20 https://api.github.com/repos/" SCARBOROUGH_REPO
-                                       "/releases/latest", quiet, [&](const std::string& line) { json += line; }) &&
-            newer_release(json, SCARBOROUGH_VERSION, check->release)) {
-            check->found.store(true);
-        }
+        if (find_update(20, check->release)) check->found.store(true);
     }).detach();
     return check;
 }
@@ -1576,6 +1585,13 @@ int main(int argc, char** argv) {
         const bool ok = has_bundled_tools(root) && install_archive(root, argv[2], argv[3], st);
         for (const auto& line : st.log_lines) std::printf("%s\n", line.c_str());
         return ok ? 0 : 1;
+    }
+
+    // --check-update: the game asks this when it's started without the launcher (runtime/src/main.cpp). The game waits for
+    // the answer, so a slow network only gets 5 seconds. 10 means there is an update, as a crash can also exit with 1 or 3.
+    if (argc == 2 && std::strcmp(argv[1], "--check-update") == 0) {
+        Release rel;
+        return wants_updates(root) && find_update(5, rel) ? 10 : 0;
     }
 
     fs::path game_bin = find_game_binary(root);
