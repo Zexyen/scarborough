@@ -18,6 +18,7 @@
 #include <fstream>
 #include <initializer_list>
 #include <mutex>
+#include <thread>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -164,6 +165,12 @@ constexpr uint32_t VA_CUTSCENE_TRACK     = 0x00ee1e00u; // the audio track a cut
 // Only the cutscene code asks. The file data is at [bank+0x18]: name at +0x8, count at +0x18, u16 id map at [+0x1c],
 // 0x50 byte entries at [+0x20], whose first dword is the flags (bit 4 = streamed). HOOKED_FUNCS.
 constexpr uint32_t VA_TRACK_PREPARE_FN   = 0x0054e0c0u;
+// cdecl(sound stream): waits until it has stopped and can be freed. Each pass asks if it is still busy, runs the
+// sound engine's update itself and sleeps 10 ms. HOOKED_FUNCS.
+constexpr uint32_t VA_STREAM_WAIT_FN     = 0x00caf139u;
+constexpr uint32_t VA_STREAM_BUSY_FN     = 0x00caf2b1u; // cdecl(sound stream, 1) -> 0 once it has stopped
+constexpr uint32_t VA_SOUND_STEP_1_FN    = 0x00c85d55u; // cdecl()
+constexpr uint32_t VA_SOUND_STEP_2_FN    = 0x00c8b279u; // cdecl()
 // cdecl() -> 0 on PC (it asked the console profile for the player's Y axis choice): the default options invert the
 // camera's up/down when it returns 0. Only the code that builds default options calls it. HOOKED_FUNCS.
 constexpr uint32_t VA_DEFAULT_NO_INVERT_FN = 0x0051a6e0u;
@@ -292,6 +299,7 @@ GuestFunc   g_orig_sound_update = nullptr;
 GuestFunc   g_orig_limit_60    = nullptr;
 GuestFunc   g_orig_limit_30    = nullptr;
 GuestFunc   g_orig_track_prepare = nullptr;
+GuestFunc   g_orig_stream_wait = nullptr;
 GuestFunc   g_orig_motion_rot = nullptr;
 GuestFunc   g_orig_cam_gameplay = nullptr;
 GuestFunc   g_orig_cam_build = nullptr;
@@ -962,6 +970,19 @@ void hook_track_prepare(CpuCtx* __restrict ctx) {
     if (ctx->eax != 0u || std::memcmp(mem + bank + 0x8u, "ev", 2) != 0 || id >= rd32(mem, bank + 0x18u)) return;
     const uint32_t entry = rd16(mem, bank + rd32(mem, bank + 0x1cu) + id * 2u);
     if (entry != 0xffffu) ctx->eax = (rd32(mem, bank + rd32(mem, bank + 0x20u) + entry * 0x50u) >> 4) & 1u;
+}
+
+// The frame waits here when a door shuts and the game frees the sounds of the area behind it (issue #118). Stopping only
+// takes a few quick passes, so nearly all of that time was the 10 ms sleeps. Same loop with 1 ms.
+void hook_stream_wait(CpuCtx* __restrict ctx) {
+    const uint32_t stream = rd32(ctx->mem, ctx->esp + 4u);
+    if (stream == 0u) { g_orig_stream_wait(ctx); return; } // logs an error
+    while (call_cdecl(ctx, VA_STREAM_BUSY_FN, { stream, 1u }) != 0u) {
+        call_cdecl(ctx, VA_SOUND_STEP_1_FN);
+        call_cdecl(ctx, VA_SOUND_STEP_2_FN);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ctx->esp += 4u; // ret
 }
 
 // New saves and "Default" in the Options menu start with the camera not inverted
@@ -2784,6 +2805,8 @@ void mods_init(uint8_t* guest_mem) {
         if (!g_orig_limit_30) register_guest_hook(VA_LIMIT_30_FN, nullptr);
         g_orig_track_prepare = register_guest_hook(VA_TRACK_PREPARE_FN, &hook_track_prepare);
         if (!g_orig_track_prepare) register_guest_hook(VA_TRACK_PREPARE_FN, nullptr);
+        g_orig_stream_wait = register_guest_hook(VA_STREAM_WAIT_FN, &hook_stream_wait);
+        if (!g_orig_stream_wait) register_guest_hook(VA_STREAM_WAIT_FN, nullptr);
         g_orig_motion_rot = register_guest_hook(VA_MOTION_ROT_FN, &hook_motion_rot);
         if (!g_orig_motion_rot) register_guest_hook(VA_MOTION_ROT_FN, nullptr);
         // This one replaces the whole function, so an exe where it is not lifted keeps its own
