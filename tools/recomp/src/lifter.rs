@@ -1569,6 +1569,7 @@ const HOOKED_FUNCS: &[u32] = &[
     0x00c54b40, // 60 fps frame limiter; the runtime carries the time its float deadline rounds off
     0x00c54340, // 30 fps frame limiter; same
     0x0054e0c0, // asks if a cutscene track is prepared ahead of its frame; the runtime says yes for the streamed ones
+    0x004ba2a0, // reads a motion's rotation at a frame; the runtime takes the shake out of a cutscene played at 60 fps
 ];
 
 pub fn lift_all(pe: &PeImage, analysis: &AnalysisResult, out_dir: &Path, num_shards: usize) -> Result<(), String> {
