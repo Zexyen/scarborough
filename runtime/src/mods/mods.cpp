@@ -61,14 +61,15 @@ constexpr uint32_t VA_MOUSE_OWNER         = 0x05accbf8u;
 
 constexpr uint32_t VA_PLAY_SFX_FN         = 0x005160f0u; // cdecl(const char* bank, uint32_t id)
 constexpr uint32_t VA_SFX_BANK_SYS        = 0x00d9d71cu; // "sys"
-constexpr uint32_t VA_CAM_GET_ACTIVE_FN   = 0x00aaa2c0u; // thiscall(0x5b29050) -> cCamera*
-constexpr uint32_t VA_CAM_REBUILD_PROJ_FN = 0x00aab900u; // thiscall(cCamera*)
-constexpr uint32_t VA_CAM_MANAGER         = 0x05b29050u;
 // thiscall(cCameraGame*): the gameplay camera update, reached only through the camera mode table (0x5b2901c, mode 1).
 // It runs one function per camera type [cam+0xcf0], which leaves the eye, target and up vector it wants at
 // [cam+0xb80], [cam+0xb90] and [cam+0xbb0]. Only the Chapter 14 missile flight asks for types 6, 0x3e and 0x3f
 // (0x5f5d20, 0x600f9f), and their functions (0xa90b20, 0xa92330, 0xa92670) bank that up vector with the missile.
 constexpr uint32_t VA_CAM_GAMEPLAY_FN     = 0x00aa55a0u;
+// thiscall(cCamera*): builds the matrices and the culling frustum at the end of a camera's update, from the vertical
+// FOV in radians at [cam+0x94]. The game camera calls it through its vtable, after it has worked out its own FOV.
+constexpr uint32_t VA_CAM_BUILD_FN        = 0x00c4efa0u;
+constexpr uint32_t VA_CAM_GAME            = 0x00f2dae0u; // cCameraGame, mode at +0x778 (1 = gameplay)
 
 
 constexpr uint32_t VA_GAME_SPEED          = 0x00ef6588u; // float 1.0f
@@ -293,6 +294,7 @@ GuestFunc   g_orig_limit_30    = nullptr;
 GuestFunc   g_orig_track_prepare = nullptr;
 GuestFunc   g_orig_motion_rot = nullptr;
 GuestFunc   g_orig_cam_gameplay = nullptr;
+GuestFunc   g_orig_cam_build = nullptr;
 GuestFunc   g_orig_screen_quad_init = nullptr;
 GuestFunc   g_orig_blur_src_draw = nullptr;
 GuestFunc   g_orig_stage_override_draw = nullptr;
@@ -806,12 +808,37 @@ void hook_screen_quad_init(CpuCtx* __restrict ctx) {
     if (known) for (const auto& c : k) wrf32(mem, c.va, c.was);
 }
 
+// "Camera Field of View (FOV)": the game writes its own FOV on every camera update, so ours goes in right before the
+// matrices are built from it. The game's value is put back before the next update, as its zooms start from it, unless
+// something else (a cutscene) has set a new one by then.
+float g_fov_ours = 0.0f; // 0 = not in place
+float g_fov_game = 0.0f;
+
+void restore_game_fov(uint8_t* mem) {
+    if (g_fov_ours > 0.0f && rdf32(mem, VA_CAM_GAME + 0x94u) == g_fov_ours) wrf32(mem, VA_CAM_GAME + 0x94u, g_fov_game);
+    g_fov_ours = 0.0f;
+}
+
+void hook_cam_build(CpuCtx* __restrict ctx) {
+    uint8_t* mem = ctx->mem;
+    if (ctx->ecx == VA_CAM_GAME) {
+        restore_game_fov(mem); // still in place when the gameplay update didn't run
+        if (g_settings.fov_deg > 0 && rd32(mem, VA_CAM_GAME + 0x778u) == 1u) {
+            g_fov_game = rdf32(mem, VA_CAM_GAME + 0x94u);
+            g_fov_ours = static_cast<float>(g_settings.fov_deg) * (3.14159265f / 180.0f);
+            wrf32(mem, VA_CAM_GAME + 0x94u, g_fov_ours);
+        }
+    }
+    g_orig_cam_build(ctx);
+}
+
 // "Disable Camera Roll": keep the world's up vector through the missile flight's camera update, so the horizon stays
 // level. The update eases the working up vector [cam+0x1d0] towards the wanted one, and the game leans the working one
 // towards the missile again between updates, so both are put back: one before the update, one after.
 void hook_cam_gameplay(CpuCtx* __restrict ctx) {
     uint8_t* mem = ctx->mem;
     const uint32_t cam  = ctx->ecx;
+    if (cam == VA_CAM_GAME) restore_game_fov(mem);
     const uint32_t type = is_valid_guest_ptr(cam) ? rd32(mem, cam + 0xcf0u) : 0u;
     const bool level = g_settings.no_camera_roll && (type == 6u || type == 0x3eu || type == 0x3fu);
     const auto world_up = [mem](uint32_t va) { wrf32(mem, va, 0.0f); wrf32(mem, va + 4u, 1.0f); wrf32(mem, va + 8u, 0.0f); };
@@ -2297,31 +2324,7 @@ void apply_engine_mods(CpuCtx* ctx) {
     // Aspect ratio is not applied here: the game reads it once at boot from the PreserveAspect registry
     // value, which gdi32_imm_shell.cpp answers from g_settings.aspect_mode.
 
-    // 1. Camera FOV (active cCamera +0x94 = vertical FOV in radians, then rebuild its projection).
-    //    Remember the game's own value so "Default" can put it back.
-    static uint32_t fov_cam     = 0;
-    static float    fov_game    = 0.0f;
-    static float    fov_written = 0.0f;
-    if (g_settings.fov_deg > 0) {
-        uint32_t cam = call_thiscall(ctx, VA_CAM_GET_ACTIVE_FN, VA_CAM_MANAGER);
-        if (is_valid_guest_ptr(cam)) {
-            float want = static_cast<float>(g_settings.fov_deg) * (3.14159265f / 180.0f);
-            float cur  = rdf32(mem, cam + 0x94u);
-            if (cam != fov_cam || cur != fov_written) { fov_cam = cam; fov_game = cur; } // game set a new FOV
-            if (cur != want) {
-                wrf32(mem, cam + 0x94u, want);
-                call_thiscall(ctx, VA_CAM_REBUILD_PROJ_FN, cam);
-            }
-            fov_written = want;
-        }
-    } else if (fov_cam) {
-        uint32_t cam = call_thiscall(ctx, VA_CAM_GET_ACTIVE_FN, VA_CAM_MANAGER);
-        if (cam == fov_cam && rdf32(mem, cam + 0x94u) == fov_written) {
-            wrf32(mem, cam + 0x94u, fov_game);
-            call_thiscall(ctx, VA_CAM_REBUILD_PROJ_FN, cam);
-        }
-        fov_cam = 0;
-    }
+    // 1. Camera FOV: see hook_cam_build, a value written here is gone before the next frame is drawn.
 
     // 2. Hide HUD (0x051ade54 bit 0x4 = GRAPHIC_NO_DISP_HUD). Leave the bit set on release if the game had set it.
     static bool hud_was_set = false;
@@ -2759,6 +2762,8 @@ void mods_init(uint8_t* guest_mem) {
         if (!g_orig_fps_apply) register_guest_hook(VA_FPS_APPLY_FN, nullptr);
         g_orig_cam_gameplay = register_guest_hook(VA_CAM_GAMEPLAY_FN, &hook_cam_gameplay);
         if (!g_orig_cam_gameplay) register_guest_hook(VA_CAM_GAMEPLAY_FN, nullptr);
+        g_orig_cam_build = register_guest_hook(VA_CAM_BUILD_FN, &hook_cam_build);
+        if (!g_orig_cam_build) register_guest_hook(VA_CAM_BUILD_FN, nullptr);
         g_orig_gauge_draw = register_guest_hook(VA_GAUGE_DRAW_FN, &hook_gauge_draw);
         if (!g_orig_gauge_draw) register_guest_hook(VA_GAUGE_DRAW_FN, nullptr);
         g_orig_timing_update = register_guest_hook(VA_TIMING_UPDATE_FN, &hook_timing_update);
