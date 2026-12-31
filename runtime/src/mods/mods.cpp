@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -115,6 +116,10 @@ constexpr uint32_t GFX_OPTION_VSYNC       = 10u;         // the last one
 constexpr uint32_t VA_FPS_APPLY_FN        = 0x0045b4a0u;
 constexpr uint32_t VA_FPS_PENDING         = 0x051adefcu;
 constexpr uint32_t FLAG_SYSTEM_30FPS      = 0x00200000u; // bit of VA_FLAG_SYSTEM
+// cdecl(float out[3], motion, float frame, bone): rotation of a bone at a frame. Cutscenes read the rotation of a whole
+// character with it, from 0x0053e6cc. HOOKED_FUNCS.
+constexpr uint32_t VA_MOTION_ROT_FN       = 0x004ba2a0u;
+constexpr uint32_t VA_CUTSCENE_ROT_RET    = 0x0053e6d1u; // return address of that call
 // cdecl(float fill, ...): draws a gauge. The mash prompt update (0x004a8bc0) calls it from 0x004a8f12 with
 // fill = [esi+0x28] / [esi+0x30] + [esi+0x2c]. BayoHook's "Easier Mashing" sets the divisor [esi+0x30] to 1.5 just
 // before that divide (its detour at 0x004a8eff). HOOKED_FUNCS.
@@ -284,6 +289,7 @@ GuestFunc   g_orig_sound_update = nullptr;
 GuestFunc   g_orig_limit_60    = nullptr;
 GuestFunc   g_orig_limit_30    = nullptr;
 GuestFunc   g_orig_track_prepare = nullptr;
+GuestFunc   g_orig_motion_rot = nullptr;
 GuestFunc   g_orig_cam_gameplay = nullptr;
 GuestFunc   g_orig_screen_quad_init = nullptr;
 GuestFunc   g_orig_blur_src_draw = nullptr;
@@ -746,6 +752,34 @@ void hook_fps_apply(CpuCtx* __restrict ctx) {
     wr32(ctx->mem, VA_FPS_PENDING, 0u);
     wr32(ctx->mem, VA_FLAG_SYSTEM, rd32(ctx->mem, VA_FLAG_SYSTEM) & ~FLAG_SYSTEM_30FPS);
     ctx->esp += 4u; // ret
+}
+
+// The end of the Chapter I flashback turns Bayonetta 1 degree back and forth on every frame of its animation (issues #85 and
+// #160). At 30 fps only every second frame is drawn so it never shows, at 60 fps she shakes. So when a rotation is the same
+// two frames away but not one frame away, use the middle.
+void hook_motion_rot(CpuCtx* __restrict ctx) {
+    uint8_t* mem = ctx->mem;
+    const bool cutscene = rd32(mem, ctx->esp) == VA_CUTSCENE_ROT_RET;
+    uint32_t args[4];
+    for (uint32_t i = 0; i < 4; ++i) args[i] = rd32(mem, ctx->esp + 4u + i * 4u);
+    g_orig_motion_rot(ctx);
+    if (!cutscene || !g_settings.cutscenes_60fps) return;
+    const uint32_t out = args[0];
+    const float frame = std::bit_cast<float>(args[2]);
+    const float step = frame < 2.0f ? 1.0f : -1.0f; // the first two frames have nothing to look back at
+    float rot[3][3]; // this frame, one away, two away
+    for (uint32_t n = 0; n < 3; ++n) {
+        if (n != 0) {
+            args[2] = std::bit_cast<uint32_t>(frame + step * static_cast<float>(n));
+            guest_call_cdecl(ctx, VA_MOTION_ROT_FN, args, 4);
+        }
+        for (uint32_t i = 0; i < 3; ++i) rot[n][i] = rdf32(mem, out + i * 4u);
+    }
+    for (uint32_t i = 0; i < 3; ++i) {
+        const float d = rot[1][i] - rot[0][i];
+        const bool shakes = std::fabs(rot[2][i] - rot[0][i]) < 1e-4f && std::fabs(d) < 0.05f;
+        wrf32(mem, out + i * 4u, shakes ? rot[0][i] + d * 0.5f : rot[0][i]);
+    }
 }
 
 void hook_screen_quad_init(CpuCtx* __restrict ctx) {
@@ -2738,6 +2772,8 @@ void mods_init(uint8_t* guest_mem) {
         if (!g_orig_limit_30) register_guest_hook(VA_LIMIT_30_FN, nullptr);
         g_orig_track_prepare = register_guest_hook(VA_TRACK_PREPARE_FN, &hook_track_prepare);
         if (!g_orig_track_prepare) register_guest_hook(VA_TRACK_PREPARE_FN, nullptr);
+        g_orig_motion_rot = register_guest_hook(VA_MOTION_ROT_FN, &hook_motion_rot);
+        if (!g_orig_motion_rot) register_guest_hook(VA_MOTION_ROT_FN, nullptr);
         // This one replaces the whole function, so an exe where it is not lifted keeps its own
         if (!register_guest_hook(VA_DEFAULT_NO_INVERT_FN, &hook_default_no_invert)) register_guest_hook(VA_DEFAULT_NO_INVERT_FN, nullptr);
         g_orig_screen_quad_init = register_guest_hook(VA_SCREEN_QUAD_INIT_FN, &hook_screen_quad_init);
