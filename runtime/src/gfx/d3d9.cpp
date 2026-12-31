@@ -1409,6 +1409,11 @@ struct D3D9Device {
         swapchain_fmt = chosen.format;
         swapchain_extent = ext;
 
+        const SDL_DisplayMode* dm = (present_mode == VK_PRESENT_MODE_FIFO_KHR && g_main_sdl_window)
+                                    ? SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(g_main_sdl_window)) : nullptr;
+        mods_set_display_refresh(dm && dm->refresh_rate_denominator > 0
+                                 ? static_cast<double>(dm->refresh_rate_numerator) / dm->refresh_rate_denominator : 0.0);
+
         uint32_t sc_cnt = 0;
         vkGetSwapchainImagesKHR(device, swapchain, &sc_cnt, nullptr);
         swapchain_images.resize(sc_cnt);
