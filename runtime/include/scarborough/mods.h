@@ -125,6 +125,7 @@ void     mods_remap_pad(uint16_t& btns, uint8_t& lt, uint8_t& rt);
 bool mods_consume_dof_dirty();
 bool mods_consume_vsync_dirty();
 void mods_mark_vsync_dirty();
+void mods_set_display_refresh(double hz); // 0 when the picture is not shown with FIFO V-Sync or the rate is unknown
 
 // Lettering and artwork from the game's own files, for the Scarborough menus
 struct NativeFontAtlas {

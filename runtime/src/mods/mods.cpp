@@ -157,6 +157,7 @@ constexpr uint32_t VA_LIMIT_30_FN        = 0x00c54340u;
 constexpr uint32_t VA_FRAME_DEADLINE     = 0x05bb9528u;
 constexpr uint32_t VA_FRAME_MS_60        = 0x00da99b8u; // 16.683
 constexpr uint32_t VA_FRAME_MS_30        = 0x00da99b4u; // 33.367
+constexpr uint32_t VA_CUTSCENE_TRACK     = 0x00ee1e00u; // the audio track a cutscene is synced to, -1 = none
 // thiscall(bank, id) -> 1 if a cutscene should prepare this track: start it paused while the cutscene loads and only
 // release it on its frame. It is bit 6 of the track's entry, which the game's files set for 4 of their cutscene tracks.
 // Only the cutscene code asks. The file data is at [bank+0x18]: name at +0x8, count at +0x18, u16 id map at [+0x1c],
@@ -234,6 +235,7 @@ inline bool is_valid_guest_ptr(uint32_t va) {
 ScarboroughSettings g_settings{};
 std::atomic<bool>   g_dof_dirty{ false };
 std::atomic<bool>   g_vsync_dirty{ false };
+std::atomic<double> g_display_frame_ms{0.0}; // frame length that fits the screen, 0 = keep the game's
 std::atomic<int>    g_mouse_wheel_steps{ 0 };
 std::atomic<uint16_t> g_dpad_bits{ 0 };        // XInput d-pad bits last seen by the shim (1 = Up, 2 = Down, 4 = Left, 8 = Right)
 std::atomic<bool>     g_dpad_captured{ false }; // true while D-Pad Weapon Sets hides the d-pad from the game
@@ -903,7 +905,7 @@ void hook_sound_update(CpuCtx* __restrict ctx) {
 // Keep the frame rate exact however long the game has been open (issue #147). A float this big only holds steps of 0.125 ms
 // after 17 minutes and 0.25 ms after 35, so 60 fps became 60.15 and then 59.7. Cutscenes drifted off their sound, and every
 // 25 to 30 seconds the frame pacer (0x0049e0d0) made up 100 ms at once. So carry what the rounding lost to the next frame.
-void limit_frame(CpuCtx* ctx, GuestFunc orig, uint32_t frame_ms_va) {
+void limit_frame(CpuCtx* ctx, GuestFunc orig, uint32_t frame_ms_va, double want_ms = 0.0) {
     static float  last = 0.0f;
     static double lost = 0.0;
     const float before = rdf32(ctx->mem, VA_FRAME_DEADLINE), frame_ms = rdf32(ctx->mem, frame_ms_va);
@@ -911,12 +913,17 @@ void limit_frame(CpuCtx* ctx, GuestFunc orig, uint32_t frame_ms_va) {
     if (before != last) lost = 0.0; // the pacer moved it
     last = rdf32(ctx->mem, VA_FRAME_DEADLINE);
     if (last != before + frame_ms) { lost = 0.0; return; } // running late, so the limiter started over from now
-    const double exact = static_cast<double>(before) + frame_ms + lost;
+    const double exact = static_cast<double>(before) + (want_ms > 0.0 ? want_ms : frame_ms) + lost;
     last = static_cast<float>(exact);
     lost = exact - last;
     wrf32(ctx->mem, VA_FRAME_DEADLINE, last);
 }
-void hook_limit_60(CpuCtx* __restrict ctx) { limit_frame(ctx, g_orig_limit_60, VA_FRAME_MS_60); }
+// The game runs at 59.94 fps, so a 60 Hz screen has to show one frame twice about every 17 seconds (issue #118). Follow the
+// screen when it's that close, but not while a cutscene has an audio track, as the picture would drift off the sound.
+void hook_limit_60(CpuCtx* __restrict ctx) {
+    const bool track = rd32(ctx->mem, VA_CUTSCENE_TRACK) != 0xffffffffu;
+    limit_frame(ctx, g_orig_limit_60, VA_FRAME_MS_60, track ? 0.0 : g_display_frame_ms.load(std::memory_order_relaxed));
+}
 void hook_limit_30(CpuCtx* __restrict ctx) { limit_frame(ctx, g_orig_limit_30, VA_FRAME_MS_30); }
 
 // Prepare every streamed cutscene track (issue #118). One that is not prepared needs about 0.1 s before its first sample,
@@ -2896,6 +2903,14 @@ bool mods_consume_dof_dirty() {
 
 bool mods_consume_vsync_dirty() {
     return g_vsync_dirty.exchange(false, std::memory_order_relaxed);
+}
+
+void mods_set_display_refresh(double hz) {
+    // 120 Hz and up show each of the game's frames a whole number of times, so they can be off by the same bit
+    const double per_frame = std::max(1.0, std::round(hz / 59.94)), ms = hz > 0.0 ? 1000.0 * per_frame / hz : 0.0;
+    const bool close = std::fabs(ms - 16.683) < 0.05;
+    if (close) std::fprintf(stderr, "[scarborough] Matching the frame rate to the %.3f Hz screen\n", hz);
+    g_display_frame_ms.store(close ? ms : 0.0, std::memory_order_relaxed);
 }
 
 void mods_mark_vsync_dirty() {
