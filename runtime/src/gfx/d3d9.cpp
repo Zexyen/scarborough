@@ -865,6 +865,7 @@ struct D3D9Device {
     std::condition_variable                            done_cv; // a job finished
     std::deque<std::function<void()>>                  jobs;
     uint32_t                                           jobs_running = 0;
+    std::atomic<uint32_t>                              pipelines_made{0}; // all of them end up in the pipeline cache
     std::map<std::vector<uint32_t>, StageLib>          stage_libs; // by SPIR-V: the game creates many shaders twice
     std::vector<std::pair<PipelineKey, VkPipeline>>    optimized_pipelines; // waiting to replace fast-linked ones
 
@@ -1157,6 +1158,8 @@ struct D3D9Device {
 
     void save_pipeline_cache() {
         if (!device || !pipeline_cache) return;
+        static std::mutex mtx;
+        std::lock_guard<std::mutex> lk(mtx);
         size_t sz = 0;
         if (vkGetPipelineCacheData(device, pipeline_cache, &sz, nullptr) != VK_SUCCESS || sz == 0) return;
         std::vector<uint8_t> data(sz);
@@ -1260,6 +1263,7 @@ struct D3D9Device {
         ci.layout = pipe_layout;
         VkPipeline pipe = VK_NULL_HANDLE;
         if (vkCreateGraphicsPipelines(device, pipeline_cache, 1, &ci, nullptr, &pipe) != VK_SUCCESS) return VK_NULL_HANDLE;
+        ++pipelines_made;
         return pipe;
     }
 
@@ -1963,7 +1967,7 @@ struct D3D9Device {
         plci.setLayoutCount = 1;
         plci.pSetLayouts = &desc_layout;
         vkCreatePipelineLayout(device, &plci, nullptr, &pipe_layout);
-        if (has_pipeline_library) start_compile_workers();
+        start_compile_workers();
 
         // Per-frame resources
         for (uint32_t i = 0; i < MAX_FRAMES; ++i) {
@@ -2486,6 +2490,7 @@ struct D3D9Device {
 
         VkPipeline pipe = VK_NULL_HANDLE;
         if (vkCreateGraphicsPipelines(device, pipeline_cache, 1, &gpci, nullptr, &pipe) != VK_SUCCESS) return VK_NULL_HANDLE;
+        ++pipelines_made;
         return pipe;
     }
 
@@ -3616,7 +3621,15 @@ void main() {
             last_ns = now_ns;
             std::fprintf(stderr, "[scarborough VK] Present frame #%u (draw_calls=%u, pipelines=%zu, %.1f fps)\n",
                          frame_count, draw_calls, pipeline_cache_map.size(), fps);
-            if (frame_count == 300 || (frame_count % 1500) == 0) save_pipeline_cache();
+            // Saving can take longer than a frame, so doing it here every 1500 frames was a stutter every 25 seconds (#118)
+            static uint32_t saved = 0;
+            const uint32_t made = pipelines_made;
+            if ((frame_count == 300 || (frame_count % 1500) == 0) && made != saved) {
+                saved = made;
+                std::lock_guard<std::mutex> lk(job_mtx);
+                jobs.push_back([this]() { save_pipeline_cache(); });
+                job_cv.notify_one();
+            }
         }
         if (!vk_ready) { draw_calls = 0; return; }
         gpu_prof_report();
