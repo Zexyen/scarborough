@@ -151,6 +151,10 @@ constexpr uint32_t VA_CHARACTER          = 0x05aa7484u; // 0 = Bayonetta, 1 = Je
 // cdecl(): the sound update. Two jobs that run side by side in every frame call it (0x49dc42 after the game update,
 // 0x49dfb5 at the start of the audio job), and it has no lock. HOOKED_FUNCS.
 constexpr uint32_t VA_SOUND_UPDATE_FN    = 0x00514160u;
+// thiscall(listener): copies the active camera to the sound listener, first thing in the sound update. HOOKED_FUNCS.
+constexpr uint32_t VA_LISTENER_UPDATE_FN = 0x00554680u;
+constexpr uint32_t RET_AUDIO_JOB_SOUND   = 0x0049dfbau; // where the audio job's sound update returns to
+constexpr uint32_t FLAG_SYSTEM_NO_UPDATE = 0x20000u;    // no game update, so no sound update after it (0x0049dc2c)
 // cdecl(): the frame limiters for 60 and 30 fps. They sleep until the deadline and then add one frame to it. Both the
 // deadline and the frame's length are float milliseconds, and the deadline counts from the start of the game. HOOKED_FUNCS.
 constexpr uint32_t VA_LIMIT_60_FN        = 0x00c54b40u;
@@ -289,6 +293,7 @@ GuestFunc   g_orig_player_gauge = nullptr;
 GuestFunc   g_orig_dodge_update = nullptr;
 GuestFunc   g_orig_dodge_update_2 = nullptr;
 GuestFunc   g_orig_sound_update = nullptr;
+GuestFunc   g_orig_listener_update = nullptr;
 GuestFunc   g_orig_limit_60    = nullptr;
 GuestFunc   g_orig_limit_30    = nullptr;
 GuestFunc   g_orig_track_prepare = nullptr;
@@ -927,6 +932,17 @@ void hook_sound_update(CpuCtx* __restrict ctx) {
     static std::mutex mtx;
     std::lock_guard<std::mutex> lock(mtx);
     g_orig_sound_update(ctx);
+}
+
+// The audio job runs beside the game update, so it can read a camera that was just made and isn't placed yet. At the end of
+// a verse that put the listener near the world's origin for one frame, which is inside the plaza's music zone in Chapter 1,
+// and the zone doesn't stop its track when you leave it (issue #168). The call after the game update copies it anyway.
+void hook_listener_update(CpuCtx* __restrict ctx) {
+    if (rd32(ctx->mem, ctx->esp + 4u) == RET_AUDIO_JOB_SOUND && !(rd32(ctx->mem, VA_FLAG_SYSTEM) & FLAG_SYSTEM_NO_UPDATE)) {
+        ctx->esp += 4u;
+        return;
+    }
+    g_orig_listener_update(ctx);
 }
 
 // Keep the frame rate exact however long the game has been open (issue #147). A float this big only holds steps of 0.125 ms
@@ -2778,6 +2794,8 @@ void mods_init(uint8_t* guest_mem) {
         if (!g_orig_dodge_update_2) register_guest_hook(VA_DODGE_UPDATE_2_FN, nullptr);
         g_orig_sound_update = register_guest_hook(VA_SOUND_UPDATE_FN, &hook_sound_update);
         if (!g_orig_sound_update) register_guest_hook(VA_SOUND_UPDATE_FN, nullptr);
+        g_orig_listener_update = register_guest_hook(VA_LISTENER_UPDATE_FN, &hook_listener_update);
+        if (!g_orig_listener_update) register_guest_hook(VA_LISTENER_UPDATE_FN, nullptr);
         g_orig_limit_60 = register_guest_hook(VA_LIMIT_60_FN, &hook_limit_60);
         if (!g_orig_limit_60) register_guest_hook(VA_LIMIT_60_FN, nullptr);
         g_orig_limit_30 = register_guest_hook(VA_LIMIT_30_FN, &hook_limit_30);

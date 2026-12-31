@@ -1563,6 +1563,7 @@ const HOOKED_FUNCS: &[u32] = &[
     0x00407bd0, // makes the rows of the Graphics options; the runtime leaves the HDR row out
     0x00407760, // sets up one of those rows; Vsync takes the place of HDR
     0x00514160, // sound update; two jobs of the same frame call it, the runtime lets one through at a time
+    0x00554680, // copies the camera to the sound listener; the runtime skips the copy that runs beside the game update
     0x004a8bc0, // mash gauge update; "Quick Time Events: Automatic" presses the gauge's button for the player
     0x009cd070, // fill of a torture attack's gauge; "Quick Time Events: Automatic" presses or moves the stick for the player
     0x009d4260, // takes damage off the player; "God Mode" skips it
