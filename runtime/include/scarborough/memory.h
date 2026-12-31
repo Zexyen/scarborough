@@ -37,6 +37,8 @@ struct GuestMemory {
         uint32_t tid;
     };
     ThreadRegion alloc_thread_region(uint32_t stack_size = 4 * 1024 * 1024);
+    // Hand a finished thread's stack + TEB back for the next thread. Nothing may run on it any more.
+    void free_thread_region(const ThreadRegion& region);
 
     // Allocate permanent guest read-only / vtable / stub data (0x0E000000..0x0FFFFFFF)
     uint32_t alloc_static(uint32_t size, uint32_t align = 16);

@@ -1,11 +1,13 @@
 #include "scarborough/memory.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <iterator>
 #include <map>
 #include <mutex>
+#include <vector>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -72,6 +74,8 @@ std::map<uint32_t, uint32_t> g_free_large; // freed blocks with no bucket: start
 
 uint32_t g_thread_stack_cursor = THREAD_ARENA_START;
 uint32_t g_next_tid = 1;
+uint32_t g_next_teb = TEB_ARENA_START + 0x2000u;
+std::vector<GuestMemory::ThreadRegion> g_free_thread_regions;
 
 GuestMemory g_memory;
 
@@ -367,19 +371,31 @@ uint32_t GuestMemory::alloc_cstr(const std::string& s) {
 GuestMemory::ThreadRegion GuestMemory::alloc_thread_region(uint32_t stack_size) {
     std::lock_guard<std::mutex> lock(g_mem_mutex);
     stack_size = (stack_size + 0xFFFFu) & ~0xFFFFu;
-    // Leave a 64KB guard page below each stack
-    uint32_t limit = g_thread_stack_cursor + 0x10000u;
-    uint32_t stack_top = limit + stack_size;
-    if (stack_top > THREAD_ARENA_END) {
-        std::fprintf(stderr, "[scarborough] Out of guest thread stack space!\n");
-        std::abort();
+    uint32_t limit, stack_top, teb_va;
+    auto it = std::find_if(g_free_thread_regions.begin(), g_free_thread_regions.end(),
+                           [&](const ThreadRegion& r) { return r.stack_base + 0x40u - r.stack_limit == stack_size; });
+    if (it != g_free_thread_regions.end()) {
+        limit = it->stack_limit;
+        stack_top = limit + stack_size;
+        teb_va = it->teb_va;
+        g_free_thread_regions.erase(it);
+    } else {
+        // Leave a 64KB guard page below each stack
+        limit = g_thread_stack_cursor + 0x10000u;
+        stack_top = limit + stack_size;
+        if (stack_top > THREAD_ARENA_END) {
+            std::fprintf(stderr, "[scarborough] Out of guest thread stack space!\n");
+            std::abort();
+        }
+        g_thread_stack_cursor = stack_top;
+        commit(limit, stack_size);
+        teb_va = g_next_teb;
+        g_next_teb += 0x2000u;
+        commit(teb_va, 0x2000u);
     }
-    g_thread_stack_cursor = stack_top;
-    commit(limit, stack_size);
 
+    // the id is always new, as the game waits for old threads by id and must not end up waiting for this one
     uint32_t tid = g_next_tid++;
-    uint32_t teb_va = TEB_ARENA_START + tid * 0x2000u;
-    commit(teb_va, 0x2000u);
     std::memset(base + teb_va, 0, 0x2000u);
 
     // Populate Win32 NT_TIB / TEB fields
@@ -396,6 +412,13 @@ GuestMemory::ThreadRegion GuestMemory::alloc_thread_region(uint32_t stack_size) 
     w32(0xE10, 0);          // TLS slots array (64 DWORDs at TEB+0xE10)
 
     return ThreadRegion{ stack_top - 0x40u, limit, teb_va, tid };
+}
+
+void GuestMemory::free_thread_region(const ThreadRegion& region) {
+    // new threads get a zeroed stack on Windows, so don't leave the old one's data on it
+    std::memset(base + region.stack_limit, 0, region.stack_base + 0x40u - region.stack_limit);
+    std::lock_guard<std::mutex> lock(g_mem_mutex);
+    g_free_thread_regions.push_back(region);
 }
 
 } // namespace scarborough
