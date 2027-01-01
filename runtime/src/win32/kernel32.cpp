@@ -1126,6 +1126,8 @@ uint32_t spawn_guest_thread(uint32_t entry_va, uint32_t param, uint32_t stack_si
         } catch (const GuestThreadExit& e) {
             h->exit_code = e.exit_code;
         }
+        // every scene change starts a few threads, so without this the stack space runs out after enough restarts (#71)
+        get_memory().free_thread_region(region);
         mark_thread_dead(region.tid);
         release_handle(h);
     });
