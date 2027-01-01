@@ -122,6 +122,12 @@ constexpr uint32_t FLAG_SYSTEM_30FPS      = 0x00200000u; // bit of VA_FLAG_SYSTE
 // character with it, from 0x0053e6cc. HOOKED_FUNCS.
 constexpr uint32_t VA_MOTION_ROT_FN       = 0x004ba2a0u;
 constexpr uint32_t VA_CUTSCENE_ROT_RET    = 0x0053e6d1u; // return address of that call
+// thiscall(cutscene player, group, number, mode): ends the running scene and starts another one. HOOKED_FUNCS.
+// The player has the scene at +0x0 (its header comes from the first virtual of [scene+0x47d4], dword 0 = fps), the scene's
+// type at +0x8, the previous frame's cut and time (a float) at +0x20, and 0x10 bytes per cut at +0x48, length first.
+constexpr uint32_t VA_SCENE_CHANGE_FN     = 0x005359b0u;
+constexpr uint32_t RET_SCRIPT_CHANGE      = 0x005389d3u; // return address of the call for a command in the scene's script
+constexpr uint32_t VA_IS_LAST_CUT_FN      = 0x00535220u; // thiscall(cutscene player, cut) -> 1 if no cut follows
 // cdecl(float fill, ...): draws a gauge. The mash prompt update (0x004a8bc0) calls it from 0x004a8f12 with
 // fill = [esi+0x28] / [esi+0x30] + [esi+0x2c]. BayoHook's "Easier Mashing" sets the divisor [esi+0x30] to 1.5 just
 // before that divide (its detour at 0x004a8eff). HOOKED_FUNCS.
@@ -306,6 +312,7 @@ GuestFunc   g_orig_limit_30    = nullptr;
 GuestFunc   g_orig_track_prepare = nullptr;
 GuestFunc   g_orig_stream_wait = nullptr;
 GuestFunc   g_orig_motion_rot = nullptr;
+GuestFunc   g_orig_scene_change = nullptr;
 GuestFunc   g_orig_cam_gameplay = nullptr;
 GuestFunc   g_orig_cam_build = nullptr;
 GuestFunc   g_orig_screen_quad_init = nullptr;
@@ -797,6 +804,29 @@ void hook_motion_rot(CpuCtx* __restrict ctx) {
         const bool shakes = std::fabs(rot[2][i] - rot[0][i]) < 1e-4f && std::fabs(d) < 0.05f;
         wrf32(mem, out + i * 4u, shakes ? rot[0][i] + d * 0.5f : rot[0][i]);
     }
+}
+
+// At 30 fps the game ends a scene 2 frames before its length, at 60 fps 1 frame before. Rodin's greeting has a command on
+// that extra frame that starts the scene where he opens the shop, so it played on every visit (issue #173). Skip a command
+// like that when the frame before was already the last one at 30 fps.
+void hook_scene_change(CpuCtx* __restrict ctx) {
+    uint8_t* mem = ctx->mem;
+    const uint32_t player = ctx->ecx;
+    if (g_settings.cutscenes_60fps && rd32(mem, ctx->esp) == RET_SCRIPT_CHANGE) {
+        const uint32_t cut = rd32(mem, player + 0x18u); // the current one
+        if (rd32(mem, player + 0x20u) == cut &&
+            rdf32(mem, player + 0x24u) >= rdf32(mem, player + 0x48u + cut * 0x10u) - 2.0f &&
+            call_thiscall(ctx, VA_IS_LAST_CUT_FN, player, { cut })) {
+            // a scene made for 60 fps gets to its last frame in the original too (same check as at 0x00536120)
+            const uint32_t data = rd32(mem, rd32(mem, player) + 0x47d4u);
+            const uint32_t header = call_thiscall(ctx, rd32(mem, rd32(mem, data)), data);
+            if (header ? rd32(mem, header) == 30u : rd32(mem, player + 0x8u) == 0u) {
+                ctx->esp += 16u; // ret 0xc
+                return;
+            }
+        }
+    }
+    g_orig_scene_change(ctx);
 }
 
 void hook_screen_quad_init(CpuCtx* __restrict ctx) {
@@ -2827,6 +2857,8 @@ void mods_init(uint8_t* guest_mem) {
         if (!g_orig_stream_wait) register_guest_hook(VA_STREAM_WAIT_FN, nullptr);
         g_orig_motion_rot = register_guest_hook(VA_MOTION_ROT_FN, &hook_motion_rot);
         if (!g_orig_motion_rot) register_guest_hook(VA_MOTION_ROT_FN, nullptr);
+        g_orig_scene_change = register_guest_hook(VA_SCENE_CHANGE_FN, &hook_scene_change);
+        if (!g_orig_scene_change) register_guest_hook(VA_SCENE_CHANGE_FN, nullptr);
         // This one replaces the whole function, so an exe where it is not lifted keeps its own
         if (!register_guest_hook(VA_DEFAULT_NO_INVERT_FN, &hook_default_no_invert)) register_guest_hook(VA_DEFAULT_NO_INVERT_FN, nullptr);
         g_orig_screen_quad_init = register_guest_hook(VA_SCREEN_QUAD_INIT_FN, &hook_screen_quad_init);

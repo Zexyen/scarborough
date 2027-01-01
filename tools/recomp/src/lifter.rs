@@ -1572,6 +1572,7 @@ const HOOKED_FUNCS: &[u32] = &[
     0x0054e0c0, // asks if a cutscene track is prepared ahead of its frame; the runtime says yes for the streamed ones
     0x00caf139, // waits for a sound stream to stop before it is freed; the runtime sleeps 1 ms per pass, not 10
     0x004ba2a0, // reads a motion's rotation at a frame; the runtime takes the shake out of a cutscene played at 60 fps
+    0x005359b0, // starts another cutscene; the runtime skips one that a cutscene played at 60 fps asks for on a frame 30 fps never reaches
 ];
 
 pub fn lift_all(pe: &PeImage, analysis: &AnalysisResult, out_dir: &Path, num_shards: usize) -> Result<(), String> {
